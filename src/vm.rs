@@ -1909,6 +1909,14 @@ fn op_stack_effect(op: Op) -> Result<(usize, usize), String> {
             }
             (n as usize + 1, 1)
         }
+        Op::ModPow2(c) => {
+            if !is_valid_mod_pow2_immediate(c) {
+                return Err(format!(
+                    "ModPow2({c}) immediate must be a power of two in [2^-20, 1e30]"
+                ));
+            }
+            (1, 1)
+        }
         Op::Median(n) | Op::Std(n) | Op::Var(n) => {
             if !(1..=MAX_EXPR_BANDS).contains(&(n as usize)) {
                 return Err(format!(
@@ -1920,6 +1928,14 @@ fn op_stack_effect(op: Op) -> Result<(usize, usize), String> {
         // Remaining ops are unary (in-place on the stack top).
         _ => (1, 1),
     })
+}
+
+/// Whether `c` is a legal `Op::ModPow2` immediate: a normal power of two in `[2^-20, 1e30]`.
+///
+/// Row evaluation multiplies by the reciprocal, which is only exact for powers of two.
+fn is_valid_mod_pow2_immediate(c: f32) -> bool {
+    const MOD_POW2_MIN: f32 = 1.0 / 1_048_576.0; // 2^-20
+    (MOD_POW2_MIN..=1.0e30).contains(&c) && c.is_normal() && c.to_bits() & 0x007f_ffff == 0
 }
 
 /// Validate VM bytecode and return its peak stack depth.
@@ -3307,13 +3323,8 @@ impl VmCompiler {
                         // (`0.5`, `0.25`, ...) while keeping `a / c` finite for raster
                         // magnitudes up to `±3e32`, and `c <= 1e30` (`< 2^104`) keeps
                         // `c * floor(a / c)` from overflowing.
-                        const MOD_POW2_MIN: f32 = 1.0 / 1_048_576.0; // 2^-20
                         match self.ops.last() {
-                            Some(&Op::PushConst(c))
-                                if (MOD_POW2_MIN..=1.0e30).contains(&c)
-                                    && c.is_normal()
-                                    && c.to_bits() & 0x007f_ffff == 0 =>
-                            {
+                            Some(&Op::PushConst(c)) if is_valid_mod_pow2_immediate(c) => {
                                 self.ops.pop();
                                 Op::ModPow2(c)
                             }

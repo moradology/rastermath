@@ -1580,3 +1580,14 @@ fn validate_rejects_hand_assembled_bad_programs() {
     bad.halo_px = 2;
     assert!(bad.validate().unwrap_err().contains("radius"));
 }
+
+#[test]
+fn try_from_pointwise_ops_rejects_non_pow2_mod_immediates() {
+    for c in [41.0_f32, 0.0, -2.0, f32::NAN, f32::INFINITY, 1e-9, 3.0, 2.0e30] {
+        let ops = vec![Op::LoadBand(0), Op::ModPow2(c)];
+        let err = ExprProgram::try_from_pointwise_ops(ops, vec![1]).unwrap_err();
+        assert!(err.contains("ModPow2"), "{c}: {err}");
+    }
+    let ops = vec![Op::LoadBand(0), Op::ModPow2(8.0)];
+    assert!(ExprProgram::try_from_pointwise_ops(ops, vec![1]).is_ok());
+}
