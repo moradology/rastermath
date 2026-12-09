@@ -23,7 +23,7 @@
 
 pub mod ast;
 pub mod focal;
-mod math_fast;
+pub mod math_fast;
 pub mod ops;
 pub mod point;
 pub mod vm;

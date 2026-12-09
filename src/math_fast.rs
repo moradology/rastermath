@@ -2,7 +2,6 @@
 
 /// Near-zero denominator guard shared by `expr_vm`, `bandmath`, and `common_expr_vm.wgsl`.
 /// Tile rendering maps `|denom| < DIV_EPSILON` to `NaN` (transparent/nodata pixel).
-#[allow(unreachable_pub)]
 pub const DIV_EPSILON: f32 = 1e-12;
 
 /// Fast IEEE-754 `10 * log10(power)` for SAR gamma-naught linear power -> decibels (dB).
@@ -54,7 +53,7 @@ fn fast_atan_unit_f32(z: f32) -> f32 {
 /// Fast, branchless `atan(x)` accurate to `< 2e-7` rad across all finite `f32`, with exact
 /// IEEE-754 handling of `NaN` and `±inf` (#1324).
 #[inline(always)]
-pub(crate) fn fast_atan_f32(x: f32) -> f32 {
+pub fn fast_atan_f32(x: f32) -> f32 {
     if !x.is_finite() {
         return x.atan();
     }
@@ -70,7 +69,7 @@ pub(crate) fn fast_atan_f32(x: f32) -> f32 {
 /// Fast, branchless `atan2(y, x)` accurate to `< 2e-7` rad across all finite `(y, x)`, with exact
 /// IEEE-754 handling of `NaN`, `±inf`, and `(±0, ±0)` (#1324).
 #[inline(always)]
-pub(crate) fn fast_atan2_f32(y: f32, x: f32) -> f32 {
+pub fn fast_atan2_f32(y: f32, x: f32) -> f32 {
     if !x.is_finite() || !y.is_finite() {
         return y.atan2(x);
     }
