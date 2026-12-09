@@ -57,22 +57,33 @@ fn row_parity_on_edge_bit_patterns() {
 fn row_parity_replays_fuzz_corpus() {
     let exprs = row_parity::exprs();
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz");
-    let mut replayed = 0usize;
+    let mut seeds = 0usize;
     for dir in [
         "seeds/row_parity",
         "corpus/row_parity",
         "artifacts/row_parity",
     ] {
-        let Ok(entries) = std::fs::read_dir(root.join(dir)) else {
-            continue;
+        // Committed seeds are required; the local corpus and artifacts are optional.
+        let required = dir.starts_with("seeds/");
+        let entries = match std::fs::read_dir(root.join(dir)) {
+            Ok(entries) => entries,
+            Err(e) if required => panic!("cannot read committed seed dir {dir}: {e}"),
+            Err(_) => continue,
         };
-        for entry in entries.flatten() {
-            if let Ok(data) = std::fs::read(entry.path()) {
-                row_parity::check(&data, &exprs);
-                replayed += 1;
+        for entry in entries {
+            let path = entry.unwrap_or_else(|e| panic!("{dir}: {e}")).path();
+            match std::fs::read(&path) {
+                Ok(data) => {
+                    row_parity::check(&data, &exprs);
+                    seeds += usize::from(required);
+                }
+                Err(e) if required => panic!("cannot read seed {}: {e}", path.display()),
+                Err(_) => {}
             }
         }
     }
+    assert!(seeds > 0, "no committed row_parity seeds were replayed");
+    let replayed = seeds;
     eprintln!("replayed {replayed} row_parity corpus inputs");
 }
 
