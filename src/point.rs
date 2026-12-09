@@ -91,8 +91,11 @@ enum More {
 /// stacks a program's results in the widest of them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Kind {
+    /// Boolean (`0` / `1`).
     Bool,
+    /// Whole number.
     Whole,
+    /// Double-precision float.
     Double,
 }
 
@@ -276,6 +279,7 @@ impl Program {
         self.parts.len()
     }
 
+    /// Whether the program has no result expressions.
     pub fn is_empty(&self) -> bool {
         self.parts.is_empty()
     }
@@ -369,6 +373,7 @@ fn describe(part: &str, descriptions: &[String]) -> String {
 
 /// The longest expression taken, and the most `;`-separated results one may have.
 pub const MAX_EXPRESSION_BYTES: usize = 4096;
+/// The most `;`-separated results one expression may have.
 pub const MAX_RESULTS: usize = 16;
 
 struct Lowerer {

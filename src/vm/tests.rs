@@ -1,7 +1,6 @@
 use super::*;
 
-#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
-#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[test]
 fn exp_and_pow_rows_preserve_finite_exponent_extremes() {
     let mut out = [0.0; 4];
     let x = [88.5_f32, -90.0, 0.0, 1.0];
@@ -1399,8 +1398,7 @@ fn fast_tan_asin_acos_hyperbolics_accuracy_and_edge_cases_1324() {
     assert_eq!(fast_tanh_f32(8.5_f32.next_up()), 0.999_999_94_f32);
 }
 
-#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
-#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[test]
 fn transcendental_rows_match_scalar_and_edge_cases_1324() {
     let inputs: [f32; 17] = [
         0.0,

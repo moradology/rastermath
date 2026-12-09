@@ -1,3 +1,13 @@
+//! Chunk-vectorized stack-VM compiler and evaluator for band-math expressions.
+//!
+//! [`ExprProgram::compile`] lowers the shared [`crate::ast::Expr`] tree to flat [`Op`]
+//! bytecode (plus optional spatial [`ExprStage`]s), which can be evaluated per pixel
+//! ([`ExprProgram::eval`]), per row ([`ExprProgram::eval_row`]) or over a padded plane
+//! ([`ExprProgram::eval_plane_with_halo`]). [`ir`] holds the stable GPU wire-opcode contract.
+//!
+//! Bytecode built outside the compiler should go through
+//! [`ExprProgram::try_from_pointwise_ops`] or [`ExprProgram::validate`].
+
 use std::cell::RefCell;
 
 use crate::ast::{
@@ -26,7 +36,10 @@ pub enum ExprPrecision {
 pub enum ExprArithmetic {
     /// Tile-rendering policy: near-zero denominators (`|d| < div_epsilon`) yield `NaN`
     /// (transparent/nodata pixel).
-    Tile { div_epsilon: f32 },
+    Tile {
+        /// Denominators with `|d| <` this yield `NaN`.
+        div_epsilon: f32,
+    },
     /// Point/numexpr policy: IEEE-754 division with NumPy `nan_to_num` applied when every
     /// referenced band is non-NaN (`0/0 -> 0.0`, `±1/0 -> f64::MAX / f64::MIN`).
     PointIeeeNanToNum,
@@ -239,11 +252,19 @@ use scalar32::{
     eval_log1p_scalar as eval_log1p_f32, eval_ops_scalar, eval_pow as eval_pow_f32, eval_shl,
     eval_shr, eval_sqrt_scalar as eval_sqrt_f32, mod_pow2_finish,
 };
-#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+#[cfg(not(all(
+    target_arch = "wasm32",
+    target_feature = "simd128",
+    not(feature = "force-scalar")
+)))]
 use scalar32::{eval_ln_scalar as eval_ln_f32, eval_log10_scalar as eval_log10_f32};
 
 /// 4-wide `wasm32` `simd128` vectorization of [`fast_db_from_power`] (bit-identical to scalar).
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[cfg(all(
+    target_arch = "wasm32",
+    target_feature = "simd128",
+    not(feature = "force-scalar")
+))]
 #[inline]
 fn eval_db_row_wasm(s: &mut [f32]) {
     use core::arch::wasm32::*;
@@ -268,6 +289,10 @@ fn eval_db_row_wasm(s: &mut [f32]) {
     let ptr = s.as_mut_ptr();
     let mut i = 0usize;
     while i + 4 <= len {
+        // SAFETY: `len == s.len()` and `i + 4 <= len`, so the 16-byte load and store at
+        // `ptr.add(i)` stay within `s`. `v128_load` / `v128_store` are unaligned, `s` is
+        // uniquely borrowed (`&mut`), and `simd128` is enabled at compile time by the
+        // enclosing `cfg`.
         unsafe {
             let x = v128_load(ptr.add(i) as *const v128);
             let is_pos = f32x4_gt(x, v_zero);
@@ -301,7 +326,11 @@ fn eval_db_row_wasm(s: &mut [f32]) {
 /// 4-wide `wasm32` `simd128` vectorized `scale * log2(x)` (`scale = 1.0`, `LN_2`, or `LOG10_2`).
 /// Uses range reduction to `m ∈ [sqrt(0.5), sqrt(2))` and the odd-series `2*u*(1 + u^2/3 + ...)`
 /// in `u = (m - 1) / (m + 1)` (max error <= 2 ULP across all normal and subnormal positive `f32`).
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[cfg(all(
+    target_arch = "wasm32",
+    target_feature = "simd128",
+    not(feature = "force-scalar")
+))]
 #[inline]
 fn eval_log_row_wasm(s: &mut [f32], scale: f32) {
     use core::arch::wasm32::*;
@@ -328,6 +357,10 @@ fn eval_log_row_wasm(s: &mut [f32], scale: f32) {
     let ptr = s.as_mut_ptr();
     let mut i = 0usize;
     while i + 4 <= len {
+        // SAFETY: `len == s.len()` and `i + 4 <= len`, so the 16-byte load and store at
+        // `ptr.add(i)` stay within `s`. `v128_load` / `v128_store` are unaligned, `s` is
+        // uniquely borrowed (`&mut`), and `simd128` is enabled at compile time by the
+        // enclosing `cfg`.
         unsafe {
             let x = v128_load(ptr.add(i) as *const v128);
             let is_pos = f32x4_gt(x, v_zero);
@@ -365,7 +398,11 @@ fn eval_log_row_wasm(s: &mut [f32], scale: f32) {
 
 /// 4-wide `wasm32` `simd128` vectorized `exp(x)` via Cody-Waite range reduction `x = k*ln(2) + r`
 /// (`|r| <= ln(2)/2`) and degree-6 Taylor polynomial (<= 2 ULP across normal `f32` outputs).
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[cfg(all(
+    target_arch = "wasm32",
+    target_feature = "simd128",
+    not(feature = "force-scalar")
+))]
 #[inline]
 fn eval_exp_row_wasm(s: &mut [f32]) {
     use core::arch::wasm32::*;
@@ -385,6 +422,10 @@ fn eval_exp_row_wasm(s: &mut [f32]) {
     let ptr = s.as_mut_ptr();
     let mut i = 0usize;
     while i + 4 <= len {
+        // SAFETY: `len == s.len()` and `i + 4 <= len`, so the 16-byte load and store at
+        // `ptr.add(i)` stay within `s`. `v128_load` / `v128_store` are unaligned, `s` is
+        // uniquely borrowed (`&mut`), and `simd128` is enabled at compile time by the
+        // enclosing `cfg`.
         unsafe {
             let x = v128_load(ptr.add(i) as *const v128);
             let kf = f32x4_nearest(f32x4_mul(x, v_log2_e));
@@ -425,7 +466,11 @@ fn eval_exp_row_wasm(s: &mut [f32]) {
 /// 4-wide `wasm32` `simd128` vectorized `sin(x)` / `cos(x)` via Cody-Waite `pi/2` range reduction
 /// and minimax polynomials on `[-pi/4, pi/4]` (max error <= 2 ULP for `|x| <= 16384`; scalar
 /// fallback for non-finite or huge arguments).
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[cfg(all(
+    target_arch = "wasm32",
+    target_feature = "simd128",
+    not(feature = "force-scalar")
+))]
 #[inline]
 fn eval_sin_cos_row_wasm(s: &mut [f32], is_cos: bool) {
     use core::arch::wasm32::*;
@@ -454,6 +499,10 @@ fn eval_sin_cos_row_wasm(s: &mut [f32], is_cos: bool) {
     let ptr = s.as_mut_ptr();
     let mut i = 0usize;
     while i + 4 <= len {
+        // SAFETY: `len == s.len()` and `i + 4 <= len`, so the 16-byte load and store at
+        // `ptr.add(i)` stay within `s`. `v128_load` / `v128_store` are unaligned, `s` is
+        // uniquely borrowed (`&mut`), and `simd128` is enabled at compile time by the
+        // enclosing `cfg`.
         unsafe {
             let x = v128_load(ptr.add(i) as *const v128);
             let bad = v128_or(f32x4_ne(x, x), f32x4_gt(f32x4_abs(x), v_max_x));
@@ -498,7 +547,11 @@ fn eval_sin_cos_row_wasm(s: &mut [f32], is_cos: bool) {
 
 /// 4-wide `wasm32` `simd128` vectorized `atan2(y, x)` using A&S 4.4.49 minimax polynomial on
 /// `[0, 1]` (exact scalar fallback for non-finite or `(0, 0)` lanes).
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[cfg(all(
+    target_arch = "wasm32",
+    target_feature = "simd128",
+    not(feature = "force-scalar")
+))]
 #[inline]
 fn eval_atan2_row_wasm(lhs: &mut [f32], rhs: &[f32]) {
     use core::arch::wasm32::*;
@@ -518,10 +571,16 @@ fn eval_atan2_row_wasm(lhs: &mut [f32], rhs: &[f32]) {
     let a3 = f32x4_splat(-0.333_331_46_f32);
 
     let len = lhs.len();
+    // Guards the raw `rptr` reads below: they are bounded by `lhs.len()`.
+    assert!(rhs.len() >= len, "rhs row shorter than lhs row");
     let lptr = lhs.as_mut_ptr();
     let rptr = rhs.as_ptr();
     let mut i = 0usize;
     while i + 4 <= len {
+        // SAFETY: `i + 4 <= len == lhs.len() <= rhs.len()`, so the 16-byte loads from
+        // `lptr.add(i)` / `rptr.add(i)` and the store to `lptr.add(i)` stay in bounds.
+        // `v128_load` / `v128_store` are unaligned, `lhs` is uniquely borrowed (`&mut`), and
+        // `simd128` is enabled at compile time by the enclosing `cfg`.
         unsafe {
             let y = v128_load(lptr.add(i) as *const v128);
             let x = v128_load(rptr.add(i) as *const v128);
@@ -577,7 +636,11 @@ fn eval_atan2_row_wasm(lhs: &mut [f32], rhs: &[f32]) {
 
 /// 4-wide `wasm32` `simd128` vectorized `pow(a, b)` for positive finite bases `a > 0` via
 /// `exp2(b * log2(a))` (scalar `eval_pow_f32` fallback for any lane with `a <= 0` or non-finite).
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[cfg(all(
+    target_arch = "wasm32",
+    target_feature = "simd128",
+    not(feature = "force-scalar")
+))]
 #[inline]
 fn eval_pow_row_wasm(lhs: &mut [f32], rhs: &[f32]) {
     use core::arch::wasm32::*;
@@ -603,10 +666,16 @@ fn eval_pow_row_wasm(lhs: &mut [f32], rhs: &[f32]) {
     let e6 = f32x4_splat(1.0 / 720.0);
 
     let len = lhs.len();
+    // Guards the raw `rptr` reads below: they are bounded by `lhs.len()`.
+    assert!(rhs.len() >= len, "rhs row shorter than lhs row");
     let lptr = lhs.as_mut_ptr();
     let rptr = rhs.as_ptr();
     let mut i = 0usize;
     while i + 4 <= len {
+        // SAFETY: `i + 4 <= len == lhs.len() <= rhs.len()`, so the 16-byte loads from
+        // `lptr.add(i)` / `rptr.add(i)` and the store to `lptr.add(i)` stay in bounds.
+        // `v128_load` / `v128_store` are unaligned, `lhs` is uniquely borrowed (`&mut`), and
+        // `simd128` is enabled at compile time by the enclosing `cfg`.
         unsafe {
             let a = v128_load(lptr.add(i) as *const v128);
             let b = v128_load(rptr.add(i) as *const v128);
@@ -873,9 +942,13 @@ pub(crate) fn fast_tanh_f32(x: f32) -> f32 {
 
 /// Internal 4-wide `wasm32` `simd128` `exp(x)` for finite lanes in the normal-output range
 /// (`x ∈ [-87.3, 88.0]`, so `round(x * log2(e)) ∈ [-126, 127]` and `2^k` is a normal `f32`).
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[cfg(all(
+    target_arch = "wasm32",
+    target_feature = "simd128",
+    not(feature = "force-scalar")
+))]
 #[inline(always)]
-unsafe fn fast_exp_f32x4(x: core::arch::wasm32::v128) -> core::arch::wasm32::v128 {
+fn fast_exp_f32x4(x: core::arch::wasm32::v128) -> core::arch::wasm32::v128 {
     use core::arch::wasm32::*;
     let v_one = f32x4_splat(1.0);
     let v_log2_e = f32x4_splat(core::f32::consts::LOG2_E);
@@ -907,7 +980,11 @@ unsafe fn fast_exp_f32x4(x: core::arch::wasm32::v128) -> core::arch::wasm32::v12
 /// 4-wide `wasm32` `simd128` vectorized `tan(x)` via Cody-Waite `pi/2` range reduction and
 /// minimax `sin(r)` / `cos(r)` on `[-pi/4, pi/4]` (scalar `fast_tan_f32` fallback for non-finite
 /// or `|x| > 6400`, #1324).
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[cfg(all(
+    target_arch = "wasm32",
+    target_feature = "simd128",
+    not(feature = "force-scalar")
+))]
 #[inline]
 fn eval_tan_row_wasm(s: &mut [f32]) {
     use core::arch::wasm32::*;
@@ -933,6 +1010,10 @@ fn eval_tan_row_wasm(s: &mut [f32]) {
     let ptr = s.as_mut_ptr();
     let mut i = 0usize;
     while i + 4 <= len {
+        // SAFETY: `len == s.len()` and `i + 4 <= len`, so the 16-byte load and store at
+        // `ptr.add(i)` stay within `s`. `v128_load` / `v128_store` are unaligned, `s` is
+        // uniquely borrowed (`&mut`), and `simd128` is enabled at compile time by the
+        // enclosing `cfg`.
         unsafe {
             let x = v128_load(ptr.add(i) as *const v128);
             let bad = v128_or(f32x4_ne(x, x), f32x4_gt(f32x4_abs(x), v_max_x));
@@ -982,7 +1063,11 @@ fn eval_tan_row_wasm(s: &mut [f32]) {
 }
 
 /// 4-wide `wasm32` `simd128` vectorized `asin(x)` (branchless, domain-safe, #1324).
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[cfg(all(
+    target_arch = "wasm32",
+    target_feature = "simd128",
+    not(feature = "force-scalar")
+))]
 #[inline]
 fn eval_asin_row_wasm(s: &mut [f32]) {
     use core::arch::wasm32::*;
@@ -1002,6 +1087,10 @@ fn eval_asin_row_wasm(s: &mut [f32]) {
     let ptr = s.as_mut_ptr();
     let mut i = 0usize;
     while i + 4 <= len {
+        // SAFETY: `len == s.len()` and `i + 4 <= len`, so the 16-byte load and store at
+        // `ptr.add(i)` stay within `s`. `v128_load` / `v128_store` are unaligned, `s` is
+        // uniquely borrowed (`&mut`), and `simd128` is enabled at compile time by the
+        // enclosing `cfg`.
         unsafe {
             let x = v128_load(ptr.add(i) as *const v128);
             let a = f32x4_abs(x);
@@ -1031,7 +1120,11 @@ fn eval_asin_row_wasm(s: &mut [f32]) {
 }
 
 /// 4-wide `wasm32` `simd128` vectorized `acos(x)` (branchless, domain-safe, #1324).
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[cfg(all(
+    target_arch = "wasm32",
+    target_feature = "simd128",
+    not(feature = "force-scalar")
+))]
 #[inline]
 fn eval_acos_row_wasm(s: &mut [f32]) {
     use core::arch::wasm32::*;
@@ -1053,6 +1146,10 @@ fn eval_acos_row_wasm(s: &mut [f32]) {
     let ptr = s.as_mut_ptr();
     let mut i = 0usize;
     while i + 4 <= len {
+        // SAFETY: `len == s.len()` and `i + 4 <= len`, so the 16-byte load and store at
+        // `ptr.add(i)` stay within `s`. `v128_load` / `v128_store` are unaligned, `s` is
+        // uniquely borrowed (`&mut`), and `simd128` is enabled at compile time by the
+        // enclosing `cfg`.
         unsafe {
             let x = v128_load(ptr.add(i) as *const v128);
             let a = f32x4_abs(x);
@@ -1085,7 +1182,11 @@ fn eval_acos_row_wasm(s: &mut [f32]) {
 
 /// 4-wide `wasm32` `simd128` vectorized `atan(x)` using A&S 4.4.49 minimax polynomial on `[0, 1]`
 /// (branchless; handles `±0.0`, `±inf`, and `NaN` in SIMD, #1324).
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[cfg(all(
+    target_arch = "wasm32",
+    target_feature = "simd128",
+    not(feature = "force-scalar")
+))]
 #[inline]
 fn eval_atan_row_wasm(s: &mut [f32]) {
     use core::arch::wasm32::*;
@@ -1105,6 +1206,10 @@ fn eval_atan_row_wasm(s: &mut [f32]) {
     let ptr = s.as_mut_ptr();
     let mut i = 0usize;
     while i + 4 <= len {
+        // SAFETY: `len == s.len()` and `i + 4 <= len`, so the 16-byte load and store at
+        // `ptr.add(i)` stay within `s`. `v128_load` / `v128_store` are unaligned, `s` is
+        // uniquely borrowed (`&mut`), and `simd128` is enabled at compile time by the
+        // enclosing `cfg`.
         unsafe {
             let x = v128_load(ptr.add(i) as *const v128);
             let ax = f32x4_abs(x);
@@ -1134,7 +1239,11 @@ fn eval_atan_row_wasm(s: &mut [f32]) {
 
 /// 4-wide `wasm32` `simd128` vectorized `sinh(x)` (scalar `fast_sinh_f32` fallback for `|x| > 88`
 /// or `NaN`, #1324).
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[cfg(all(
+    target_arch = "wasm32",
+    target_feature = "simd128",
+    not(feature = "force-scalar")
+))]
 #[inline]
 fn eval_sinh_row_wasm(s: &mut [f32]) {
     use core::arch::wasm32::*;
@@ -1151,6 +1260,10 @@ fn eval_sinh_row_wasm(s: &mut [f32]) {
     let ptr = s.as_mut_ptr();
     let mut i = 0usize;
     while i + 4 <= len {
+        // SAFETY: `len == s.len()` and `i + 4 <= len`, so the 16-byte load and store at
+        // `ptr.add(i)` stay within `s`. `v128_load` / `v128_store` are unaligned, `s` is
+        // uniquely borrowed (`&mut`), and `simd128` is enabled at compile time by the
+        // enclosing `cfg`.
         unsafe {
             let x = v128_load(ptr.add(i) as *const v128);
             let a = f32x4_abs(x);
@@ -1184,7 +1297,11 @@ fn eval_sinh_row_wasm(s: &mut [f32]) {
 
 /// 4-wide `wasm32` `simd128` vectorized `cosh(x)` (scalar `fast_cosh_f32` fallback for `|x| > 88`
 /// or `NaN`, #1324).
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[cfg(all(
+    target_arch = "wasm32",
+    target_feature = "simd128",
+    not(feature = "force-scalar")
+))]
 #[inline]
 fn eval_cosh_row_wasm(s: &mut [f32]) {
     use core::arch::wasm32::*;
@@ -1196,6 +1313,10 @@ fn eval_cosh_row_wasm(s: &mut [f32]) {
     let ptr = s.as_mut_ptr();
     let mut i = 0usize;
     while i + 4 <= len {
+        // SAFETY: `len == s.len()` and `i + 4 <= len`, so the 16-byte load and store at
+        // `ptr.add(i)` stay within `s`. `v128_load` / `v128_store` are unaligned, `s` is
+        // uniquely borrowed (`&mut`), and `simd128` is enabled at compile time by the
+        // enclosing `cfg`.
         unsafe {
             let x = v128_load(ptr.add(i) as *const v128);
             let a = f32x4_abs(x);
@@ -1221,7 +1342,11 @@ fn eval_cosh_row_wasm(s: &mut [f32]) {
 
 /// 4-wide `wasm32` `simd128` vectorized `tanh(x)` (100% branchless; Padé [5/4] for `|x| < 0.5`,
 /// `1 - 2 / (e^(2|x|) + 1)` on `[0.5, 9.02)`, exact `±1.0` beyond, `NaN` propagated, #1324).
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[cfg(all(
+    target_arch = "wasm32",
+    target_feature = "simd128",
+    not(feature = "force-scalar")
+))]
 #[inline]
 fn eval_tanh_row_wasm(s: &mut [f32]) {
     use core::arch::wasm32::*;
@@ -1240,6 +1365,10 @@ fn eval_tanh_row_wasm(s: &mut [f32]) {
     let ptr = s.as_mut_ptr();
     let mut i = 0usize;
     while i + 4 <= len {
+        // SAFETY: `len == s.len()` and `i + 4 <= len`, so the 16-byte load and store at
+        // `ptr.add(i)` stay within `s`. `v128_load` / `v128_store` are unaligned, `s` is
+        // uniquely borrowed (`&mut`), and `simd128` is enabled at compile time by the
+        // enclosing `cfg`.
         unsafe {
             let x = v128_load(ptr.add(i) as *const v128);
             let a = f32x4_abs(x);
@@ -1270,72 +1399,135 @@ fn eval_tanh_row_wasm(s: &mut [f32]) {
     }
 }
 
+/// One stack-VM instruction.
+///
+/// Operands are popped from and results pushed to an `f32` stack of at most
+/// [`MAX_VM_STACK`] slots. `NaN` is nodata and propagates through arithmetic. Every
+/// GPU-supported opcode has a stable wire number ([`Op::wire_opcode`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Op {
+    /// Push a constant.
     PushConst(f32),
+    /// Push band slot `n` (index into `used_bands`).
     LoadBand(u8),
     /// Load precomputed output pixel from spatial stage `stage_idx` (`stages[stage_idx]`).
     LoadStage(u8),
+    /// Pop 2, push `a + b`.
     Add,
+    /// Pop 2, push `a - b`.
     Sub,
+    /// Pop 2, push `a * b`.
     Mul,
+    /// Pop 2, push `a / b` (`NaN` for near-zero `b`).
     Div,
+    /// Pop 2, push the floored remainder `a % b`.
     Mod,
     /// `% c` by a constant positive power of two `c`, the floored remainder worked as
     /// `a - c * floor(a / c)`: exact for such `c`, and free of a `fmod` call per pixel. Only
     /// `c` is held, not its reciprocal too, so that an op stays eight bytes (see the test):
     /// `a / c` and `a * (1 / c)` are the same number when `c` is a power of two.
     ModPow2(f32),
+    /// Pop 2, push `a ** b`.
     Pow,
+    /// Pop 2, push bitwise / logical AND.
     BitAnd,
+    /// Pop 2, push bitwise / logical OR.
     BitOr,
+    /// Logical NOT: `1` if zero, `0` otherwise (`NaN` stays `NaN`).
     BitNot,
+    /// Pop 2, push bitwise XOR.
     BitXor,
+    /// Bitwise two's-complement NOT of a whole number.
     BitNotInt,
+    /// Pop 2, push `a << b`.
     Shl,
+    /// Pop 2, push `a >> b`.
     Shr,
+    /// Pop 2, push bit `b` of `a`.
     Bit,
+    /// Pop `n + 1`, push `1` if the first equals any of the `n` candidates.
     In(u8),
+    /// Negate the top of stack.
     Neg,
+    /// Base-10 logarithm.
     Log10,
+    /// Natural logarithm (`log` / `ln`).
     Ln,
+    /// Base-2 logarithm.
     Log2,
+    /// `ln(1 + x)`, accurate near zero.
     Log1p,
+    /// Decibels from power: `10 * log10(x)`.
     Db,
+    /// Natural exponential `e^x`.
     Exp,
+    /// `e^x - 1`, accurate near zero.
     Expm1,
+    /// Square root.
     Sqrt,
+    /// Absolute value.
     Abs,
+    /// Sign: `-1`, `0` or `1` (`NaN` stays `NaN`).
     Sign,
+    /// Sine (radians).
     Sin,
+    /// Cosine (radians).
     Cos,
+    /// Tangent (radians).
     Tan,
+    /// Inverse sine.
     Arcsin,
+    /// Inverse cosine.
     Arccos,
+    /// Inverse tangent.
     Arctan,
+    /// Pop 2, push `arctan2(a, b)`.
     Arctan2,
+    /// Hyperbolic sine.
     Sinh,
+    /// Hyperbolic cosine.
     Cosh,
+    /// Hyperbolic tangent.
     Tanh,
+    /// Pop 2, push the minimum (`NaN` if either is `NaN`).
     Min,
+    /// Pop 2, push the maximum (`NaN` if either is `NaN`).
     Max,
+    /// Pop 3 (`x, lo, hi`), push `x` clamped.
     Clip,
+    /// Pop 2, push `a < b`.
     Lt,
+    /// Pop 2, push `a <= b`.
     Le,
+    /// Pop 2, push `a > b`.
     Gt,
+    /// Pop 2, push `a >= b`.
     Ge,
+    /// Pop 2, push `a == b`.
     Eq,
+    /// Pop 2, push `a != b`.
     Ne,
+    /// Pop 3 (`cond, a, b`), push `a` where `cond` is non-zero else `b`.
     Where,
+    /// Round toward positive infinity.
     Ceil,
+    /// Round toward negative infinity.
     Floor,
+    /// Round to nearest, ties to even.
     Round,
+    /// Round toward zero.
     Trunc,
+    /// `1` if finite, else `0`.
     IsFinite,
+    /// `1` if `NaN`, else `0`.
     IsNan,
+    /// `1` if infinite, else `0`.
     IsInf,
+    /// Pop `n`, push their median.
     Median(u8),
+    /// Pop `n`, push their population standard deviation.
     Std(u8),
+    /// Pop `n`, push their population variance.
     Var(u8),
 }
 
@@ -1413,31 +1605,51 @@ macro_rules! gpu_wire_ops {
     };
 }
 
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[cfg(all(
+    target_arch = "wasm32",
+    target_feature = "simd128",
+    not(feature = "force-scalar")
+))]
 #[inline(always)]
 fn eval_log2_row_wasm(s: &mut [f32]) {
     eval_log_row_wasm(s, 1.0);
 }
 
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[cfg(all(
+    target_arch = "wasm32",
+    target_feature = "simd128",
+    not(feature = "force-scalar")
+))]
 #[inline(always)]
 fn eval_ln_row_wasm(s: &mut [f32]) {
     eval_log_row_wasm(s, core::f32::consts::LN_2);
 }
 
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[cfg(all(
+    target_arch = "wasm32",
+    target_feature = "simd128",
+    not(feature = "force-scalar")
+))]
 #[inline(always)]
 fn eval_log10_row_wasm(s: &mut [f32]) {
     eval_log_row_wasm(s, core::f32::consts::LOG10_2);
 }
 
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[cfg(all(
+    target_arch = "wasm32",
+    target_feature = "simd128",
+    not(feature = "force-scalar")
+))]
 #[inline(always)]
 fn eval_sin_row_wasm(s: &mut [f32]) {
     eval_sin_cos_row_wasm(s, false);
 }
 
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[cfg(all(
+    target_arch = "wasm32",
+    target_feature = "simd128",
+    not(feature = "force-scalar")
+))]
 #[inline(always)]
 fn eval_cos_row_wasm(s: &mut [f32]) {
     eval_sin_cos_row_wasm(s, true);
@@ -1466,7 +1678,11 @@ gpu_wire_ops! {
     In(_) => 52,
 }
 
-#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+#[cfg(not(all(
+    target_arch = "wasm32",
+    target_feature = "simd128",
+    not(feature = "force-scalar")
+)))]
 #[inline(always)]
 fn eval_arctan2_row_scalar_f32(a: f32, b: f32) -> f32 {
     if a.is_nan() || b.is_nan() {
@@ -1500,9 +1716,17 @@ macro_rules! pilot_row_arm_body {
         $n:ident
     ) => {{
         let s = &mut $stack[$sp - 1];
-        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        #[cfg(all(
+            target_arch = "wasm32",
+            target_feature = "simd128",
+            not(feature = "force-scalar")
+        ))]
         $wasm_fn(s);
-        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+        #[cfg(not(all(
+            target_arch = "wasm32",
+            target_feature = "simd128",
+            not(feature = "force-scalar")
+        )))]
         for i in 0..$n {
             s[i] = $fallback_fn(s[i]);
         }
@@ -1518,9 +1742,17 @@ macro_rules! pilot_row_arm_body {
         let (lo, hi) = $stack.split_at_mut($sp);
         let lhs = &mut lo[$sp - 1];
         let rhs = &hi[0];
-        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        #[cfg(all(
+            target_arch = "wasm32",
+            target_feature = "simd128",
+            not(feature = "force-scalar")
+        ))]
         $wasm_fn(lhs, rhs);
-        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+        #[cfg(not(all(
+            target_arch = "wasm32",
+            target_feature = "simd128",
+            not(feature = "force-scalar")
+        )))]
         for i in 0..$n {
             lhs[i] = $fallback_fn(lhs[i], rhs[i]);
         }
@@ -1606,10 +1838,15 @@ crate::ops::with_pilot_expr_ops!(define_pilot_vm_lowering);
 /// One spatial neighborhood stage in a compiled [`ExprProgram`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExprStage {
+    /// Spatial operator applied by this stage.
     pub op: SpatialOp,
+    /// Bytecode producing the stage input plane.
     pub input_ops: Vec<Op>,
+    /// Peak VM stack depth of `input_ops`.
     pub input_max_depth: u8,
+    /// Neighborhood radius in pixels (`1` for gradients).
     pub radius: u8,
+    /// Halo (pixels) this stage must produce around the output domain for downstream stages.
     pub out_halo: u8,
 }
 
@@ -1617,6 +1854,7 @@ pub struct ExprStage {
 /// expression (e.g. `(b1-b2)/(b1+b2)` or `where(focal_max(in(b2, 3, 8, 9), 4), nan, b1)`).
 #[derive(Debug, Clone)]
 pub struct ExprProgram {
+    /// Root bytecode (stack VM).
     pub ops: Vec<Op>,
     /// Unique 1-based band indices referenced by the expression, in slot order `0..used_bands.len()`.
     pub used_bands: Vec<u16>,
@@ -1941,6 +2179,8 @@ impl ExprProgram {
         self.ops.len() + self.stages.iter().map(|s| s.input_ops.len()).sum::<usize>()
     }
 
+    /// Parse and compile a tile-dialect expression with the default op budget
+    /// ([`Self::MAX_OPS`]).
     pub fn compile(input: &str) -> Result<Self, String> {
         Self::compile_with_limit(input, Self::MAX_OPS)
     }
@@ -2752,9 +2992,9 @@ fn eval_ops_row_with_slice<const N: usize>(
                     let (lo, hi) = stack.split_at_mut(sp);
                     let lhs = &mut lo[sp - 1];
                     let rhs = &hi[0];
-                    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(feature = "force-scalar")))]
                     eval_pow_row_wasm(lhs, rhs);
-                    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+                    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128", not(feature = "force-scalar"))))]
                     for i in 0..N {
                         lhs[i] = eval_pow_f32(lhs[i], rhs[i]);
                     }

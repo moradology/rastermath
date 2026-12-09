@@ -38,7 +38,17 @@ assert!(out[2].is_nan());
 
 Not a general-purpose scripting language or scalar expression evaluator (use `evalexpr` or `fasteval` for that). It exists specifically for raster band math where `NaN` means nodata and you want the same compiled expression to run on CPU slices and a WGSL shader.
 
-**Platform note:** The crate contains AVX2, NEON, and `wasm32` `simd128` kernels with a scalar fallback. Tests currently run on `x86_64` and `wasm32-unknown-unknown` is type-checked in CI; the NEON and `simd128` paths have not yet been executed in this repo's CI.
+## SIMD policy and platforms
+
+- **x86_64 / aarch64:** there are no hand-written AVX2 or NEON intrinsics. The row evaluator works on fixed-width `[f32; N]` chunks that LLVM auto-vectorizes. There is **no runtime feature detection**: by default x86_64 builds target SSE2, and you get AVX2 only by compiling for it (`RUSTFLAGS="-C target-cpu=native"` or `-C target-feature=+avx2,+fma`). NEON is part of the aarch64 baseline, so it is used by default there.
+- **wasm32:** explicit `simd128` kernels (log, exp, trig, `atan2`, `pow`, …) are compiled only when the target feature is enabled at build time: `RUSTFLAGS="-C target-feature=+simd128"`. Without it, the scalar fallbacks are used.
+- **`force-scalar` feature:** disables every explicit SIMD kernel so the portable scalar paths can be tested (and run under Miri).
+
+CI runs the test suite on `x86_64` and `aarch64` (`ubuntu-24.04-arm`), under Miri with `force-scalar`, and on `wasm32-wasip1` under `wasmtime` both with and without `simd128`. It also checks the MSRV (1.88) and `wasm32-unknown-unknown`.
+
+## Robustness
+
+Parsing is bounded: at most `ast::MAX_EXPR_TOKENS` tokens, `ast::MAX_AST_NODES` nodes, and a tree height of `ast::MAX_AST_DEPTH`, so oversized or degenerate input (for example, a million-term `a+a+…` chain) returns an error instead of overflowing the stack. Bytecode built outside the compiler should go through `ExprProgram::try_from_pointwise_ops` or `ExprProgram::validate`. `focal::try_eval_spatial_op` checks dimensions with checked arithmetic.
 
 ## License
 

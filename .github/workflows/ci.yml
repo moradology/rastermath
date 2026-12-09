@@ -8,16 +8,86 @@ env:
   RUST_MIN_STACK: 8388608
 jobs:
   ci:
-    runs-on: ubuntu-latest
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy --all-targets --all-features -- -D warnings
       - run: cargo test
+      - run: cargo test --features force-scalar
       - run: cargo test --doc
+      - run: cargo doc --no-deps --all-features
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+  msrv:
+    name: MSRV (1.88)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.88
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --all-targets
+      - run: cargo test
+
+  wasm:
+    name: wasm32
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown, wasm32-wasip1
+      - uses: Swatinem/rust-cache@v2
+      - uses: bytecodealliance/actions/wasmtime/setup@v1
       - run: cargo check --target wasm32-unknown-unknown
+      - run: cargo check --target wasm32-unknown-unknown --no-default-features
+      - name: check wasm32-unknown-unknown +simd128
+        run: cargo check --target wasm32-unknown-unknown
+        env:
+          RUSTFLAGS: -C target-feature=+simd128
+      - name: test wasm32-wasip1 (scalar) under wasmtime
+        run: cargo test --target wasm32-wasip1
+        env:
+          CARGO_TARGET_WASM32_WASIP1_RUNNER: wasmtime
+      - name: test wasm32-wasip1 +simd128 under wasmtime
+        run: cargo test --target wasm32-wasip1
+        env:
+          CARGO_TARGET_WASM32_WASIP1_RUNNER: wasmtime
+          RUSTFLAGS: -C target-feature=+simd128
+
+  miri:
+    name: Miri (force-scalar)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      - run: cargo miri setup
+      - name: cargo miri test (scalar path)
+        # Miri deliberately perturbs libm results; exact-float tests need deterministic floats.
+        # The skipped tests are large brute-force/stress cases that take minutes under Miri.
+        env:
+          MIRIFLAGS: -Zmiri-deterministic-floats
+        run: >-
+          cargo miri test --lib --features force-scalar --
+          --skip ast::tests::million_term_flat_chain_errors_without_stack_overflow
+          --skip ast::tests::tokenizer_rejects_oversized_input
+          --skip ast::tests::wide_call_beyond_node_limit_errors
+          --skip focal::tests::focal_scratch_releases_oversized_buffers_after_wide_eval_1686
+          --skip focal::tests::gil_werman_matches_naive_across_radii_and_block_boundaries
+          --skip vm::tests::fast_atan_and_atan2_match_ieee_within_half_microradian_1324
+          --skip vm::tests::fast_tan_asin_acos_hyperbolics_accuracy_and_edge_cases_1324
+          --skip vm::tests::focal_ops_match_brute_force_reference_and_constant_10k_std_is_zero
+          --skip vm::tests::stage_scratch_is_bounded_after_oversized_focal_eval_1629

@@ -1,3 +1,5 @@
+//! Integration tests for the `point` evaluator.
+
 use rastermath::point::Program;
 
 #[test]

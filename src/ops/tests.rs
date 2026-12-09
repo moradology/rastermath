@@ -16,8 +16,7 @@ fn pilot_case_requires_exact_infinity() {
 /// spelling. Rows run each case alone (4 SIMD lanes plus a scalar tail) and all cases
 /// interleaved, so the `wasm32` `simd128` kernel, its exceptional-value fallback, and the
 /// scalar tail all see every input. CI also runs this on `wasm32` with and without `simd128`.
-#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
-#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[test]
 fn expr_pilot_declared_cases() {
     const ALL: usize = 32;
     for op in PILOT_EXPR_CASES {

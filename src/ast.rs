@@ -191,67 +191,121 @@ impl ExprDialect {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResolvedCall {
     // --- Shared unary math ---
+    /// Square root.
     Sqrt,
+    /// Absolute value.
     Abs,
+    /// Natural exponential `e^x`.
     Exp,
+    /// `e^x - 1`, accurate near zero.
     Expm1,
+    /// Natural logarithm (`log` / `ln`).
     Ln,
+    /// Base-10 logarithm.
     Log10,
+    /// `ln(1 + x)`, accurate near zero.
     Log1p,
+    /// Sine (radians).
     Sin,
+    /// Cosine (radians).
     Cos,
+    /// Tangent (radians).
     Tan,
+    /// Inverse sine.
     Arcsin,
+    /// Inverse cosine.
     Arccos,
+    /// Inverse tangent.
     Arctan,
+    /// Hyperbolic sine.
     Sinh,
+    /// Hyperbolic cosine.
     Cosh,
+    /// Hyperbolic tangent.
     Tanh,
+    /// Round toward negative infinity.
     Floor,
+    /// Round toward positive infinity.
     Ceil,
+    /// Round to nearest, ties to even.
     Round,
     // --- Shared float predicates (boolean result) ---
+    /// `1` if finite, else `0`.
     IsFinite,
+    /// `1` if `NaN`, else `0`.
     IsNan,
+    /// `1` if infinite, else `0`.
     IsInf,
     // --- Shared binary math ---
+    /// Two-argument inverse tangent `arctan2(y, x)`.
     Arctan2,
+    /// Element-wise minimum (`NaN` if either side is `NaN`).
     Minimum,
+    /// Element-wise maximum (`NaN` if either side is `NaN`).
     Maximum,
     // --- Shared conditional & bitwise / QA helpers ---
+    /// `where(cond, a, b)`: `a` where `cond` is non-zero, else `b`.
     Where,
+    /// Bitwise AND (logical AND on booleans).
     BitAnd,
+    /// Bitwise OR (logical OR on booleans).
     BitOr,
+    /// Bitwise XOR of whole numbers (`xor`).
     BitXor,
+    /// Bitwise two's-complement NOT of a whole number (`bitnot` / `~` on numbers).
     BitNotInt,
+    /// Left bit shift `<<`.
     Shl,
+    /// Right bit shift `>>`.
     Shr,
+    /// `bit(x, n)`: bit `n` of whole number `x` (`0` or `1`).
     Bit,
     /// `in(x, v1, ..., vN)`: payload is the candidate count `N` (`1..=16`).
     In(u8),
     // --- TileF32-only scalar & multi-band reductions ---
+    /// Base-2 logarithm.
     Log2,
+    /// Decibels from power: `10 * log10(x)`.
     Db,
+    /// Sign: `-1`, `0` or `1` (`NaN` stays `NaN`).
     Sign,
+    /// Round toward zero.
     Trunc,
+    /// `clip(x, lo, hi)`: clamp `x` to `[lo, hi]`.
     Clip,
+    /// Median of the payload count of operands.
     Median(u8),
+    /// Population standard deviation of the payload count of operands.
     Std(u8),
+    /// Population variance of the payload count of operands.
     Var(u8),
     // --- TileF32-only spatial neighborhood operators ---
+    /// Windowed `NaN`-ignoring maximum over a `(2r+1)²` neighborhood.
     FocalMax,
+    /// Windowed `NaN`-ignoring minimum over a `(2r+1)²` neighborhood.
     FocalMin,
+    /// Windowed mean of finite samples over a `(2r+1)²` neighborhood.
     FocalMean,
+    /// Windowed population standard deviation of finite samples over a `(2r+1)²` neighborhood.
     FocalStd,
+    /// 3×3 Sobel derivative along x (pixel units).
     Dx,
+    /// 3×3 Sobel derivative along y (pixel units).
     Dy,
+    /// 3×3 Sobel gradient magnitude `hypot(dx, dy)`.
     Grad,
     // --- PointF64-only numexpr functions ---
+    /// C `fmod` remainder (sign of the dividend).
     Fmod,
+    /// Inverse hyperbolic sine.
     Arcsinh,
+    /// Inverse hyperbolic cosine.
     Arccosh,
+    /// Inverse hyperbolic tangent.
     Arctanh,
+    /// Real part (identity for real inputs).
     Real,
+    /// `1` with the shape of the operand.
     OnesLike,
 }
 
@@ -365,66 +419,116 @@ impl ParseOptions {
     }
 }
 
+/// Lexical token produced by [`tokenize`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Token<'a> {
+    /// Numeric literal.
     Num {
+        /// Parsed value.
         value: f64,
+        /// Whether the literal was written with `.` or an exponent.
         is_float: bool,
+        /// The value as `u32` when written as a plain whole number that fits.
         int_val: Option<u32>,
     },
+    /// Identifier (band name, `nan`, or function name).
     Ident(&'a str),
+    /// `+`
     Plus,
+    /// `-`
     Minus,
+    /// `*`
     Star,
+    /// `/`
     Slash,
+    /// `//` (floor division)
     SlashSlash,
+    /// `%`
     Percent,
+    /// `**`
     Pow,
+    /// `^` (power alias in the tile dialect)
     Caret,
+    /// `&`
     Amp,
+    /// `|`
     Pipe,
+    /// `~`
     Tilde,
+    /// `(`
     LParen,
+    /// `)`
     RParen,
+    /// `,`
     Comma,
+    /// `<`
     Lt,
+    /// `<=`
     Le,
+    /// `>`
     Gt,
+    /// `>=`
     Ge,
+    /// `==`
     EqEq,
+    /// `!=`
     BangEq,
+    /// `<<`
     Shl,
+    /// `>>`
     Shr,
 }
 
+/// Prefix unary operator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnaryOp {
+    /// Arithmetic negation `-x`.
     Neg,
+    /// `~x`: logical NOT on booleans, bitwise NOT on whole numbers.
     Not,
 }
 
+/// Binary arithmetic / bitwise operator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BinaryOp {
+    /// `+`
     Add,
+    /// `-`
     Sub,
+    /// `*`
     Mul,
+    /// `/`
     Div,
+    /// `//` (floor division)
     FloorDiv,
+    /// `%` (floored remainder)
     Mod,
+    /// `**` (or `^`)
     Pow,
+    /// `&`
     BitAnd,
+    /// `|`
     BitOr,
+    /// `<<`
     Shl,
+    /// `>>`
     Shr,
 }
 
+/// Comparison operator; comparisons yield `1` (true) or `0` (false).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CmpOp {
+    /// `<`
     Lt,
+    /// `<=`
     Le,
+    /// `>`
     Gt,
+    /// `>=`
     Ge,
+    /// `==`
     Eq,
+    /// `!=`
     Ne,
 }
 
@@ -455,30 +559,52 @@ pub(crate) fn push_unique<T: PartialEq>(list: &mut Vec<T>, item: T) -> usize {
     }
 }
 
+/// Canonical expression tree produced by [`parse_expr`].
+///
+/// Size and height are bounded by [`MAX_AST_NODES`] and [`MAX_AST_DEPTH`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr<'a> {
+    /// Numeric literal.
     Num {
+        /// Parsed value.
         value: f64,
+        /// Whether the literal was written with `.` or an exponent.
         is_float: bool,
+        /// The value as `u32` when written as a plain whole number that fits.
         int_val: Option<u32>,
     },
+    /// Identifier: a band (`b1`..), or `nan`.
     Ident(&'a str),
+    /// Prefix unary operation.
     Unary {
+        /// Operator.
         op: UnaryOp,
+        /// Operand.
         expr: Box<Expr<'a>>,
     },
+    /// Binary arithmetic or bitwise operation.
     Binary {
+        /// Operator.
         op: BinaryOp,
+        /// Left operand.
         lhs: Box<Expr<'a>>,
+        /// Right operand.
         rhs: Box<Expr<'a>>,
     },
+    /// Comparison (non-chaining).
     Cmp {
+        /// Operator.
         op: CmpOp,
+        /// Left operand.
         lhs: Box<Expr<'a>>,
+        /// Right operand.
         rhs: Box<Expr<'a>>,
     },
+    /// Function call `name(args...)`.
     Call {
+        /// Function name as written.
         name: &'a str,
+        /// Call arguments in order.
         args: Vec<Expr<'a>>,
     },
 }

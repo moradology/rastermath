@@ -18,12 +18,19 @@ use std::cell::RefCell;
 /// Spatial neighborhood operator defining an [`crate::vm::ExprStage`] boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpatialOp {
+    /// Windowed `NaN`-ignoring maximum over a `(2r+1)²` neighborhood.
     FocalMax,
+    /// Windowed `NaN`-ignoring minimum over a `(2r+1)²` neighborhood.
     FocalMin,
+    /// Windowed mean of finite samples over a `(2r+1)²` neighborhood.
     FocalMean,
+    /// Windowed population standard deviation of finite samples over a `(2r+1)²` neighborhood.
     FocalStd,
+    /// 3×3 Sobel derivative along x (pixel units).
     Dx,
+    /// 3×3 Sobel derivative along y (pixel units).
     Dy,
+    /// 3×3 Sobel gradient magnitude `hypot(dx, dy)`.
     Grad,
 }
 

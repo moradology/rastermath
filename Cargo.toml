@@ -9,13 +9,28 @@ description = "Raster band-math expression parser, SIMD bytecode VM, focal ops, 
 readme = "README.md"
 keywords = ["raster", "gis", "band-math", "simd", "expression"]
 categories = ["science::geo", "algorithms", "mathematics"]
+include = ["/src/**", "/tests/**", "/Cargo.toml", "/README.md", "/LICENSE"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[features]
+default = []
+# Disable every explicit SIMD kernel (today: `wasm32` `simd128`) and use the portable scalar /
+# auto-vectorized paths. Used to run Miri and to A/B-test SIMD kernels against scalar.
+force-scalar = []
 
 [dependencies]
 
 [lints.rust]
+missing_docs = "warn"
+missing_debug_implementations = "warn"
 unreachable_pub = "warn"
 unsafe_op_in_unsafe_fn = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(docsrs)"] }
 
 [lints.clippy]
+undocumented_unsafe_blocks = "deny"
 # Index-based tight loops are intentional in SIMD/stack kernels.
 needless_range_loop = "allow"
