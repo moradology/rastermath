@@ -376,22 +376,22 @@ macro_rules! supports_point {
 }
 pub(crate) use supports_point;
 
-#[cfg(test)]
 mod cases {
     /// One declared input and the result each dialect must produce for it.
+    #[doc(hidden)]
     #[derive(Debug)]
-    pub(crate) struct PilotCase {
-        pub(crate) args: &'static [f64],
+    pub struct PilotCase {
+        pub args: &'static [f64],
         /// Expected point result for operations that support the point dialect.
-        pub(crate) point: f64,
+        pub point: f64,
         /// Tile rendering (`expr_vm` scalar and row, WGSL).
-        pub(crate) tile: f32,
+        pub tile: f32,
     }
 
     impl PilotCase {
         /// `got` matches `want` when both are NaN, or the signs agree and the relative error is
         /// within `rel` (exact for zeros and infinities).
-        pub(crate) fn matches(got: f64, want: f64, rel: f64) -> bool {
+        pub fn matches(got: f64, want: f64, rel: f64) -> bool {
             (got.is_nan() && want.is_nan())
                 || (got.is_sign_negative() == want.is_sign_negative()
                     && (got == want
@@ -402,19 +402,20 @@ mod cases {
     }
 
     /// A declared operation, every spelling the tile dialect accepts, and its cases.
+    #[doc(hidden)]
     #[derive(Debug)]
-    pub(crate) struct PilotOpCases {
-        pub(crate) name: &'static str,
-        pub(crate) tile_aliases: &'static [&'static str],
-        pub(crate) arity: usize,
+    pub struct PilotOpCases {
+        pub name: &'static str,
+        pub tile_aliases: &'static [&'static str],
+        pub arity: usize,
         #[cfg(test)]
-        pub(crate) supports_point: bool,
-        pub(crate) cases: &'static [PilotCase],
+        pub supports_point: bool,
+        pub cases: &'static [PilotCase],
     }
 
     impl PilotOpCases {
         /// The call expression over `b1`.. for `spelling`.
-        pub(crate) fn call(&self, spelling: &str) -> String {
+        pub fn call(&self, spelling: &str) -> String {
             let args: Vec<String> = (1..=self.arity).map(|i| format!("b{i}")).collect();
             format!("{spelling}({})", args.join(", "))
         }
@@ -435,7 +436,8 @@ mod cases {
                 $point_kind:ident($($point_arg:tt)*), $vm_scalar:path, $vm_row_kind:ident($($vm_row_arg:tt)*), $wire:literal, $wgsl_fn:literal, cases $cases:tt;)*
         ) => {
             /// Declared cases for every shared operation; the kernel and GPU parity tests iterate it.
-            pub(crate) const PILOT_EXPR_CASES: &[PilotOpCases] = &[$(
+            #[doc(hidden)]
+        pub const PILOT_EXPR_CASES: &[PilotOpCases] = &[$(
                 PilotOpCases {
                     name: $name,
                     tile_aliases: &[$($alias),*],
@@ -450,8 +452,7 @@ mod cases {
 
     with_pilot_expr_ops!(emit_pilot_cases);
 }
-#[cfg(test)]
-pub(crate) use cases::*;
+pub use cases::*;
 
 #[cfg(test)]
 mod tests;
