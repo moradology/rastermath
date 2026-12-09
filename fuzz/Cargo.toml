@@ -1,0 +1,34 @@
+[package]
+name = "rastermath-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+arbitrary = { version = "1", features = ["derive"] }
+rastermath = { path = ".." }
+
+[features]
+# Fuzz the portable scalar paths only (mirrors `rastermath/force-scalar`).
+force-scalar = ["rastermath/force-scalar"]
+
+# Keep the fuzz crate out of any parent workspace.
+[workspace]
+
+[[bin]]
+name = "expr_frontends"
+path = "fuzz_targets/expr_frontends.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "row_parity"
+path = "fuzz_targets/row_parity.rs"
+test = false
+doc = false
+bench = false

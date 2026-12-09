@@ -1,0 +1,77 @@
+//! Scalar-vs-row parity over edge-case `f32` bit patterns, plus replay of the `row_parity`
+//! fuzz inputs: the committed seeds (`fuzz/seeds/row_parity`, including past findings) and
+//! any local `fuzz/corpus/row_parity` / `fuzz/artifacts/row_parity`.
+//!
+//! On `wasm32-wasip1`, run under `wasmtime --dir <repo>` so the corpus is readable; CI runs
+//! this with and without `-C target-feature=+simd128`.
+
+#[path = "support/row_parity.rs"]
+mod row_parity;
+
+const EDGE_BITS: &[u32] = &[
+    0x0000_0000, // +0
+    0x8000_0000, // -0
+    0x0000_0001, // smallest +subnormal
+    0x8000_0001, // smallest -subnormal
+    0x007f_ffff, // largest subnormal
+    0x0080_0000, // MIN_POSITIVE
+    0x3f80_0000, // 1
+    0xbf80_0000, // -1
+    0x3f00_0000, // 0.5
+    0x4000_0000, // 2
+    0x4120_0000, // 10
+    0x42c8_0000, // 100
+    0x7f7f_ffff, // MAX
+    0xff7f_ffff, // MIN
+    0x7f80_0000, // +inf
+    0xff80_0000, // -inf
+    0x7fc0_0000, // quiet NaN
+    0xffc0_0000, // negative quiet NaN
+    0x7fc0_0001, // NaN with payload
+    0x7f80_0001, // signalling NaN
+    0x4b80_0000, // 2^24
+    0x4f80_0000, // 2^32
+];
+
+#[test]
+fn row_parity_on_edge_bit_patterns() {
+    let exprs = row_parity::exprs();
+    let edge: Vec<u8> = EDGE_BITS.iter().flat_map(|b| b.to_le_bytes()).collect();
+    for sel in 0..exprs.len() {
+        for w in 0..row_parity::WIDTHS.len() {
+            // Several rotations so each band sees each edge value at each lane.
+            for rot in [0usize, 1, 5, 11] {
+                let mut data = vec![sel as u8, w as u8];
+                data.extend_from_slice(&edge[rot * 4..]);
+                data.extend_from_slice(&edge[..rot * 4]);
+                // Selector bytes wrap at 256; index exprs beyond that via the modulo.
+                if sel < 256 {
+                    row_parity::check(&data, &exprs);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn row_parity_replays_fuzz_corpus() {
+    let exprs = row_parity::exprs();
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz");
+    let mut replayed = 0usize;
+    for dir in [
+        "seeds/row_parity",
+        "corpus/row_parity",
+        "artifacts/row_parity",
+    ] {
+        let Ok(entries) = std::fs::read_dir(root.join(dir)) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if let Ok(data) = std::fs::read(entry.path()) {
+                row_parity::check(&data, &exprs);
+                replayed += 1;
+            }
+        }
+    }
+    eprintln!("replayed {replayed} row_parity corpus inputs");
+}

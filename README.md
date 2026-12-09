@@ -50,6 +50,19 @@ CI runs the test suite on `x86_64` and `aarch64` (`ubuntu-24.04-arm`), under Mir
 
 Parsing is bounded: at most `ast::MAX_EXPR_TOKENS` tokens, `ast::MAX_AST_NODES` nodes, and a tree height of `ast::MAX_AST_DEPTH`, so oversized or degenerate input (for example, a million-term `a+a+…` chain) returns an error instead of overflowing the stack. Bytecode built outside the compiler should go through `ExprProgram::try_from_pointwise_ops` or `ExprProgram::validate`. `focal::try_eval_spatial_op` checks dimensions with checked arithmetic.
 
+## Fuzzing
+
+`fuzz/` is a [`cargo-fuzz`](https://github.com/rust-fuzz/cargo-fuzz) crate with two targets:
+
+- `expr_frontends`: arbitrary strings, long flat chains and deep nesting through the parser (both dialects), the VM compiler and the point evaluator. It checks that nothing panics or overflows the stack, that node and depth limits hold, that compiled bytecode validates, and that the front ends agree on equivalent expressions.
+- `row_parity`: the scalar evaluator against `eval_row` at widths 1–9 (plus 16 and 64) over arbitrary `f32` bit patterns. Results must match bit-for-bit, except where a documented tolerance applies (`atan2` and wasm `simd128` kernels).
+
+```sh
+cd fuzz && cargo +nightly fuzz run row_parity seeds/row_parity
+```
+
+`tests/row_parity.rs` replays `fuzz/seeds/row_parity` (and any local corpus) as an ordinary test, which CI also runs on `wasm32-wasip1` with `simd128`.
+
 ## License
 
 [MIT](LICENSE)

@@ -535,6 +535,13 @@ fn eval_sin_cos_row_wasm(s: &mut [f32], is_cos: bool) {
             let neg_mask = i32x4_ne(v128_and(q, v_i2), v_i0);
             let val = v128_bitselect(cos_r, sin_r, use_cos);
             let res = v128_xor(val, v128_and(neg_mask, v_sign_bit));
+            // `sin(±0) == ±0`: Cody-Waite reduction turns `-0 - (-0 * hi)` into `+0`, so pass
+            // exact zeros through unchanged to keep the sign (scalar parity).
+            let res = if is_cos {
+                res
+            } else {
+                v128_bitselect(x, res, f32x4_eq(x, f32x4_splat(0.0)))
+            };
             v128_store(ptr.add(i) as *mut v128, res);
         }
         i += 4;

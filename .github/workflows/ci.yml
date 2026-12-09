@@ -59,11 +59,11 @@ jobs:
       - name: test wasm32-wasip1 (scalar) under wasmtime
         run: cargo test --target wasm32-wasip1
         env:
-          CARGO_TARGET_WASM32_WASIP1_RUNNER: wasmtime
+          CARGO_TARGET_WASM32_WASIP1_RUNNER: wasmtime --dir=${{ github.workspace }}
       - name: test wasm32-wasip1 +simd128 under wasmtime
         run: cargo test --target wasm32-wasip1
         env:
-          CARGO_TARGET_WASM32_WASIP1_RUNNER: wasmtime
+          CARGO_TARGET_WASM32_WASIP1_RUNNER: wasmtime --dir=${{ github.workspace }}
           RUSTFLAGS: -C target-feature=+simd128
 
   miri:
@@ -91,3 +91,23 @@ jobs:
           --skip vm::tests::fast_tan_asin_acos_hyperbolics_accuracy_and_edge_cases_1324
           --skip vm::tests::focal_ops_match_brute_force_reference_and_constant_10k_std_is_zero
           --skip vm::tests::stage_scratch_is_bounded_after_oversized_focal_eval_1629
+
+  fuzz:
+    name: fuzz smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - run: cargo install cargo-fuzz --locked
+      - run: cargo check --manifest-path fuzz/Cargo.toml
+      - name: expr_frontends (60s)
+        working-directory: fuzz
+        run: cargo fuzz run expr_frontends -- -max_total_time=60 -rss_limit_mb=4096
+      - name: row_parity (60s, seeded)
+        working-directory: fuzz
+        run: |
+          mkdir -p corpus/row_parity
+          cargo fuzz run row_parity corpus/row_parity seeds/row_parity -- -max_total_time=60
