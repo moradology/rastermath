@@ -1,0 +1,21 @@
+[package]
+name = "rastermath"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+repository = "https://github.com/moradology/rastermath"
+description = "Raster band-math expression parser, SIMD bytecode VM, focal ops, and a stable wire-opcode IR for GPU backends"
+readme = "README.md"
+keywords = ["raster", "gis", "band-math", "simd", "expression"]
+categories = ["science::geo", "algorithms", "mathematics"]
+
+[dependencies]
+
+[lints.rust]
+unreachable_pub = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+# Index-based tight loops are intentional in SIMD/stack kernels.
+needless_range_loop = "allow"
