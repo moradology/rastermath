@@ -75,3 +75,27 @@ fn row_parity_replays_fuzz_corpus() {
     }
     eprintln!("replayed {replayed} row_parity corpus inputs");
 }
+
+#[test]
+fn exact_expressions_never_get_approximation_tolerance() {
+    for e in [
+        "b1",
+        "b1 + b2 * b3",
+        "sqrt(b1)",
+        "where(b1 > b2, b1, b2)",
+        "median(b1, b2, b3)",
+    ] {
+        assert!(!row_parity::uses_simd_approximation(e), "{e}");
+        assert!(!row_parity::approximate(e), "{e}");
+    }
+    for e in [
+        "sin(b1)",
+        "b1 ** b2",
+        "b1 ^ 2",
+        "arctan(b1)",
+        "db(b1)",
+        "exp(b1)",
+    ] {
+        assert!(row_parity::uses_simd_approximation(e), "{e}");
+    }
+}

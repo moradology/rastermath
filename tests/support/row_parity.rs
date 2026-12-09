@@ -85,8 +85,17 @@ const EXPLICIT_SIMD: bool = cfg!(all(
 ));
 
 /// Whether `expr`'s row kernels are allowed the documented approximation tolerance.
-fn approximate(expr: &str) -> bool {
-    EXPLICIT_SIMD || expr.contains("atan2") || expr.contains("arctan2")
+pub(crate) fn approximate(expr: &str) -> bool {
+    (EXPLICIT_SIMD && uses_simd_approximation(expr))
+        || expr.contains("atan2")
+        || expr.contains("arctan2")
+}
+
+/// Whether `expr` can reach a `simd128` transcendental kernel (polynomial approximations).
+/// Exact operations (loads, arithmetic, comparisons, `sqrt`, ...) must stay bit-exact.
+pub(crate) fn uses_simd_approximation(expr: &str) -> bool {
+    const NAMES: [&str; 8] = ["exp", "log", "ln", "sin", "cos", "tan", "db", "pow"];
+    NAMES.iter().any(|n| expr.contains(n)) || expr.contains("**") || expr.contains('^')
 }
 
 fn parity_ok(scalar: f32, row: f32, approx: bool) -> bool {
