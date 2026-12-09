@@ -1445,3 +1445,140 @@ fn transcendental_rows_match_scalar_and_edge_cases_1324() {
         }
     }
 }
+
+#[test]
+fn try_from_pointwise_ops_rejects_stack_underflow() {
+    for ops in [
+        vec![Op::Add],
+        vec![Op::LoadBand(0), Op::Add],
+        vec![Op::Neg],
+        vec![Op::LoadBand(0), Op::LoadBand(0), Op::Where],
+        vec![Op::LoadBand(0), Op::LoadBand(0), Op::In(2)],
+        vec![Op::LoadBand(0), Op::Median(2)],
+        vec![Op::LoadBand(0), Op::Arctan2],
+    ] {
+        let err = ExprProgram::try_from_pointwise_ops(ops.clone(), vec![1]).unwrap_err();
+        assert!(err.contains("underflow"), "{ops:?}: {err}");
+    }
+}
+
+#[test]
+fn try_from_pointwise_ops_rejects_stack_overflow() {
+    let mut ops = vec![Op::PushConst(1.0); MAX_VM_STACK + 1];
+    ops.extend(std::iter::repeat_n(Op::Add, MAX_VM_STACK));
+    let err = ExprProgram::try_from_pointwise_ops(ops, vec![]).unwrap_err();
+    assert!(err.contains("exceeds limit"), "{err}");
+
+    // Exactly MAX_VM_STACK deep is fine.
+    let mut ops = vec![Op::PushConst(1.0); MAX_VM_STACK];
+    ops.extend(std::iter::repeat_n(Op::Add, MAX_VM_STACK - 1));
+    let prog = ExprProgram::try_from_pointwise_ops(ops, vec![]).unwrap();
+    assert_eq!(prog.max_depth as usize, MAX_VM_STACK);
+    assert_eq!(prog.eval(&[]), MAX_VM_STACK as f32);
+}
+
+#[test]
+fn try_from_pointwise_ops_rejects_bad_band_and_stage_refs() {
+    let err = ExprProgram::try_from_pointwise_ops(vec![Op::LoadBand(1)], vec![1]).unwrap_err();
+    assert!(err.contains("LoadBand(1) out of range"), "{err}");
+    let err = ExprProgram::try_from_pointwise_ops(vec![Op::LoadBand(0)], vec![]).unwrap_err();
+    assert!(err.contains("out of range"), "{err}");
+    let err = ExprProgram::try_from_pointwise_ops(vec![Op::LoadStage(0)], vec![1]).unwrap_err();
+    assert!(err.contains("LoadStage(0) out of range"), "{err}");
+    let too_many: Vec<u16> = (1..=MAX_EXPR_BANDS as u16 + 1).collect();
+    assert!(ExprProgram::try_from_pointwise_ops(vec![Op::LoadBand(0)], too_many).is_err());
+}
+
+#[test]
+fn try_from_pointwise_ops_rejects_bad_final_depth_and_immediates() {
+    for (ops, needle) in [
+        (vec![], "exactly one"),
+        (vec![Op::PushConst(1.0), Op::PushConst(2.0)], "exactly one"),
+        (vec![Op::LoadBand(0), Op::In(0)], "In(0)"),
+        (vec![Op::LoadBand(0), Op::Median(0)], "Median(0)"),
+        (
+            vec![Op::LoadBand(0); 1]
+                .into_iter()
+                .chain([Op::Var(MAX_EXPR_BANDS as u8 + 1)])
+                .collect(),
+            "Var",
+        ),
+    ] {
+        let err = ExprProgram::try_from_pointwise_ops(ops.clone(), vec![1]).unwrap_err();
+        assert!(err.contains(needle), "{ops:?}: {err}");
+    }
+}
+
+#[test]
+#[should_panic(expected = "invalid bytecode")]
+fn from_pointwise_ops_panics_instead_of_reaching_the_evaluator() {
+    let _ = ExprProgram::from_pointwise_ops(vec![Op::LoadBand(0), Op::Add], vec![1], 8);
+}
+
+#[test]
+fn from_pointwise_ops_raises_an_underestimated_depth_hint() {
+    // (b1 + b2) * (b1 - b2) peaks at depth 3; a stale hint of 1 must not shrink the stack.
+    let ops = vec![
+        Op::LoadBand(0),
+        Op::LoadBand(1),
+        Op::Add,
+        Op::LoadBand(0),
+        Op::LoadBand(1),
+        Op::Sub,
+        Op::Mul,
+    ];
+    let prog = ExprProgram::from_pointwise_ops(ops.clone(), vec![1, 2], 1);
+    assert_eq!(prog.max_depth, 3);
+    let mut out = [0.0f32; 4];
+    prog.eval_row(&[[3.0; 4], [1.0; 4]], &mut out);
+    assert_eq!(out, [8.0; 4]);
+    // Larger hints are still honoured (cogzilla passes 8 / 16 for presets).
+    let prog = ExprProgram::from_pointwise_ops(ops, vec![1, 2], 16);
+    assert_eq!(prog.max_depth, 16);
+    prog.validate().unwrap();
+}
+
+#[test]
+fn compiled_programs_always_validate() {
+    for expr in [
+        "(b2 - b1) / (b2 + b1)",
+        "where(b1 > 0, in(b2, 1, 2, 3), median(b1, b2, b3))",
+        "focal_max(b1, 2) + grad(focal_mean(b2 * 2, 3))",
+        "where(focal_max(in(b2, 3, 8, 9), 4), nan, b1)",
+        "dx(dy(b1)) - focal_std(b1, 1)",
+    ] {
+        let prog = ExprProgram::compile(expr).unwrap();
+        prog.validate().unwrap_or_else(|e| panic!("{expr}: {e}"));
+    }
+}
+
+#[test]
+fn validate_rejects_hand_assembled_bad_programs() {
+    let good = ExprProgram::compile("focal_max(b1, 2) + b1").unwrap();
+    good.validate().unwrap();
+
+    let mut bad = good.clone();
+    bad.max_depth = 0;
+    assert!(bad.validate().unwrap_err().contains("max_depth"));
+
+    let mut bad = good.clone();
+    bad.stages[0].radius = 0;
+    assert!(bad.validate().unwrap_err().contains("radius"));
+
+    let mut bad = good.clone();
+    bad.halo_px = 1;
+    assert!(bad.validate().unwrap_err().contains("halo"));
+
+    let mut bad = good.clone();
+    bad.stages[0].input_ops = vec![Op::LoadStage(0)];
+    assert!(
+        bad.validate()
+            .unwrap_err()
+            .contains("LoadStage(0) out of range")
+    );
+
+    let mut bad = ExprProgram::compile("grad(b1)").unwrap();
+    bad.stages[0].radius = 2;
+    bad.halo_px = 2;
+    assert!(bad.validate().unwrap_err().contains("radius"));
+}

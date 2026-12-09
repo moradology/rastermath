@@ -437,3 +437,57 @@ fn focal_scratch_reuse_across_varying_sizes_has_no_stale_state() {
         );
     }
 }
+
+#[test]
+fn gradient_with_non_unit_radius_is_a_runtime_error() {
+    let src = [0.0f32; 25];
+    let mut out = [0.0f32; 1];
+    for op in [SpatialOp::Dx, SpatialOp::Dy, SpatialOp::Grad] {
+        for radius in [0, 2] {
+            let err = try_eval_spatial_op(op, &src, 1, 1, radius, &mut out).unwrap_err();
+            assert!(err.contains("radius 1"), "{err}");
+        }
+        try_eval_spatial_op(op, &src[..9], 1, 1, 1, &mut out).unwrap();
+    }
+}
+
+#[test]
+#[should_panic(expected = "requires radius 1")]
+fn eval_spatial_op_panics_on_gradient_radius_in_release_too() {
+    let src = [0.0f32; 25];
+    let mut out = [0.0f32; 1];
+    eval_spatial_op(SpatialOp::Grad, &src, 1, 1, 2, &mut out);
+}
+
+#[test]
+fn overflowing_dimensions_are_rejected() {
+    let mut out = [0.0f32; 4];
+    for op in [SpatialOp::FocalMax, SpatialOp::FocalMean, SpatialOp::Dx] {
+        for (w, h, r) in [
+            (usize::MAX, 1, 1),
+            (1, usize::MAX, 1),
+            (usize::MAX / 2, 3, 1),
+            (1 << (usize::BITS / 2), 1 << (usize::BITS / 2), 1),
+        ] {
+            let err = try_eval_spatial_op(op, &[], w, h, r, &mut out).unwrap_err();
+            assert!(err.contains("overflow"), "{op:?} {w}x{h}: {err}");
+        }
+    }
+    let err =
+        try_eval_spatial_op(SpatialOp::FocalMax, &[], 1, 1, usize::MAX, &mut out).unwrap_err();
+    assert!(err.contains("overflow"), "{err}");
+}
+
+#[test]
+fn short_buffers_are_rejected() {
+    let src = [1.0f32; 15];
+    let mut out = [0.0f32; 4];
+    // 2x2 output with radius 1 needs a 4x4 = 16 sample input.
+    let err = try_eval_spatial_op(SpatialOp::FocalMax, &src, 2, 2, 1, &mut out).unwrap_err();
+    assert!(err.contains("input"), "{err}");
+    let src = [1.0f32; 16];
+    let err = try_eval_spatial_op(SpatialOp::FocalMax, &src, 2, 2, 1, &mut out[..3]).unwrap_err();
+    assert!(err.contains("output"), "{err}");
+    try_eval_spatial_op(SpatialOp::FocalMax, &src, 2, 2, 1, &mut out).unwrap();
+    assert_eq!(out, [1.0; 4]);
+}

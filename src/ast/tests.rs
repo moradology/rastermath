@@ -1,3 +1,4 @@
+use super::{MAX_AST_DEPTH, MAX_AST_NODES, MAX_EXPR_TOKENS, ParseOptions, parse_expr, tokenize};
 use crate::point::Program as PointProgram;
 use crate::vm::ExprProgram;
 
@@ -301,4 +302,59 @@ fn expr_dialect_corpus_signed_zero_tiny_mod_case_and_shift_width() {
     // 7. PointF64 result policy on infinite band input (non-NaN triggers nan_to_num).
     let pt_inf = PointProgram::parse("b1 + 1", 1).unwrap();
     assert_eq!(pt_inf.eval(0, &[f64::INFINITY]), f64::MAX);
+}
+
+/// Run `f` on a thread with a deliberately small stack so a recursion regression overflows.
+#[cfg(not(target_family = "wasm"))]
+fn on_small_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    std::thread::Builder::new()
+        .stack_size(256 * 1024)
+        .spawn(f)
+        .unwrap()
+        .join()
+        .unwrap()
+}
+
+/// `wasm32` test runners have no threads; run inline on the main stack.
+#[cfg(target_family = "wasm")]
+fn on_small_stack<T>(f: impl FnOnce() -> T) -> T {
+    f()
+}
+
+#[test]
+fn million_term_flat_chain_errors_without_stack_overflow() {
+    on_small_stack(|| {
+        let expr = vec!["b1"; 1_000_000].join("+");
+        let err = parse_expr(&expr, ParseOptions::expr_vm()).unwrap_err();
+        assert!(err.contains("tokens") || err.contains("deeper"), "{err}");
+        assert!(crate::vm::ExprProgram::compile_with_limit(&expr, usize::MAX).is_err());
+        assert!(PointProgram::parse(&expr, 1).is_err());
+    });
+}
+
+#[test]
+fn flat_chain_beyond_tree_depth_limit_errors() {
+    on_small_stack(|| {
+        // Fits within the token budget but exceeds MAX_AST_DEPTH.
+        let expr = vec!["b1"; MAX_AST_DEPTH + 1].join("-");
+        let err = parse_expr(&expr, ParseOptions::expr_vm()).unwrap_err();
+        assert!(err.contains("deeper than"), "{err}");
+        // Just under the limit still parses (and drops) fine on a small stack.
+        let ok = vec!["b1"; MAX_AST_DEPTH / 2].join("-");
+        parse_expr(&ok, ParseOptions::expr_vm()).unwrap();
+    });
+}
+
+#[test]
+fn wide_call_beyond_node_limit_errors() {
+    let expr = format!("f({})", vec!["1"; MAX_AST_NODES + 1].join(","));
+    let err = parse_expr(&expr, ParseOptions::expr_vm()).unwrap_err();
+    assert!(err.contains("AST nodes"), "{err}");
+}
+
+#[test]
+fn tokenizer_rejects_oversized_input() {
+    let expr = "( ".repeat(MAX_EXPR_TOKENS + 1);
+    let err = tokenize(&expr).unwrap_err();
+    assert!(err.contains("tokens"), "{err}");
 }

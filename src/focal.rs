@@ -457,6 +457,11 @@ fn sobel_grad_2d(src: &[f32], out_w: usize, out_h: usize, op: SpatialOp, out: &m
 
 /// Evaluate a single 2D spatial focal or gradient operator over a `(out_w + 2*radius) x (out_h + 2*radius)`
 /// input plane, writing the `out_w x out_h` interior result into `out`.
+///
+/// # Panics
+///
+/// Panics if the arguments are invalid (see [`try_eval_spatial_op`]): a dimension product
+/// overflows `usize`, `src` or `out` is too short, or a gradient operator (`dx` / `dy` / `grad`) is given `radius != 1`.
 pub fn eval_spatial_op(
     op: SpatialOp,
     src: &[f32],
@@ -465,8 +470,68 @@ pub fn eval_spatial_op(
     radius: usize,
     out: &mut [f32],
 ) {
+    if let Err(e) = try_eval_spatial_op(op, src, out_w, out_h, radius, out) {
+        panic!("eval_spatial_op: {e}");
+    }
+}
+
+/// Fallible [`eval_spatial_op`]: validates all dimensions with checked arithmetic before
+/// touching any buffer.
+///
+/// Returns an error if `out_w + 2*radius`, `out_h + 2*radius`, their product, or
+/// `out_w * out_h` overflows `usize`; if `src` / `out` are shorter than required; or if a Sobel gradient (`dx`, `dy`, `grad`) is given
+/// `radius != 1`. Empty outputs (`out_w == 0 || out_h == 0`) are a no-op.
+///
+/// ```
+/// use rastermath::focal::{SpatialOp, try_eval_spatial_op};
+///
+/// let src = [1.0f32; 9];
+/// let mut out = [0.0f32; 1];
+/// try_eval_spatial_op(SpatialOp::FocalMean, &src, 1, 1, 1, &mut out).unwrap();
+/// assert_eq!(out[0], 1.0);
+/// assert!(try_eval_spatial_op(SpatialOp::Grad, &src, 1, 1, 2, &mut out).is_err());
+/// ```
+pub fn try_eval_spatial_op(
+    op: SpatialOp,
+    src: &[f32],
+    out_w: usize,
+    out_h: usize,
+    radius: usize,
+    out: &mut [f32],
+) -> Result<(), String> {
+    let is_gradient = matches!(op, SpatialOp::Dx | SpatialOp::Dy | SpatialOp::Grad);
+    if is_gradient && radius != 1 {
+        return Err(format!(
+            "'{}' is a 3x3 stencil and requires radius 1 (got {radius})",
+            op.name()
+        ));
+    }
     if out_w == 0 || out_h == 0 {
-        return;
+        return Ok(());
+    }
+    let overflow = || format!("'{}' dimensions overflow usize", op.name());
+    let pad = radius.checked_mul(2).ok_or_else(overflow)?;
+    let in_w = out_w.checked_add(pad).ok_or_else(overflow)?;
+    let in_h = out_h.checked_add(pad).ok_or_else(overflow)?;
+    let in_len = in_w.checked_mul(in_h).ok_or_else(overflow)?;
+    let out_len = out_w.checked_mul(out_h).ok_or_else(overflow)?;
+    // Gil–Werman column scratch is `(2r + 1) * out_w`.
+    pad.checked_add(1)
+        .and_then(|k| k.checked_mul(out_w))
+        .ok_or_else(overflow)?;
+    if src.len() < in_len {
+        return Err(format!(
+            "'{}' input has {} samples, needs {in_w}x{in_h} = {in_len}",
+            op.name(),
+            src.len()
+        ));
+    }
+    if out.len() < out_len {
+        return Err(format!(
+            "'{}' output has {} samples, needs {out_w}x{out_h} = {out_len}",
+            op.name(),
+            out.len()
+        ));
     }
     match op {
         SpatialOp::FocalMax => FOCAL_SCRATCH.with(|cell| {
@@ -486,10 +551,10 @@ pub fn eval_spatial_op(
             gil_werman_2d::<StdMonoid>(src, out_w, out_h, radius, &mut guard.0.std_buf, out);
         }),
         SpatialOp::Dx | SpatialOp::Dy | SpatialOp::Grad => {
-            debug_assert_eq!(radius, 1);
             sobel_grad_2d(src, out_w, out_h, op, out);
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]

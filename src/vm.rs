@@ -1633,52 +1633,87 @@ pub const MAX_VM_STACK: usize = 32;
 const MAX_STAGES: usize = 64;
 
 fn compute_max_depth(ops: &[Op]) -> Result<u8, String> {
+    validate_ops(ops, usize::MAX, usize::MAX)
+}
+
+/// `(pops, pushes)` stack effect of one opcode, or an error for an invalid immediate.
+fn op_stack_effect(op: Op) -> Result<(usize, usize), String> {
+    if let Some(pop_delta) = pilot_stack_pop_delta(op) {
+        return Ok((pop_delta + 1, 1));
+    }
+    Ok(match op {
+        Op::PushConst(_) | Op::LoadBand(_) | Op::LoadStage(_) => (0, 1),
+        Op::Add
+        | Op::Sub
+        | Op::Mul
+        | Op::Div
+        | Op::Mod
+        | Op::Pow
+        | Op::Lt
+        | Op::Le
+        | Op::Gt
+        | Op::Ge
+        | Op::Eq
+        | Op::Ne => (2, 1),
+        Op::Clip | Op::Where => (3, 1),
+        Op::In(n) => {
+            if !(1..=MAX_EXPR_BANDS).contains(&(n as usize)) {
+                return Err(format!(
+                    "In({n}) candidate count must be in 1..={MAX_EXPR_BANDS}"
+                ));
+            }
+            (n as usize + 1, 1)
+        }
+        Op::Median(n) | Op::Std(n) | Op::Var(n) => {
+            if !(1..=MAX_EXPR_BANDS).contains(&(n as usize)) {
+                return Err(format!(
+                    "{op:?} operand count must be in 1..={MAX_EXPR_BANDS}"
+                ));
+            }
+            (n as usize, 1)
+        }
+        // Remaining ops are unary (in-place on the stack top).
+        _ => (1, 1),
+    })
+}
+
+/// Validate VM bytecode and return its peak stack depth.
+///
+/// Checks that every opcode has enough operands (no stack underflow), that the stack never
+/// exceeds [`MAX_VM_STACK`], that `LoadBand` slots are `< n_bands` and `LoadStage` indices are
+/// `< n_stages`, that variadic immediates are in range, and that exactly one value remains.
+fn validate_ops(ops: &[Op], n_bands: usize, n_stages: usize) -> Result<u8, String> {
     let mut max_depth = 0usize;
     let mut depth = 0usize;
-    for &op in ops {
-        if let Some(pop_delta) = pilot_stack_pop_delta(op) {
-            depth = depth.saturating_sub(pop_delta);
-            continue;
-        }
+    for (pc, &op) in ops.iter().enumerate() {
         match op {
-            Op::PushConst(_) | Op::LoadBand(_) | Op::LoadStage(_) => {
-                depth += 1;
-                max_depth = max_depth.max(depth);
+            Op::LoadBand(slot) if slot as usize >= n_bands => {
+                return Err(format!(
+                    "op {pc}: LoadBand({slot}) out of range ({n_bands} used bands)"
+                ));
             }
-            Op::Add
-            | Op::Sub
-            | Op::Mul
-            | Op::Div
-            | Op::Mod
-            | Op::Pow
-            | Op::BitOr
-            | Op::BitXor
-            | Op::Shl
-            | Op::Shr
-            | Op::Bit
-            | Op::Lt
-            | Op::Le
-            | Op::Gt
-            | Op::Ge
-            | Op::Eq
-            | Op::Ne => {
-                depth = depth.saturating_sub(1);
-            }
-            Op::Clip | Op::Where => {
-                depth = depth.saturating_sub(2);
-            }
-            Op::In(n) => {
-                depth = depth.saturating_sub(n as usize);
-            }
-            Op::Median(n) | Op::Std(n) | Op::Var(n) => {
-                depth = depth.saturating_sub((n as usize).saturating_sub(1));
+            Op::LoadStage(idx) if idx as usize >= n_stages => {
+                return Err(format!(
+                    "op {pc}: LoadStage({idx}) out of range ({n_stages} available stages)"
+                ));
             }
             _ => {}
         }
+        let (pops, pushes) = op_stack_effect(op).map_err(|e| format!("op {pc}: {e}"))?;
+        depth = depth
+            .checked_sub(pops)
+            .ok_or_else(|| format!("op {pc}: stack underflow at {op:?}"))?
+            + pushes;
+        max_depth = max_depth.max(depth);
+        if max_depth > MAX_VM_STACK {
+            return Err(format!(
+                "expression nesting depth ({max_depth}) exceeds limit ({MAX_VM_STACK})"
+            ));
+        }
     }
-    if max_depth > MAX_VM_STACK {
+    if depth != 1 {
         return Err(format!(
-            "expression nesting depth ({max_depth}) exceeds limit ({MAX_VM_STACK})"
+            "bytecode must leave exactly one value on the stack (leaves {depth})"
         ));
     }
     Ok(max_depth as u8)
@@ -1736,6 +1771,16 @@ impl Drop for StageScratchGuard<'_> {
     }
 }
 
+fn validate_used_bands(used_bands: &[u16]) -> Result<(), String> {
+    if used_bands.len() > MAX_EXPR_BANDS {
+        return Err(format!(
+            "program references {} distinct bands (max {MAX_EXPR_BANDS})",
+            used_bands.len()
+        ));
+    }
+    Ok(())
+}
+
 thread_local! {
     static STAGE_SCRATCH: RefCell<StageEvalScratch> = RefCell::new(StageEvalScratch::new());
 }
@@ -1745,14 +1790,122 @@ impl ExprProgram {
     pub const MAX_HALO_PX: usize = 32;
 
     /// Construct a point-wise (`halo_pixels() == 0`) program from prebuilt bytecode.
+    ///
+    /// The bytecode is validated (see [`Self::try_from_pointwise_ops`]). `max_depth` is a
+    /// caller hint: the stored depth is the larger of the hint and the validated peak depth,
+    /// capped at [`MAX_VM_STACK`], so an under-estimated hint can no longer under-size the
+    /// evaluation stack.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the bytecode is malformed (stack underflow/overflow, out-of-range band slot,
+    /// `LoadStage` in a point-wise program, bad variadic immediate, or a final stack depth
+    /// other than 1). Use [`Self::try_from_pointwise_ops`] for untrusted bytecode.
     pub fn from_pointwise_ops(ops: Vec<Op>, used_bands: Vec<u16>, max_depth: u8) -> Self {
-        Self {
+        let mut prog = match Self::try_from_pointwise_ops(ops, used_bands) {
+            Ok(prog) => prog,
+            Err(e) => panic!("ExprProgram::from_pointwise_ops: invalid bytecode: {e}"),
+        };
+        prog.max_depth = prog.max_depth.max(max_depth.min(MAX_VM_STACK as u8));
+        prog
+    }
+
+    /// Fallible, validating constructor for a point-wise program from prebuilt bytecode.
+    ///
+    /// Returns an error unless `ops` is well-formed: every opcode has enough operands, the
+    /// stack never exceeds [`MAX_VM_STACK`], every `LoadBand(slot)` has
+    /// `slot < used_bands.len()`, there are no `LoadStage` ops, variadic immediates
+    /// (`In`, `Median`, `Std`, `Var`) are in `1..=MAX_EXPR_BANDS`, and exactly one value
+    /// remains on the stack. `used_bands` must hold at most [`MAX_EXPR_BANDS`] entries. The peak stack depth is computed from the bytecode.
+    ///
+    /// ```
+    /// use rastermath::{ExprProgram, Op};
+    ///
+    /// let ok = ExprProgram::try_from_pointwise_ops(vec![Op::LoadBand(0), Op::Neg], vec![1]);
+    /// assert_eq!(ok.unwrap().eval(&[2.0]), -2.0);
+    ///
+    /// // `Add` needs two operands.
+    /// assert!(ExprProgram::try_from_pointwise_ops(vec![Op::LoadBand(0), Op::Add], vec![1]).is_err());
+    /// ```
+    pub fn try_from_pointwise_ops(ops: Vec<Op>, used_bands: Vec<u16>) -> Result<Self, String> {
+        validate_used_bands(&used_bands)?;
+        let max_depth = validate_ops(&ops, used_bands.len(), 0)?;
+        Ok(Self {
             ops,
             used_bands,
             max_depth,
             stages: Vec::new(),
             halo_px: 0,
+        })
+    }
+
+    /// Validate the full program: root and stage bytecode, band and stage references,
+    /// recorded stack depths, spatial radii and halo bookkeeping.
+    ///
+    /// Programs from [`Self::compile`] and [`Self::try_from_pointwise_ops`] always pass. Use
+    /// this before evaluating an `ExprProgram` assembled by hand through its public fields.
+    pub fn validate(&self) -> Result<(), String> {
+        validate_used_bands(&self.used_bands)?;
+        if self.stages.len() > MAX_STAGES {
+            return Err(format!(
+                "program has {} spatial stages (max {MAX_STAGES})",
+                self.stages.len()
+            ));
         }
+        if self.halo_pixels() > Self::MAX_HALO_PX {
+            return Err(format!(
+                "halo ({} px) exceeds maximum allowed ({} px)",
+                self.halo_px,
+                Self::MAX_HALO_PX
+            ));
+        }
+        let depth = validate_ops(&self.ops, self.used_bands.len(), self.stages.len())
+            .map_err(|e| format!("root: {e}"))?;
+        if self.max_depth < depth {
+            return Err(format!(
+                "root: recorded max_depth {} is below the bytecode's peak depth {depth}",
+                self.max_depth
+            ));
+        }
+        for (i, stage) in self.stages.iter().enumerate() {
+            let depth = validate_ops(&stage.input_ops, self.used_bands.len(), i)
+                .map_err(|e| format!("stage {i}: {e}"))?;
+            if stage.input_max_depth < depth {
+                return Err(format!(
+                    "stage {i}: recorded input_max_depth {} is below the bytecode's peak depth {depth}",
+                    stage.input_max_depth
+                ));
+            }
+            let radius_ok = match stage.op {
+                SpatialOp::Dx | SpatialOp::Dy | SpatialOp::Grad => stage.radius == 1,
+                _ => (1..=Self::MAX_HALO_PX).contains(&(stage.radius as usize)),
+            };
+            if !radius_ok {
+                return Err(format!(
+                    "stage {i}: invalid radius {} for '{}'",
+                    stage.radius,
+                    stage.op.name()
+                ));
+            }
+            let in_halo = usize::from(stage.out_halo) + usize::from(stage.radius);
+            if in_halo > self.halo_pixels() {
+                return Err(format!(
+                    "stage {i}: input halo ({in_halo} px) exceeds program halo ({} px)",
+                    self.halo_px
+                ));
+            }
+            for &op in &stage.input_ops {
+                if let Op::LoadStage(dep) = op
+                    && usize::from(self.stages[dep as usize].out_halo) < in_halo
+                {
+                    return Err(format!(
+                        "stage {i}: dependency stage {dep} has out_halo {} < required {in_halo}",
+                        self.stages[dep as usize].out_halo
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Spatial border halo (in pixels) required around the output domain (`0` for point-wise expressions).
@@ -1848,13 +2001,16 @@ impl ExprProgram {
             }
         }
 
-        Ok(Self {
+        let prog = Self {
             ops: p.ops,
             used_bands: p.used_bands,
             max_depth,
             stages: p.stages,
             halo_px: total_halo as u8,
-        })
+        };
+        // Defense in depth: compiled programs must always satisfy the bytecode invariants.
+        prog.validate()?;
+        Ok(prog)
     }
 
     /// Evaluate the compiled program (point-wise or multi-stage focal DAG) over padded
@@ -1868,6 +2024,7 @@ impl ExprProgram {
         out: &mut [f32],
     ) {
         let total_halo = self.halo_pixels();
+        debug_assert!(self.validate().is_ok(), "{:?}", self.validate());
         assert!(
             full_w >= 2 * total_halo && full_h >= 2 * total_halo,
             "padded plane {full_w}x{full_h} smaller than 2*halo={}",
@@ -1878,9 +2035,21 @@ impl ExprProgram {
         if out_w == 0 || out_h == 0 {
             return;
         }
-        assert!(out.len() >= out_w * out_h);
+        let out_len = out_w
+            .checked_mul(out_h)
+            .expect("output dimensions overflow usize");
+        let full_len = full_w
+            .checked_mul(full_h)
+            .expect("padded plane dimensions overflow usize");
+        assert!(
+            out.len() >= out_len,
+            "output buffer smaller than {out_w}x{out_h}"
+        );
         for bp in band_planes {
-            assert!(bp.len() >= full_w * full_h);
+            assert!(
+                bp.len() >= full_len,
+                "band plane smaller than {full_w}x{full_h}"
+            );
         }
 
         if self.stages.is_empty() {

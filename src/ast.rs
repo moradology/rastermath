@@ -21,6 +21,24 @@
 /// Maximum expression nesting depth accepted by the canonical parser.
 pub const MAX_PARSE_DEPTH: usize = 64;
 
+/// Maximum total AST nodes produced by [`parse_expr`].
+///
+/// Bounds parser memory and, together with [`MAX_AST_DEPTH`], the recursion depth of every
+/// consumer that walks the tree (lowering, evaluation, `Drop`). Flat chains such as
+/// `b1 + b1 + ... + b1` are rejected with an error rather than building an unbounded tree.
+pub const MAX_AST_NODES: usize = 16_384;
+
+/// Maximum height of the AST produced by [`parse_expr`].
+///
+/// [`MAX_PARSE_DEPTH`] only bounds *parser recursion* (parentheses, unary ops, calls, powers);
+/// left-associative binary chains (`a + b + c + ...`) are parsed iteratively but still build a
+/// left-deep tree. This limit bounds the resulting tree height so recursive lowering and
+/// `Drop` cannot overflow the stack.
+pub const MAX_AST_DEPTH: usize = 512;
+
+/// Maximum tokens accepted by [`tokenize`] (bounds memory before parsing begins).
+pub const MAX_EXPR_TOKENS: usize = 8 * MAX_AST_NODES;
+
 /// Maximum distinct bands / multi-band reduction arguments (`median`, `std`, `var`).
 pub const MAX_EXPR_BANDS: usize = 16;
 
@@ -476,6 +494,9 @@ pub fn tokenize(s: &str) -> Result<Vec<Token<'_>>, String> {
             i += 1;
             continue;
         }
+        if out.len() >= MAX_EXPR_TOKENS {
+            return Err(format!("expression has more than {MAX_EXPR_TOKENS} tokens"));
+        }
         match c {
             b'+' => {
                 out.push(Token::Plus);
@@ -636,9 +657,10 @@ pub fn parse_expr(input: &str, opts: ParseOptions) -> Result<Expr<'_>, String> {
         tokens: &tokens,
         pos: 0,
         depth: 0,
+        nodes: 0,
         opts,
     };
-    let expr = parser.parse_comparison()?;
+    let (expr, _) = parser.parse_comparison()?;
     if parser.pos < parser.tokens.len() {
         return Err(format!(
             "unexpected trailing token at position {}",
@@ -652,16 +674,53 @@ struct AstParser<'t, 'a> {
     tokens: &'t [Token<'a>],
     pos: usize,
     depth: usize,
+    nodes: usize,
     opts: ParseOptions,
 }
+
+/// A parsed subtree together with its height (a leaf has height 1).
+type Parsed<'a> = (Expr<'a>, usize);
 
 impl<'a> AstParser<'_, 'a> {
     fn peek(&self) -> Option<Token<'a>> {
         self.tokens.get(self.pos).copied()
     }
 
+    /// Account for one new AST node whose children have maximum height `child_height`,
+    /// returning the new node's height or an error if a size/height limit is exceeded.
+    fn node(&mut self, child_height: usize) -> Result<usize, String> {
+        self.nodes += 1;
+        if self.nodes > MAX_AST_NODES {
+            return Err(format!(
+                "expression has more than {MAX_AST_NODES} AST nodes"
+            ));
+        }
+        let height = child_height + 1;
+        if height > MAX_AST_DEPTH {
+            return Err(format!("expression tree is deeper than {MAX_AST_DEPTH}"));
+        }
+        Ok(height)
+    }
+
+    fn binary(
+        &mut self,
+        op: BinaryOp,
+        (lhs, lh): Parsed<'a>,
+        (rhs, rh): Parsed<'a>,
+    ) -> Result<Parsed<'a>, String> {
+        let h = self.node(lh.max(rh))?;
+        Ok((
+            Expr::Binary {
+                op,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            },
+            h,
+        ))
+    }
+
     /// One comparison at most (non-chaining, matching Python numexpr): `a < b < c` is rejected.
-    fn parse_comparison(&mut self) -> Result<Expr<'a>, String> {
+    fn parse_comparison(&mut self) -> Result<Parsed<'a>, String> {
         let lhs = self.parse_bitor()?;
         let op = match self.peek() {
             Some(Token::Lt) => CmpOp::Lt,
@@ -673,43 +732,40 @@ impl<'a> AstParser<'_, 'a> {
             _ => return Ok(lhs),
         };
         self.pos += 1;
-        let rhs = self.parse_bitor()?;
-        Ok(Expr::Cmp {
-            op,
-            lhs: Box::new(lhs),
-            rhs: Box::new(rhs),
-        })
+        let (rhs, rh) = self.parse_bitor()?;
+        let (lhs, lh) = lhs;
+        let h = self.node(lh.max(rh))?;
+        Ok((
+            Expr::Cmp {
+                op,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            },
+            h,
+        ))
     }
 
-    fn parse_bitor(&mut self) -> Result<Expr<'a>, String> {
+    fn parse_bitor(&mut self) -> Result<Parsed<'a>, String> {
         let mut lhs = self.parse_bitand()?;
         while matches!(self.peek(), Some(Token::Pipe)) {
             self.pos += 1;
             let rhs = self.parse_bitand()?;
-            lhs = Expr::Binary {
-                op: BinaryOp::BitOr,
-                lhs: Box::new(lhs),
-                rhs: Box::new(rhs),
-            };
+            lhs = self.binary(BinaryOp::BitOr, lhs, rhs)?;
         }
         Ok(lhs)
     }
 
-    fn parse_bitand(&mut self) -> Result<Expr<'a>, String> {
+    fn parse_bitand(&mut self) -> Result<Parsed<'a>, String> {
         let mut lhs = self.parse_shift()?;
         while matches!(self.peek(), Some(Token::Amp)) {
             self.pos += 1;
             let rhs = self.parse_shift()?;
-            lhs = Expr::Binary {
-                op: BinaryOp::BitAnd,
-                lhs: Box::new(lhs),
-                rhs: Box::new(rhs),
-            };
+            lhs = self.binary(BinaryOp::BitAnd, lhs, rhs)?;
         }
         Ok(lhs)
     }
 
-    fn parse_shift(&mut self) -> Result<Expr<'a>, String> {
+    fn parse_shift(&mut self) -> Result<Parsed<'a>, String> {
         let mut lhs = self.parse_add_sub()?;
         loop {
             let op = match self.peek() {
@@ -719,15 +775,11 @@ impl<'a> AstParser<'_, 'a> {
             };
             self.pos += 1;
             let rhs = self.parse_add_sub()?;
-            lhs = Expr::Binary {
-                op,
-                lhs: Box::new(lhs),
-                rhs: Box::new(rhs),
-            };
+            lhs = self.binary(op, lhs, rhs)?;
         }
     }
 
-    fn parse_add_sub(&mut self) -> Result<Expr<'a>, String> {
+    fn parse_add_sub(&mut self) -> Result<Parsed<'a>, String> {
         let mut lhs = self.parse_term()?;
         loop {
             let op = match self.peek() {
@@ -737,15 +789,11 @@ impl<'a> AstParser<'_, 'a> {
             };
             self.pos += 1;
             let rhs = self.parse_term()?;
-            lhs = Expr::Binary {
-                op,
-                lhs: Box::new(lhs),
-                rhs: Box::new(rhs),
-            };
+            lhs = self.binary(op, lhs, rhs)?;
         }
     }
 
-    fn parse_term(&mut self) -> Result<Expr<'a>, String> {
+    fn parse_term(&mut self) -> Result<Parsed<'a>, String> {
         let mut lhs = self.parse_unary()?;
         loop {
             let op = match self.peek() {
@@ -757,17 +805,13 @@ impl<'a> AstParser<'_, 'a> {
             };
             self.pos += 1;
             let rhs = self.parse_unary()?;
-            lhs = Expr::Binary {
-                op,
-                lhs: Box::new(lhs),
-                rhs: Box::new(rhs),
-            };
+            lhs = self.binary(op, lhs, rhs)?;
         }
     }
 
     /// Standard math/Python precedence: `-x**2 == -(x**2)` and `2**-3 == 2**(-3)`.
     /// Every recursive path passes through here, so nesting depth is guarded once.
-    fn parse_unary(&mut self) -> Result<Expr<'a>, String> {
+    fn parse_unary(&mut self) -> Result<Parsed<'a>, String> {
         self.depth += 1;
         if self.depth > self.opts.max_depth {
             self.depth -= 1;
@@ -779,11 +823,7 @@ impl<'a> AstParser<'_, 'a> {
         let res = match self.peek() {
             Some(Token::Minus) => {
                 self.pos += 1;
-                let expr = self.parse_unary()?;
-                Ok(Expr::Unary {
-                    op: UnaryOp::Neg,
-                    expr: Box::new(expr),
-                })
+                self.parse_unary().and_then(|p| self.unary(UnaryOp::Neg, p))
             }
             Some(Token::Plus) => {
                 self.pos += 1;
@@ -791,11 +831,7 @@ impl<'a> AstParser<'_, 'a> {
             }
             Some(Token::Tilde) => {
                 self.pos += 1;
-                let expr = self.parse_unary()?;
-                Ok(Expr::Unary {
-                    op: UnaryOp::Not,
-                    expr: Box::new(expr),
-                })
+                self.parse_unary().and_then(|p| self.unary(UnaryOp::Not, p))
             }
             _ => self.parse_power(),
         };
@@ -803,7 +839,18 @@ impl<'a> AstParser<'_, 'a> {
         res
     }
 
-    fn parse_power(&mut self) -> Result<Expr<'a>, String> {
+    fn unary(&mut self, op: UnaryOp, (expr, h): Parsed<'a>) -> Result<Parsed<'a>, String> {
+        let h = self.node(h)?;
+        Ok((
+            Expr::Unary {
+                op,
+                expr: Box::new(expr),
+            },
+            h,
+        ))
+    }
+
+    fn parse_power(&mut self) -> Result<Parsed<'a>, String> {
         let base = self.parse_primary()?;
         let is_pow = match self.peek() {
             Some(Token::Pow) => true,
@@ -813,16 +860,12 @@ impl<'a> AstParser<'_, 'a> {
         if is_pow {
             self.pos += 1;
             let rhs = self.parse_unary()?;
-            return Ok(Expr::Binary {
-                op: BinaryOp::Pow,
-                lhs: Box::new(base),
-                rhs: Box::new(rhs),
-            });
+            return self.binary(BinaryOp::Pow, base, rhs);
         }
         Ok(base)
     }
 
-    fn parse_primary(&mut self) -> Result<Expr<'a>, String> {
+    fn parse_primary(&mut self) -> Result<Parsed<'a>, String> {
         let tok = self
             .peek()
             .ok_or_else(|| "unexpected end of expression".to_string())?;
@@ -833,11 +876,15 @@ impl<'a> AstParser<'_, 'a> {
                 int_val,
             } => {
                 self.pos += 1;
-                Ok(Expr::Num {
-                    value,
-                    is_float,
-                    int_val,
-                })
+                let h = self.node(0)?;
+                Ok((
+                    Expr::Num {
+                        value,
+                        is_float,
+                        int_val,
+                    },
+                    h,
+                ))
             }
             Token::LParen => {
                 self.pos += 1;
@@ -853,9 +900,12 @@ impl<'a> AstParser<'_, 'a> {
                 if matches!(self.peek(), Some(Token::LParen)) {
                     self.pos += 1;
                     let mut args = Vec::new();
+                    let mut child_h = 0usize;
                     if !matches!(self.peek(), Some(Token::RParen)) {
                         loop {
-                            args.push(self.parse_comparison()?);
+                            let (arg, h) = self.parse_comparison()?;
+                            child_h = child_h.max(h);
+                            args.push(arg);
                             if matches!(self.peek(), Some(Token::Comma)) {
                                 self.pos += 1;
                             } else {
@@ -867,9 +917,11 @@ impl<'a> AstParser<'_, 'a> {
                         return Err(format!("expected ')' after {name}(...)"));
                     }
                     self.pos += 1;
-                    Ok(Expr::Call { name, args })
+                    let h = self.node(child_h)?;
+                    Ok((Expr::Call { name, args }, h))
                 } else {
-                    Ok(Expr::Ident(name))
+                    let h = self.node(0)?;
+                    Ok((Expr::Ident(name), h))
                 }
             }
             other => Err(format!("unexpected token {other:?}")),
