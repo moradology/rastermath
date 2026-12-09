@@ -392,6 +392,7 @@ pub struct ParseOptions {
     /// Accept `^` as an exponentiation alias for `**` (TiTiler tile formula compat).
     pub allow_caret_pow: bool,
     /// Maximum recursion depth for nested parentheses, unary ops, calls, and right-assoc powers.
+    /// Values above [`MAX_AST_DEPTH`] are clamped to it.
     pub max_depth: usize,
 }
 
@@ -939,12 +940,12 @@ impl<'a> AstParser<'_, 'a> {
     /// Every recursive path passes through here, so nesting depth is guarded once.
     fn parse_unary(&mut self) -> Result<Parsed<'a>, String> {
         self.depth += 1;
-        if self.depth > self.opts.max_depth {
+        // Unary `+` and parentheses create no AST node, so node/height limits cannot bound this
+        // recursion; clamp the caller-supplied limit to a hard ceiling.
+        let limit = self.opts.max_depth.min(MAX_AST_DEPTH);
+        if self.depth > limit {
             self.depth -= 1;
-            return Err(format!(
-                "expression nests deeper than {}",
-                self.opts.max_depth
-            ));
+            return Err(format!("expression nests deeper than {limit}"));
         }
         let res = match self.peek() {
             Some(Token::Minus) => {

@@ -358,3 +358,14 @@ fn tokenizer_rejects_oversized_input() {
     let err = tokenize(&expr).unwrap_err();
     assert!(err.contains("tokens"), "{err}");
 }
+
+#[test]
+fn raised_max_depth_is_clamped_for_unary_plus_chains() {
+    let opts = ParseOptions {
+        max_depth: usize::MAX,
+        ..ParseOptions::expr_vm()
+    };
+    let src = format!("{}1", "+".repeat(100_000));
+    let err = parse_expr(&src, opts).unwrap_err();
+    assert!(err.contains("nests deeper"), "{err}");
+}
