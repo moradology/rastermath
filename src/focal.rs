@@ -526,6 +526,16 @@ pub fn try_eval_spatial_op(
     pad.checked_add(1)
         .and_then(|k| k.checked_mul(out_w))
         .ok_or_else(overflow)?;
+    // Mean/std accumulate the finite-sample count of a whole window in `u32`.
+    if matches!(op, SpatialOp::FocalMean | SpatialOp::FocalStd) {
+        let side = pad.checked_add(1).ok_or_else(overflow)? as u64;
+        if side * side > u64::from(u32::MAX) {
+            return Err(format!(
+                "'{}' window {side}x{side} has too many samples for a 32-bit count (max radius 32767)",
+                op.name()
+            ));
+        }
+    }
     if src.len() < in_len {
         return Err(format!(
             "'{}' input has {} samples, needs {in_w}x{in_h} = {in_len}",

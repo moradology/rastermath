@@ -491,3 +491,16 @@ fn short_buffers_are_rejected() {
     try_eval_spatial_op(SpatialOp::FocalMax, &src, 2, 2, 1, &mut out).unwrap();
     assert_eq!(out, [1.0; 4]);
 }
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn mean_std_reject_windows_whose_sample_count_overflows_u32() {
+    let mut out = [0.0f32; 1];
+    for op in [SpatialOp::FocalMean, SpatialOp::FocalStd] {
+        let err = try_eval_spatial_op(op, &[], 1, 1, 32_768, &mut out).unwrap_err();
+        assert!(err.contains("32-bit count"), "{err}");
+        // Radius 32767 passes this check and falls through to the input-length check.
+        let err = try_eval_spatial_op(op, &[], 1, 1, 32_767, &mut out).unwrap_err();
+        assert!(err.contains("input has"), "{err}");
+    }
+}
