@@ -1680,3 +1680,15 @@ fn validate_rejects_depth_band_and_halo_gaps() {
     bad.halo_px = 1;
     assert!(bad.validate().unwrap_err().contains("spatial stage"));
 }
+
+#[test]
+fn compile_with_limit_respects_small_budgets() {
+    assert!(ExprProgram::compile_with_limit("b1", 0).is_err());
+    // `b1 + b2` lowers to 3 ops.
+    assert!(ExprProgram::compile_with_limit("b1 + b2", 3).is_ok());
+    let err = ExprProgram::compile_with_limit("b1 + b2", 2).unwrap_err();
+    assert!(err.contains("max 2"), "{err}");
+    // The expression-length cap scales with the caller's budget, not the default one.
+    let long = vec!["b1"; 10].join("+");
+    assert!(ExprProgram::compile_with_limit(&long, 1).is_err());
+}

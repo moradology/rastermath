@@ -2251,8 +2251,13 @@ impl ExprProgram {
     /// [`Self::compile`] with room for `max_ops` ops: for band math made of expressions that
     /// were each held to [`Self::MAX_OPS`] (an algorithm worked over an expression's
     /// outputs). A program longer than the GPU's takes is evaluated on the CPU.
+    ///
+    /// `max_ops` is honored as given (a smaller budget than [`Self::MAX_OPS`] is stricter, not
+    /// raised); `0` is rejected.
     pub fn compile_with_limit(input: &str, max_ops: usize) -> Result<Self, String> {
-        let max_ops = max_ops.max(Self::MAX_OPS);
+        if max_ops == 0 {
+            return Err("max_ops must be at least 1".to_string());
+        }
         // Characters in proportion to the ops allowed: 4096 for an expression as written.
         let max_expr_chars = 16usize.saturating_mul(max_ops);
         if input.len() > max_expr_chars {
