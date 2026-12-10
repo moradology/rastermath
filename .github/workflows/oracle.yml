@@ -1,0 +1,26 @@
+name: Oracle
+# Differential oracle: NumexprProgram vs pinned numexpr (see tools/oracle/).
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "17 5 * * 1"
+env:
+  CARGO_TERM_COLOR: always
+  RUST_MIN_STACK: 8388608
+jobs:
+  numexpr:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: astral-sh/setup-uv@v6
+      - name: regenerate fixture with pinned numexpr 2.14.1 / numpy 2.5.5
+        run: >-
+          uv run --python 3.12 --with numexpr==2.14.1 --with numpy==2.5.5
+          python tools/oracle/numexpr_oracle.py tests/fixtures/numexpr_oracle.tsv
+      - name: fixture is up to date
+        run: git diff --exit-code -- tests/fixtures
+      - run: cargo test --test numexpr_oracle
