@@ -411,29 +411,50 @@ pub(super) fn eval_ops_scalar(
 
 
 /// Population variance of non-NaN `vals` (len >= 2) as `(var, scale)`, where the
-/// true variance is `var * scale * scale`. Rescales into `[-1, 1]` only when
-/// the plain sums overflow for finite inputs, so ordinary results are unchanged.
-fn variance_parts(vals: &[Scalar]) -> (f64, f64) {
+/// true variance is `var * scale * scale`. Computes deviations relative to the
+/// first sample before averaging so constant inputs yield exact `0.0`, and
+/// normalizes centered deviations by their maximum absolute value before
+/// squaring so tiny inputs do not underflow and large inputs do not overflow.
+/// Falls back to input-magnitude scaling if differences overflow `f64`.
+pub(super) fn variance_parts(vals: &[Scalar]) -> (f64, f64) {
+    if vals.iter().any(|&v| !f64::from(v).is_finite()) {
+        return (f64::NAN, 1.0);
+    }
     let n = vals.len() as f64;
-    let parts = |scale: f64| {
-        let mean = vals.iter().map(|&v| f64::from(v) / scale).sum::<f64>() / n;
-        let sq = vals
-            .iter()
-            .map(|&v| {
-                let d = f64::from(v) / scale - mean;
-                d * d
-            })
-            .sum::<f64>();
-        sq / n
-    };
-    let plain = parts(1.0);
-    if plain.is_finite() {
-        return (plain, 1.0);
+    let anchor = f64::from(vals[0]);
+    let delta_sum: f64 = vals.iter().map(|&v| f64::from(v) - anchor).sum();
+    if delta_sum.is_finite() {
+        let mean_delta = delta_sum / n;
+        let max_abs = vals.iter().fold(0.0f64, |m, &v| {
+            m.max(((f64::from(v) - anchor) - mean_delta).abs())
+        });
+        if max_abs == 0.0 {
+            return (0.0, 1.0);
+        }
+        if max_abs.is_finite() {
+            let sq: f64 = vals
+                .iter()
+                .map(|&v| {
+                    let q = ((f64::from(v) - anchor) - mean_delta) / max_abs;
+                    q * q
+                })
+                .sum();
+            return (sq / n, max_abs);
+        }
     }
     let scale = vals.iter().fold(0.0f64, |m, &v| m.max(f64::from(v).abs()));
-    if scale.is_finite() && scale > 0.0 {
-        (parts(scale), scale)
-    } else {
-        (plain, 1.0)
-    }
+    let anchor_s = anchor / scale;
+    let mean_delta_s: f64 = vals
+        .iter()
+        .map(|&v| f64::from(v) / scale - anchor_s)
+        .sum::<f64>()
+        / n;
+    let sq: f64 = vals
+        .iter()
+        .map(|&v| {
+            let d = (f64::from(v) / scale - anchor_s) - mean_delta_s;
+            d * d
+        })
+        .sum();
+    (sq / n, scale)
 }

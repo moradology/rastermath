@@ -3857,8 +3857,8 @@ fn eval_ops_row_with_slice<const N: usize>(
                     let k = n.usize();
                     let base = sp - k;
                     let is_std = matches!(op, Op::Std(_));
+                    let mut tmp = [0.0f32; MAX_EXPR_BANDS];
                     for i in 0..N {
-                        let mut sum = 0.0f64;
                         let mut has_nan = false;
                         for j in 0..k {
                             let v = stack[base + j][i];
@@ -3866,21 +3866,19 @@ fn eval_ops_row_with_slice<const N: usize>(
                                 has_nan = true;
                                 break;
                             }
-                            sum += v as f64;
+                            tmp[j] = v;
                         }
                         stack[base][i] = if has_nan || k == 0 {
                             f32::NAN
                         } else if k == 1 {
                             0.0
                         } else {
-                            let mean = sum / (k as f64);
-                            let mut sq = 0.0f64;
-                            for j in 0..k {
-                                let d = stack[base + j][i] as f64 - mean;
-                                sq += d * d;
+                            let (var, scale) = scalar32::variance_parts(&tmp[..k]);
+                            if is_std {
+                                (var.sqrt() * scale) as f32
+                            } else {
+                                (var * scale * scale) as f32
                             }
-                            let var = sq / (k as f64);
-                            if is_std { var.sqrt() as f32 } else { var as f32 }
                         };
                     }
                     sp = base + 1;

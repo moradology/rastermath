@@ -2015,6 +2015,45 @@ fn var_std_of_huge_finite_bands_do_not_overflow() {
     assert_eq!(std.eval_f64(&[m, -m]), m);
     assert_eq!(std.eval_f64(&[m, m / 2.0]), m / 4.0);
     assert_eq!(var.eval_f64(&[1.0, 3.0]), 1.0);
+    assert!(std.eval_f64(&[f64::INFINITY, 0.0]).is_nan());
+    assert!(std.eval_f64(&[f64::INFINITY, f64::INFINITY]).is_nan());
+    assert!(var.eval_f64(&[f64::INFINITY, f64::NEG_INFINITY]).is_nan());
+}
+
+#[test]
+fn std_and_var_of_constant_and_extreme_magnitude_bands_are_accurate() {
+    let std2 = PointwiseProgram::compile("std(b1, b2)").unwrap();
+    let var2 = PointwiseProgram::compile("var(b1, b2)").unwrap();
+    let std3 = PointwiseProgram::compile("std(b1, b2, b3)").unwrap();
+    let var3 = PointwiseProgram::compile("var(b1, b2, b3)").unwrap();
+    let std4 = PointwiseProgram::compile("std(b1, b2, b3, b4)").unwrap();
+
+    // Constant inputs must not pick up rounding noise from summing before dividing.
+    assert_eq!(std3.eval_f64(&[1e99; 3]), 0.0);
+    assert_eq!(var3.eval_f64(&[1e99; 3]), 0.0);
+    assert_eq!(std3.eval_f64(&[f64::MAX; 3]), 0.0);
+    assert_eq!(std3.eval(&[1e30_f32; 3]), 0.0);
+    let mut row_out = [0.0f32; 4];
+    std3.eval_row::<4>(&[[1e30_f32; 4]; 3], &mut RowScratch::new(), &mut row_out);
+    assert_eq!(row_out, [0.0; 4]);
+
+    // Tiny centered deviations whose squares underflow f64 must still produce exact std.
+    assert_eq!(std2.eval_f64(&[1e-200, -1e-200]), 1e-200);
+    assert_eq!(var2.eval_f64(&[1e-200, -1e-200]), 0.0);
+    let tiny = f64::from_bits(1);
+    assert_eq!(std2.eval_f64(&[tiny, -tiny]), tiny);
+
+    // Overflowing differences and centered deviations must fall back cleanly without overflow.
+    let m = f64::MAX;
+    let got3 = std3.eval_f64(&[m, -m, -m]);
+    let want3 = (8.0 / 9.0_f64).sqrt() * m;
+    assert!(got3.is_finite());
+    assert!((got3 - want3).abs() <= want3 * 1e-14);
+
+    let got4 = std4.eval_f64(&[0.0, m, -m, -m]);
+    let want4 = 0.6875_f64.sqrt() * m;
+    assert!(got4.is_finite());
+    assert!((got4 - want4).abs() <= want4 * 1e-14);
 }
 
 #[test]

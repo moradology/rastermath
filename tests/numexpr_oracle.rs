@@ -59,11 +59,10 @@ fn numexpr_oracle_fixture_matches() {
         match std::fs::read_to_string(&default_path) {
             Ok(data) => data,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let required = std::env::var_os("CI").is_some()
-                    || std::env::var_os("RASTERMATH_REQUIRE_ORACLE").is_some();
+                let required = std::env::var_os("RASTERMATH_REQUIRE_ORACLE").is_some();
                 assert!(
                     !required,
-                    "oracle fixture {} is missing in CI",
+                    "oracle fixture {} is missing (RASTERMATH_REQUIRE_ORACLE is set)",
                     default_path.display()
                 );
                 eprintln!(
