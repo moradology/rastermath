@@ -5,6 +5,7 @@ use std::borrow::Cow;
 use std::fmt;
 use std::ops::Range;
 
+use crate::vm::Band;
 use crate::wire::Op;
 
 /// Why an expression or a piece of bytecode was rejected.
@@ -185,13 +186,41 @@ impl fmt::Display for Limit {
     }
 }
 
+/// Which buffer failed a length check in [`EvalError::BufferLen`].
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BufferRole {
+    /// An input band plane.
+    Input {
+        /// Zero-based slot index in the supplied input slice.
+        slot: usize,
+        /// The 1-based band assigned to this slot, when evaluating a compiled program.
+        band: Option<Band>,
+    },
+    /// The destination output buffer.
+    Output,
+}
+
+impl fmt::Display for BufferRole {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Input {
+                slot,
+                band: Some(band),
+            } => write!(f, "input buffer for slot {slot} ({band})"),
+            Self::Input { slot, band: None } => write!(f, "input buffer at slot {slot}"),
+            Self::Output => f.write_str("output buffer"),
+        }
+    }
+}
+
 /// Why an evaluation over planes or buffers was rejected before touching any data.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EvalError {
     /// The number of band planes differs from the program's band count.
     BandCount {
-        /// The program's band count.
+        /// The program's band count (or highest 1-based band number required).
         expected: usize,
         /// The number of planes supplied.
         got: usize,
@@ -207,6 +236,8 @@ pub enum EvalError {
     },
     /// An input or output buffer is shorter than its dimensions require.
     BufferLen {
+        /// Which buffer was too short.
+        role: BufferRole,
         /// Samples required.
         needed: usize,
         /// Samples supplied.
@@ -230,8 +261,8 @@ impl fmt::Display for EvalError {
                 f,
                 "padded plane {width}x{height} is smaller than twice the halo ({halo} px)"
             ),
-            Self::BufferLen { needed, got } => {
-                write!(f, "buffer holds {got} samples, needs {needed}")
+            Self::BufferLen { role, needed, got } => {
+                write!(f, "{role} holds {got} samples, needs {needed}")
             }
             Self::DimensionOverflow => f.write_str("plane dimensions overflow usize"),
         }

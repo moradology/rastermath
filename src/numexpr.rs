@@ -13,9 +13,12 @@
 //! use rastermath::numexpr::{Kind, NumexprProgram};
 //!
 //! let prog = NumexprProgram::parse("b1 + b2; b1 > b2", 2).unwrap();
-//! let [sum, gt] = <[_; 2]>::try_from(prog.outputs().collect::<Vec<_>>()).unwrap();
+//! assert_eq!(prog.len(), 2);
+//! let sum = prog.output(0).unwrap();
+//! let gt = prog.output(1).unwrap();
 //! assert_eq!((sum.source(), sum.eval(&[3.0, 4.0])), ("b1 + b2", 7.0));
 //! assert_eq!((gt.kind(), gt.eval(&[3.0, 4.0])), (Kind::Bool, 0.0));
+//! assert_eq!(prog.eval_all(&[3.0, 4.0]), vec![7.0, 0.0]);
 //! ```
 
 use crate::ast::{
@@ -338,6 +341,50 @@ impl NumexprProgram {
     #[inline]
     pub fn outputs(&self) -> impl ExactSizeIterator<Item = Output<'_>> {
         self.parts.iter().map(Output)
+    }
+
+    /// Number of `;`-separated outputs (`1..=MAX_RESULTS`).
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.parts.len()
+    }
+
+    /// Always `false` for a parsed program (provided alongside [`Self::len`]).
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.parts.is_empty()
+    }
+
+    /// The `index`-th output, or `None` if `index >= self.len()`.
+    #[inline]
+    pub fn output(&self, index: usize) -> Option<Output<'_>> {
+        self.parts.get(index).map(Output)
+    }
+
+    /// Evaluate every output for one pixel (`bands[i]` is band `b{i+1}`), returning results in
+    /// source order.
+    #[inline]
+    pub fn eval_all(&self, bands: &[f64]) -> Vec<f64> {
+        self.parts.iter().map(|p| Output(p).eval(bands)).collect()
+    }
+
+    /// Evaluate every output for one pixel (`bands[i]` is band `b{i+1}`) into
+    /// `out[..self.len()]`.
+    ///
+    /// # Panics
+    ///
+    /// If `out.len() < self.len()`.
+    #[inline]
+    pub fn eval_all_into(&self, bands: &[f64], out: &mut [f64]) {
+        assert!(
+            out.len() >= self.parts.len(),
+            "NumexprProgram::eval_all_into: output holds {} slots, needs {}",
+            out.len(),
+            self.parts.len()
+        );
+        for (dst, part) in out.iter_mut().zip(&self.parts) {
+            *dst = Output(part).eval(bands);
+        }
     }
 }
 

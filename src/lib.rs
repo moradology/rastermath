@@ -14,15 +14,39 @@
 //! ```
 //! use rastermath::{Program, PointwiseProgram};
 //!
+//! // Compiled programs sort `bands()` ascending (`[b1, b2]`), so `[red, nir]` matches both
+//! // slot order and 1-based band order.
 //! let ndvi = PointwiseProgram::compile("(b2 - b1) / (b2 + b1)").unwrap();
-//! assert!((ndvi.eval_by_band_number(&[0.1, 0.5]) - 0.6666667).abs() < 1e-5);
+//! assert!((ndvi.eval(&[0.1, 0.5]) - 0.6666667).abs() < 1e-5);
 //!
-//! // Over planes: one plane per band, in `bands()` slot order.
-//! let prog = Program::compile("b1 * 2").unwrap();
+//! // Over planes: one plane per band in `bands()` order, or use `eval_plane_by_band_number`.
+//! let prog: Program = "b1 * 2".parse().unwrap();
 //! let mut out = [0.0f32; 4];
 //! prog.eval_plane(&[&[1.0, 2.0, 3.0, 4.0]], 2, 2, &mut out).unwrap();
 //! assert_eq!(out, [2.0, 4.0, 6.0, 8.0]);
 //! ```
+//!
+//! # Expression language
+//!
+//! - **Bands & literals:** 1-based `b1`, `b2`, … (case-insensitive; compiled `bands()` are
+//!   sorted ascending), decimal/scientific numbers, and `nan` (tile dialect only).
+//! - **Operators (low → high precedence):** `< <= > >= == !=`, `|`, `&`, `<< >>`, `+ -`,
+//!   `* / // %`, unary `- + ~` (`~` is logical NOT on booleans, bitwise NOT on numbers),
+//!   right-associative `**` (and `^` alias in the tile dialect).
+//! - **Math functions:** `sqrt`, `abs`, `exp`, `expm1`, `log`/`ln`, `log10`, `log2`, `log1p`,
+//!   `db`, `sin`, `cos`, `tan`, `arcsin`/`asin`, `arccos`/`acos`, `arctan`/`atan`,
+//!   `arctan2`/`atan2`, `sinh`, `cosh`, `tanh`, `floor`, `ceil`, `round` (ties to even),
+//!   `trunc`, `sign`, `min`/`minimum`, `max`/`maximum`, `clip(x, lo, hi)`.
+//! - **Logic, bitwise & QA:** `where(cond, a, b)`, `in(x, v1, ..., vN)`, `isfinite`, `isnan`,
+//!   `isinf`, `bit(x, k)`, `bitand`, `bitor`, `xor`/`bitxor`, `bitnot`, `shl`, `shr`.
+//! - **Reductions & spatial (tile dialect only):** `median`/`std`/`var` (1–16 args, ddof=0);
+//!   `focal_max`/`focal_min`/`focal_mean`/`focal_std(expr, r)` (`r` in `1..=32`);
+//!   `dx`/`dy`/`grad(expr)` (3×3 Sobel).
+//! - **`Program` vs `NumexprProgram`:** [`Program`] runs in `f32`, maps `|denom| < 1e-12` to
+//!   `NaN` (nodata), uses 32-bit shifts, and supports `^`, `nan`, reductions, and spatial ops.
+//!   [`NumexprProgram`] runs `;`-separated outputs in `f64`, uses IEEE-754 division + NumPy
+//!   `nan_to_num` (`0/0 -> 0`, `±1/0 -> ±f64::MAX`), 64-bit shifts, and adds `fmod`,
+//!   `arcsinh`, `arccosh`, `arctanh`, `real`, `ones_like`.
 //!
 //! # SIMD policy
 //!
@@ -61,8 +85,8 @@ pub mod wire;
 pub mod conformance;
 
 pub use ast::{ExprDialect, MAX_EXPR_BANDS};
-pub use error::{CompileError, CompileErrorKind, EvalError, GpuUnsupported, Limit};
-pub use focal::{Gradient, Radius, SpatialOp, WindowStat};
+pub use error::{BufferRole, CompileError, CompileErrorKind, EvalError, GpuUnsupported, Limit};
+pub use focal::{Gradient, PlaneSize, Radius, SpatialOp, WindowStat};
 pub use numexpr::NumexprProgram;
 pub use vm::{
     Arithmetic, Backend, Band, CompileOptions, OpBudget, PlaneScratch, PointwiseProgram, Precision,

@@ -7,7 +7,7 @@ Not yet published to crates.io. The 0.1 API is in place: opaque validated progra
 ## What it does
 
 - **Compiler (`Program`)**: parses TiTiler / `numexpr`-style band-math expressions (`(b2 - b1) / (b2 + b1)`, `where(...)`, `in(...)`, math functions, comparisons, bitwise ops) into a validated `Program`: either a `PointwiseProgram` or, when focal or gradient operators appear, a `SpatialProgram`. Limits are exact (`CompileOptions`) and failures are a `CompileError` with a `CompileErrorKind` and a byte span.
-- **Bytecode VM**: evaluates a `PointwiseProgram` per pixel (`eval`, `eval_by_band_number`), per row (`eval_row` with a reusable `RowScratch`), or any `Program` over a padded plane (`eval_plane`, which checks every size and returns `EvalError` rather than panicking). `NaN` is nodata and propagates through arithmetic; near-zero division yields `NaN`. `Program::nan_strict` tells you whether nodata can be pre-masked.
+- **Bytecode VM**: evaluates a `PointwiseProgram` per pixel (`eval`, `eval_f64`, `eval_by_band_number`), per row (`eval_row`, `eval_slices` with a reusable `RowScratch`), or any `Program` over a padded plane (`eval_plane`, `eval_plane_by_band_number`, or `eval_plane_with_scratch` with a caller-owned `PlaneScratch`, which checks every size and returns `EvalError` rather than panicking). Compiled programs sort `bands()` ascending by band number, so contiguous `b1..=bN` expressions match `[b1, b2, ...]` directly. `NaN` is nodata and propagates through arithmetic; near-zero division yields `NaN`. `Program::nan_strict` tells you whether nodata can be pre-masked.
 - **Spatial ops (`SpatialOp`)**: windows (`focal_max`, `focal_min`, `focal_mean`, `focal_std`; `WindowStat` over a `Radius` of 1–32) and 3×3 Sobel gradients (`dx`, `dy`, `grad`), with `O(1)` per-pixel sliding windows. `Program::halo` says how much border padding to supply.
 - **numexpr evaluator (`NumexprProgram`)**: a strict `f64` evaluator for `;`-separated multi-output expressions, with numexpr's result typing (`numexpr::Kind`).
 - **GPU wire IR (`wire`)**: `Op::wire_opcode()` assigns stable `u32` opcodes for GPU-supported instructions (`wire::GPU_MAX_BANDS = 8`, `wire::GPU_MAX_OPS = 256`), `wire::OPCODES` lists them, and `wire::WGSL_SWITCH_CASES` emits the matching WGSL dispatch table. `PointwiseProgram::check_gpu` says whether a program fits.
@@ -15,25 +15,29 @@ Not yet published to crates.io. The 0.1 API is in place: opaque validated progra
 ## Example
 
 ```rust
-use rastermath::{Program, PointwiseProgram};
+use rastermath::{PointwiseProgram, Program};
 
-let ndvi = PointwiseProgram::compile("(b2 - b1) / (b2 + b1)").unwrap();
-assert!((ndvi.eval_by_band_number(&[0.1, 0.5]) - 2.0 / 3.0).abs() < 1e-6);
+// Compiled programs sort `bands()` ascending (`[b1, b2]`), so `[red, nir]` works directly.
+let ndvi: PointwiseProgram = "(b2 - b1) / (b2 + b1)".parse().unwrap();
+assert!((ndvi.eval(&[0.1, 0.5]) - 2.0 / 3.0).abs() < 1e-6);
 
-// Planes go in `bands()` slot order (here b2, then b1).
 let red = [0.1f32, 0.2, f32::NAN, 0.4];
 let nir = [0.5f32, 0.6, 0.7, 0.8];
-let planes: Vec<&[f32]> = ndvi
-    .bands()
-    .iter()
-    .map(|b| if b.number() == 1 { &red[..] } else { &nir[..] })
-    .collect();
 let mut out = [0.0f32; 4];
-ndvi.eval_plane(&planes, 2, 2, &mut out).unwrap();
+ndvi.eval_plane(&[&red, &nir], 2, 2, &mut out).unwrap();
 assert!(out[2].is_nan());
+
+// For sparse expressions (e.g. `b4 - b1`) over a full band stack, remap on the stack:
+let sparse = Program::compile("b3 - b1").unwrap();
+let swir = [0.9f32; 4];
+sparse
+    .eval_plane_by_band_number(&[&red, &nir, &swir], 2, 2, &mut out)
+    .unwrap();
+assert!((out[0] - 0.8).abs() < 1e-6);
 
 // Spatial programs need a border of `halo()` pixels on every side.
 let smooth = Program::compile("focal_mean(b1, 1)").unwrap();
+assert!(smooth.is_spatial());
 assert_eq!(smooth.halo(), 1);
 let padded = [1.0f32; 16]; // 4x4 in, 2x2 out
 smooth.eval_plane(&[&padded], 4, 4, &mut out).unwrap();

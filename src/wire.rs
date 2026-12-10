@@ -13,9 +13,11 @@
 //! table can refuse a newer program instead of misreading it. CPU-only ops (`IsFinite`,
 //! `IsNan`, `IsInf`, `Median`, `Std`, `Var`, `LoadStage`) have no wire opcode.
 
+use std::fmt;
 use std::num::NonZeroU8;
 
 use crate::ast::MAX_EXPR_BANDS;
+use crate::error::{CompileError, CompileErrorKind};
 
 /// Version of the wire-opcode table. Bumped whenever an opcode is appended.
 pub const VERSION: u32 = 1;
@@ -72,6 +74,33 @@ impl Pow2 {
     }
 }
 
+impl fmt::Display for Pow2 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl From<Pow2> for f32 {
+    #[inline]
+    fn from(p: Pow2) -> Self {
+        p.0
+    }
+}
+
+impl TryFrom<f32> for Pow2 {
+    type Error = CompileError;
+
+    #[inline]
+    fn try_from(c: f32) -> Result<Self, Self::Error> {
+        Self::new(c).ok_or_else(|| {
+            CompileError::new(
+                CompileErrorKind::InvalidArgument,
+                format!("{c} is not a normal power-of-two divisor in [2^-20, 1e30]"),
+            )
+        })
+    }
+}
+
 /// The operand count of a variadic op ([`Op::In`] candidates, [`Op::Median`], [`Op::Std`],
 /// [`Op::Var`] operands): `1..=16`.
 ///
@@ -107,6 +136,33 @@ impl Arity {
     #[inline(always)]
     pub(crate) const fn usize(self) -> usize {
         self.0.get() as usize
+    }
+}
+
+impl fmt::Display for Arity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl From<Arity> for u8 {
+    #[inline]
+    fn from(a: Arity) -> Self {
+        a.0.get()
+    }
+}
+
+impl TryFrom<u8> for Arity {
+    type Error = CompileError;
+
+    #[inline]
+    fn try_from(n: u8) -> Result<Self, Self::Error> {
+        Self::new(n).ok_or_else(|| {
+            CompileError::new(
+                CompileErrorKind::InvalidArgument,
+                format!("arity {n} out of range (expected 1..={})", Self::MAX),
+            )
+        })
     }
 }
 

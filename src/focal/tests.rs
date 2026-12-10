@@ -13,9 +13,11 @@ fn focal(
     window(stat, radius, src, out_w, out_h, out);
 }
 
-/// A gradient through the checked public entry point.
+/// A gradient through the checked public entry point (takes output dims, passes padded dims).
 fn sobel(g: Gradient, src: &[f32], out_w: usize, out_h: usize, out: &mut [f32]) {
-    SpatialOp::Gradient(g).eval(src, out_w, out_h, out).unwrap();
+    SpatialOp::Gradient(g)
+        .eval(src, out_w + 2, out_h + 2, out)
+        .unwrap();
 }
 
 fn win(stat: WindowStat, r: u8) -> SpatialOp {
@@ -214,10 +216,19 @@ fn all_ops() -> [SpatialOp; 7] {
 #[test]
 fn zero_output_dimensions_are_noop_for_all_ops() {
     for op in all_ops() {
+        let pad = 2 * op.halo();
         let mut empty: [f32; 0] = [];
-        op.eval(&[], 0, 0, &mut empty).unwrap();
-        op.eval(&[], 0, 5, &mut empty).unwrap();
-        op.eval(&[], 5, 0, &mut empty).unwrap();
+        op.eval(&[], pad, pad, &mut empty).unwrap();
+        op.eval(&[], pad, pad + 5, &mut empty).unwrap();
+        op.eval(&[], pad + 5, pad, &mut empty).unwrap();
+        assert_eq!(
+            op.eval(&[], pad - 1, pad, &mut empty),
+            Err(EvalError::PlaneTooSmall {
+                width: pad - 1,
+                height: pad,
+                halo: op.halo(),
+            })
+        );
     }
 }
 
@@ -468,9 +479,9 @@ fn overflowing_dimensions_are_rejected() {
     let mut out = [0.0f32; 4];
     for op in all_ops() {
         for (w, h) in [
-            (usize::MAX, 1),
-            (1, usize::MAX),
-            (usize::MAX / 2, 3),
+            (usize::MAX, 2 * op.halo() + 1),
+            (2 * op.halo() + 1, usize::MAX),
+            (usize::MAX / 2, 2 * op.halo() + 3),
             (1 << (usize::BITS / 2), 1 << (usize::BITS / 2)),
         ] {
             let err = op.eval(&[], w, h, &mut out).unwrap_err();
@@ -484,23 +495,58 @@ fn short_buffers_are_rejected() {
     let op = win(WindowStat::Max, 1);
     let src = [1.0f32; 15];
     let mut out = [0.0f32; 4];
-    // 2x2 output with radius 1 needs a 4x4 = 16 sample input.
-    let err = op.eval(&src, 2, 2, &mut out).unwrap_err();
+    // 4x4 padded input with radius 1 needs 16 input samples and produces a 2x2 output.
+    let err = op.eval(&src, 4, 4, &mut out).unwrap_err();
     assert_eq!(
         err,
         EvalError::BufferLen {
+            role: BufferRole::Input {
+                slot: 0,
+                band: None,
+            },
             needed: 16,
             got: 15
         }
     );
+    assert!(err.to_string().contains("input buffer at slot 0"), "{err}");
     let src = [1.0f32; 16];
-    let err = op.eval(&src, 2, 2, &mut out[..3]).unwrap_err();
-    assert_eq!(err, EvalError::BufferLen { needed: 4, got: 3 });
-    op.eval(&src, 2, 2, &mut out).unwrap();
+    let err = op.eval(&src, 4, 4, &mut out[..3]).unwrap_err();
+    assert_eq!(
+        err,
+        EvalError::BufferLen {
+            role: BufferRole::Output,
+            needed: 4,
+            got: 3
+        }
+    );
+    assert!(err.to_string().contains("output buffer"), "{err}");
+    op.eval(&src, 4, 4, &mut out).unwrap();
     assert_eq!(out, [1.0; 4]);
-    // Gradients always need a one-pixel border.
+    // Gradients always need a one-pixel border (3x3 padded -> 1x1 output).
     let err = SpatialOp::Gradient(Gradient::Dx)
-        .eval(&[0.0; 8], 1, 1, &mut out)
+        .eval(&[0.0; 8], 3, 3, &mut out)
         .unwrap_err();
-    assert_eq!(err, EvalError::BufferLen { needed: 9, got: 8 });
+    assert_eq!(
+        err,
+        EvalError::BufferLen {
+            role: BufferRole::Input {
+                slot: 0,
+                band: None,
+            },
+            needed: 9,
+            got: 8
+        }
+    );
+    // PlaneSize helpers round-trip cleanly.
+    let padded = op.padded_size(PlaneSize::new(2, 2)).unwrap();
+    assert_eq!(padded, PlaneSize::new(4, 4));
+    assert_eq!(op.output_size(padded), Ok(PlaneSize::new(2, 2)));
+    assert_eq!(
+        op.output_size(PlaneSize::new(1, 4)),
+        Err(EvalError::PlaneTooSmall {
+            width: 1,
+            height: 4,
+            halo: 1,
+        })
+    );
 }

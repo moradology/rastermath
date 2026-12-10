@@ -157,6 +157,10 @@ fn run<const N: usize>(prog: &PointwiseProgram, expr: &str, values: &[f32]) {
     let mut scratch_out = [0.0f32; N];
     prog.eval_row(&rows, &mut scratch, &mut scratch_out);
     prog.eval_row(&rows, &mut scratch, &mut scratch_out);
+    let slices: Vec<&[f32]> = rows.iter().map(|r| r.as_slice()).collect();
+    let mut slice_out = [0.0f32; N];
+    prog.eval_slices(&slices, &mut RowScratch::new(), &mut slice_out)
+        .unwrap();
     let approx = approximate(expr);
     let mut px_bands = vec![0.0f32; nb];
     for px in 0..N {
@@ -167,6 +171,7 @@ fn run<const N: usize>(prog: &PointwiseProgram, expr: &str, values: &[f32]) {
         for (name, got) in [
             ("eval_row", row_out[px]),
             ("eval_row (reused scratch)", scratch_out[px]),
+            ("eval_slices", slice_out[px]),
         ] {
             assert!(
                 parity_ok(scalar, got, approx),

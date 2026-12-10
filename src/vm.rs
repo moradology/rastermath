@@ -12,13 +12,14 @@
 use std::cell::RefCell;
 use std::num::NonZeroU16;
 use std::ops::Range;
+use std::str::FromStr;
 
 use crate::ast::{
     BinaryOp, CmpOp, Expr, ExprDialect, MAX_EXPR_BANDS, ResolvedCall, UnaryOp, parse_expr,
     push_unique, subspan,
 };
-use crate::error::{CompileError, CompileErrorKind, EvalError, GpuUnsupported, Limit};
-use crate::focal::{Gradient, Radius, SpatialOp, WindowStat};
+use crate::error::{BufferRole, CompileError, CompileErrorKind, EvalError, GpuUnsupported, Limit};
+use crate::focal::{Gradient, PlaneSize, Radius, SpatialOp, WindowStat};
 use crate::wire::{GPU_MAX_BANDS, GPU_MAX_OPS, Op, Pow2};
 
 /// Floating-point evaluation precision of a [`Backend`].
@@ -1985,6 +1986,51 @@ impl std::fmt::Display for Band {
     }
 }
 
+impl From<Band> for u16 {
+    #[inline]
+    fn from(b: Band) -> Self {
+        b.number()
+    }
+}
+
+impl TryFrom<u16> for Band {
+    type Error = CompileError;
+
+    #[inline]
+    fn try_from(n: u16) -> Result<Self, Self::Error> {
+        Self::new(n).ok_or_else(|| {
+            CompileError::new(
+                CompileErrorKind::InvalidArgument,
+                "band number must be >= 1 (bands are 1-based)",
+            )
+        })
+    }
+}
+
+impl FromStr for Band {
+    type Err = CompileError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let invalid = || {
+            CompileError::new(
+                CompileErrorKind::UnknownIdentifier,
+                format!("invalid band identifier '{s}' (expected b1, b2, ...)"),
+            )
+        };
+        let rest = s.strip_prefix(['b', 'B']).ok_or_else(invalid)?;
+        if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(invalid());
+        }
+        let n = rest.parse::<u16>().map_err(|_| invalid())?;
+        Self::new(n).ok_or_else(|| {
+            CompileError::new(
+                CompileErrorKind::UnknownIdentifier,
+                format!("invalid band identifier '{s}': bands are 1-based (b1, b2, ...)"),
+            )
+        })
+    }
+}
+
 /// Exact compile limits for [`Program::compile_with`].
 ///
 /// Both limits are enforced as given; neither is raised to a floor.
@@ -2077,12 +2123,13 @@ struct Stage {
 /// ```
 /// use rastermath::Program;
 ///
-/// let prog = Program::compile("(b2 - b1) / (b2 + b1)").unwrap();
+/// let prog: Program = "(b2 - b1) / (b2 + b1)".parse().unwrap();
 /// assert_eq!(prog.halo(), 0);
-/// let Program::Pointwise(ndvi) = &prog else { unreachable!() };
-/// assert!((ndvi.eval_by_band_number(&[0.1, 0.5]) - 2.0 / 3.0).abs() < 1e-6);
+/// let ndvi = prog.as_pointwise().unwrap();
+/// assert!((ndvi.eval(&[0.1, 0.5]) - 2.0 / 3.0).abs() < 1e-6);
 ///
 /// let smooth = Program::compile("focal_mean(b1, 2)").unwrap();
+/// assert!(smooth.is_spatial());
 /// assert_eq!(smooth.halo(), 2);
 /// ```
 #[derive(Debug, Clone, PartialEq)]
@@ -2091,6 +2138,38 @@ pub enum Program {
     Pointwise(PointwiseProgram),
     /// At least one spatial operator: evaluable over padded planes only.
     Spatial(SpatialProgram),
+}
+
+impl From<PointwiseProgram> for Program {
+    #[inline]
+    fn from(p: PointwiseProgram) -> Self {
+        Self::Pointwise(p)
+    }
+}
+
+impl From<SpatialProgram> for Program {
+    #[inline]
+    fn from(s: SpatialProgram) -> Self {
+        Self::Spatial(s)
+    }
+}
+
+impl FromStr for Program {
+    type Err = CompileError;
+
+    #[inline]
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::compile(s)
+    }
+}
+
+impl FromStr for PointwiseProgram {
+    type Err = CompileError;
+
+    #[inline]
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::compile(s)
+    }
 }
 
 /// A validated point-wise program: flat bytecode over a list of bands.
@@ -2155,12 +2234,40 @@ impl Program {
     }
 
     /// Unique input bands in slot order: `LoadBand(i)` reads `bands()[i]`.
+    ///
+    /// Programs produced by [`compile`](Self::compile) / [`compile_with`](Self::compile_with)
+    /// sort `bands()` ascending by band number, so contiguous `b1..=bN` expressions match
+    /// `[b1, b2, ...]` directly.
     #[inline]
     pub fn bands(&self) -> &[Band] {
         match self {
             Self::Pointwise(p) => &p.bands,
             Self::Spatial(s) => &s.bands,
         }
+    }
+
+    /// Borrow the underlying [`PointwiseProgram`], if this program is point-wise.
+    #[inline]
+    pub const fn as_pointwise(&self) -> Option<&PointwiseProgram> {
+        match self {
+            Self::Pointwise(p) => Some(p),
+            Self::Spatial(_) => None,
+        }
+    }
+
+    /// Borrow the underlying [`SpatialProgram`], if this program uses spatial operators.
+    #[inline]
+    pub const fn as_spatial(&self) -> Option<&SpatialProgram> {
+        match self {
+            Self::Pointwise(_) => None,
+            Self::Spatial(s) => Some(s),
+        }
+    }
+
+    /// Whether this program uses any spatial (neighbourhood) operators.
+    #[inline]
+    pub const fn is_spatial(&self) -> bool {
+        matches!(self, Self::Spatial(_))
     }
 
     /// Border (pixels) the input planes need on every side of the output; `0` for point-wise.
@@ -2170,6 +2277,24 @@ impl Program {
             Self::Pointwise(_) => 0,
             Self::Spatial(s) => s.halo(),
         }
+    }
+
+    /// Output interior size for a `padded` input plane, or [`EvalError::PlaneTooSmall`].
+    #[inline]
+    pub fn output_size(&self, padded: PlaneSize) -> Result<PlaneSize, EvalError> {
+        let halo = self.halo();
+        padded.unpad(halo).ok_or(EvalError::PlaneTooSmall {
+            width: padded.width,
+            height: padded.height,
+            halo,
+        })
+    }
+
+    /// Required padded input size for an `output` interior plane, or
+    /// [`EvalError::DimensionOverflow`].
+    #[inline]
+    pub fn padded_size(&self, output: PlaneSize) -> Result<PlaneSize, EvalError> {
+        output.pad(self.halo()).ok_or(EvalError::DimensionOverflow)
     }
 
     /// Compiled op count across the root expression and every spatial stage.
@@ -2254,6 +2379,37 @@ impl Program {
         }
     }
 
+    /// Evaluate over padded `padded_w x padded_h` band planes indexed by **1-based band number**
+    /// (`b1 -> bands_1based[0]`), remapping onto the stack without heap allocation.
+    ///
+    /// Extra trailing bands in `bands_1based` are ignored; missing referenced bands return
+    /// [`EvalError::BandCount`].
+    pub fn eval_plane_by_band_number(
+        &self,
+        bands_1based: &[&[f32]],
+        padded_w: usize,
+        padded_h: usize,
+        out: &mut [f32],
+    ) -> Result<(), EvalError> {
+        let mut slot_planes: [&[f32]; MAX_EXPR_BANDS] = [&[]; MAX_EXPR_BANDS];
+        let slots = remap_bands_1based(self.bands(), bands_1based, &mut slot_planes)?;
+        self.eval_plane(slots, padded_w, padded_h, out)
+    }
+
+    /// Like [`Self::eval_plane_by_band_number`], using caller-owned [`PlaneScratch`].
+    pub fn eval_plane_by_band_number_with_scratch(
+        &self,
+        bands_1based: &[&[f32]],
+        padded_w: usize,
+        padded_h: usize,
+        scratch: &mut PlaneScratch,
+        out: &mut [f32],
+    ) -> Result<(), EvalError> {
+        let mut slot_planes: [&[f32]; MAX_EXPR_BANDS] = [&[]; MAX_EXPR_BANDS];
+        let slots = remap_bands_1based(self.bands(), bands_1based, &mut slot_planes)?;
+        self.eval_plane_with_scratch(slots, padded_w, padded_h, scratch, out)
+    }
+
     /// The point-wise program, or [`CompileErrorKind::SpatialNotAllowed`] naming the first
     /// spatial operator.
     pub fn into_pointwise(self) -> Result<PointwiseProgram, CompileError> {
@@ -2273,15 +2429,40 @@ fn spatial_not_allowed(op: &'static str) -> CompileError {
     )
 }
 
-/// Check plane sizes for a program with `n_bands` bands and `halo`; returns the output size.
+/// Remap 1-based band slices into slot order on the stack without allocating.
+fn remap_bands_1based<'a, 'b>(
+    program_bands: &[Band],
+    bands_1based: &[&'a [f32]],
+    dst: &'b mut [&'a [f32]; MAX_EXPR_BANDS],
+) -> Result<&'b [&'a [f32]], EvalError> {
+    let needed = program_bands
+        .iter()
+        .map(|b| usize::from(b.number()))
+        .max()
+        .unwrap_or(0);
+    if bands_1based.len() < needed {
+        return Err(EvalError::BandCount {
+            expected: needed,
+            got: bands_1based.len(),
+        });
+    }
+    let count = program_bands.len();
+    for (slot_dst, band) in dst[..count].iter_mut().zip(program_bands) {
+        *slot_dst = bands_1based[band.index0()];
+    }
+    Ok(&dst[..count])
+}
+
+/// Check plane sizes for a program with `program_bands` and `halo`; returns the output size.
 fn check_plane(
-    n_bands: usize,
+    program_bands: &[Band],
     halo: usize,
     bands: &[&[f32]],
     padded_w: usize,
     padded_h: usize,
     out: &[f32],
 ) -> Result<(usize, usize), EvalError> {
+    let n_bands = program_bands.len();
     if bands.len() != n_bands {
         return Err(EvalError::BandCount {
             expected: n_bands,
@@ -2308,12 +2489,17 @@ fn check_plane(
         .ok_or(EvalError::DimensionOverflow)?;
     if out.len() < out_len {
         return Err(EvalError::BufferLen {
+            role: BufferRole::Output,
             needed: out_len,
             got: out.len(),
         });
     }
-    if let Some(short) = bands.iter().find(|b| b.len() < full_len) {
+    if let Some((slot, short)) = bands.iter().enumerate().find(|(_, b)| b.len() < full_len) {
         return Err(EvalError::BufferLen {
+            role: BufferRole::Input {
+                slot,
+                band: Some(program_bands[slot]),
+            },
             needed: full_len,
             got: short.len(),
         });
@@ -2334,7 +2520,12 @@ impl PointwiseProgram {
     /// assert_eq!(err.span(), Some(5..15));
     /// ```
     pub fn compile(src: &str) -> Result<Self, CompileError> {
-        match compile_impl(src, &CompileOptions::default(), false)? {
+        Self::compile_with(src, &CompileOptions::default())
+    }
+
+    /// Parse and compile a point-wise tile-dialect expression with exact limits.
+    pub fn compile_with(src: &str, opts: &CompileOptions) -> Result<Self, CompileError> {
+        match compile_impl(src, opts, false)? {
             Program::Pointwise(p) => Ok(p),
             Program::Spatial(s) => Err(spatial_not_allowed(s.stages[0].op.name())),
         }
@@ -2385,13 +2576,19 @@ impl PointwiseProgram {
     }
 
     /// Unique input bands in slot order: `LoadBand(i)` reads `bands()[i]`.
+    ///
+    /// Programs compiled from source sort `bands()` ascending by band number.
     #[inline]
     pub fn bands(&self) -> &[Band] {
         &self.bands
     }
 
     /// Evaluate one pixel from its band values in **slot order** (`slots[i]` is the value of
-    /// `bands()[i]`). For a slice ordered by band number use [`Self::eval_by_band_number`].
+    /// `bands()[i]`).
+    ///
+    /// Compiled programs sort `bands()` ascending, so for contiguous `b1..=bN` expressions
+    /// `[b1, b2, ...]` matches slot order directly. For sparse expressions (e.g. `b4 - b1`) or
+    /// when passing a full multi-band stack, use [`Self::eval_by_band_number`].
     ///
     /// # Panics
     ///
@@ -2533,8 +2730,12 @@ impl PointwiseProgram {
             });
         }
         let len = out.len();
-        if let Some(short) = bands.iter().find(|b| b.len() < len) {
+        if let Some((slot, short)) = bands.iter().enumerate().find(|(_, b)| b.len() < len) {
             return Err(EvalError::BufferLen {
+                role: BufferRole::Input {
+                    slot,
+                    band: Some(self.bands[slot]),
+                },
                 needed: len,
                 got: short.len(),
             });
@@ -2570,6 +2771,19 @@ impl PointwiseProgram {
         Ok(())
     }
 
+    /// Like [`Self::eval_slices`], indexing `bands_1based` by **1-based band number**
+    /// (`b1 -> bands_1based[0]`) without heap allocation.
+    pub fn eval_slices_by_band_number(
+        &self,
+        bands_1based: &[&[f32]],
+        scratch: &mut RowScratch<64>,
+        out: &mut [f32],
+    ) -> Result<(), EvalError> {
+        let mut slot_slices: [&[f32]; MAX_EXPR_BANDS] = [&[]; MAX_EXPR_BANDS];
+        let slots = remap_bands_1based(&self.bands, bands_1based, &mut slot_slices)?;
+        self.eval_slices(slots, scratch, out)
+    }
+
     /// Whether the GPU WGSL VM can run this program: every op has a wire opcode, and the band
     /// and op counts are within [`wire::GPU_MAX_BANDS`](crate::wire::GPU_MAX_BANDS) and
     /// [`wire::GPU_MAX_OPS`](crate::wire::GPU_MAX_OPS).
@@ -2600,7 +2814,7 @@ impl PointwiseProgram {
         h: usize,
         out: &mut [f32],
     ) -> Result<(), EvalError> {
-        let (out_w, out_h) = check_plane(self.bands.len(), 0, bands, w, h, out)?;
+        let (out_w, out_h) = check_plane(&self.bands, 0, bands, w, h, out)?;
         if out_w == 0 || out_h == 0 {
             return Ok(());
         }
@@ -2621,12 +2835,40 @@ impl PointwiseProgram {
         scratch: &mut PlaneScratch,
         out: &mut [f32],
     ) -> Result<(), EvalError> {
-        let (out_w, out_h) = check_plane(self.bands.len(), 0, bands, w, h, out)?;
+        let (out_w, out_h) = check_plane(&self.bands, 0, bands, w, h, out)?;
         if out_w == 0 || out_h == 0 {
             return Ok(());
         }
         self.eval_plane_checked(bands, w, out_w, out_h, &mut scratch.stage.row_stack, out);
         Ok(())
+    }
+
+    /// Evaluate over `w x h` band planes indexed by 1-based band number; see
+    /// [`Program::eval_plane_by_band_number`].
+    pub fn eval_plane_by_band_number(
+        &self,
+        bands_1based: &[&[f32]],
+        w: usize,
+        h: usize,
+        out: &mut [f32],
+    ) -> Result<(), EvalError> {
+        let mut slot_planes: [&[f32]; MAX_EXPR_BANDS] = [&[]; MAX_EXPR_BANDS];
+        let slots = remap_bands_1based(&self.bands, bands_1based, &mut slot_planes)?;
+        self.eval_plane(slots, w, h, out)
+    }
+
+    /// Like [`Self::eval_plane_by_band_number`], using caller-owned [`PlaneScratch`].
+    pub fn eval_plane_by_band_number_with_scratch(
+        &self,
+        bands_1based: &[&[f32]],
+        w: usize,
+        h: usize,
+        scratch: &mut PlaneScratch,
+        out: &mut [f32],
+    ) -> Result<(), EvalError> {
+        let mut slot_planes: [&[f32]; MAX_EXPR_BANDS] = [&[]; MAX_EXPR_BANDS];
+        let slots = remap_bands_1based(&self.bands, bands_1based, &mut slot_planes)?;
+        self.eval_plane_with_scratch(slots, w, h, scratch, out)
     }
 
     fn eval_plane_checked(
@@ -2672,10 +2914,28 @@ impl SpatialProgram {
         usize::from(self.halo)
     }
 
-    /// Unique input bands in slot order.
+    /// Unique input bands in ascending band-number order.
     #[inline]
     pub fn bands(&self) -> &[Band] {
         &self.bands
+    }
+
+    /// Output interior size for a `padded` input plane, or [`EvalError::PlaneTooSmall`].
+    #[inline]
+    pub fn output_size(&self, padded: PlaneSize) -> Result<PlaneSize, EvalError> {
+        let halo = self.halo();
+        padded.unpad(halo).ok_or(EvalError::PlaneTooSmall {
+            width: padded.width,
+            height: padded.height,
+            halo,
+        })
+    }
+
+    /// Required padded input size for an `output` interior plane, or
+    /// [`EvalError::DimensionOverflow`].
+    #[inline]
+    pub fn padded_size(&self, output: PlaneSize) -> Result<PlaneSize, EvalError> {
+        output.pad(self.halo()).ok_or(EvalError::DimensionOverflow)
     }
 
     fn op_count(&self) -> usize {
@@ -2691,14 +2951,8 @@ impl SpatialProgram {
         out: &mut [f32],
     ) -> Result<(), EvalError> {
         let total_halo = self.halo();
-        let (out_w, out_h) = check_plane(
-            self.bands.len(),
-            total_halo,
-            band_planes,
-            full_w,
-            full_h,
-            out,
-        )?;
+        let (out_w, out_h) =
+            check_plane(&self.bands, total_halo, band_planes, full_w, full_h, out)?;
         if out_w == 0 || out_h == 0 {
             return Ok(());
         }
@@ -2721,14 +2975,8 @@ impl SpatialProgram {
         out: &mut [f32],
     ) -> Result<(), EvalError> {
         let total_halo = self.halo();
-        let (out_w, out_h) = check_plane(
-            self.bands.len(),
-            total_halo,
-            band_planes,
-            full_w,
-            full_h,
-            out,
-        )?;
+        let (out_w, out_h) =
+            check_plane(&self.bands, total_halo, band_planes, full_w, full_h, out)?;
         if out_w == 0 || out_h == 0 {
             return Ok(());
         }
@@ -2743,6 +2991,34 @@ impl SpatialProgram {
             out,
         );
         Ok(())
+    }
+
+    /// Evaluate over padded band planes indexed by 1-based band number; see
+    /// [`Program::eval_plane_by_band_number`].
+    pub fn eval_plane_by_band_number(
+        &self,
+        bands_1based: &[&[f32]],
+        padded_w: usize,
+        padded_h: usize,
+        out: &mut [f32],
+    ) -> Result<(), EvalError> {
+        let mut slot_planes: [&[f32]; MAX_EXPR_BANDS] = [&[]; MAX_EXPR_BANDS];
+        let slots = remap_bands_1based(&self.bands, bands_1based, &mut slot_planes)?;
+        self.eval_plane(slots, padded_w, padded_h, out)
+    }
+
+    /// Like [`Self::eval_plane_by_band_number`], using caller-owned [`PlaneScratch`].
+    pub fn eval_plane_by_band_number_with_scratch(
+        &self,
+        bands_1based: &[&[f32]],
+        padded_w: usize,
+        padded_h: usize,
+        scratch: &mut PlaneScratch,
+        out: &mut [f32],
+    ) -> Result<(), EvalError> {
+        let mut slot_planes: [&[f32]; MAX_EXPR_BANDS] = [&[]; MAX_EXPR_BANDS];
+        let slots = remap_bands_1based(&self.bands, bands_1based, &mut slot_planes)?;
+        self.eval_plane_with_scratch(slots, padded_w, padded_h, scratch, out)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2867,11 +3143,37 @@ fn compile_impl(
     };
     c.lower(&ast)?;
     let VmCompiler {
-        ops,
-        bands,
+        mut ops,
+        mut bands,
         mut stages,
         ..
     } = c;
+    // Canonicalize band slots in ascending band-number order so contiguous `b1..=bN`
+    // expressions match `[b1, b2, ...]` directly in both slot-order and 1-based evals.
+    if !bands.is_sorted() {
+        let mut order: [(Band, u8); MAX_EXPR_BANDS] = [(Band(NonZeroU16::MIN), 0); MAX_EXPR_BANDS];
+        let n = bands.len();
+        for (i, &b) in bands.iter().enumerate() {
+            order[i] = (b, i as u8);
+        }
+        order[..n].sort_unstable_by_key(|&(b, _)| b);
+        let mut old_to_new = [0u8; MAX_EXPR_BANDS];
+        for (new_slot, &(b, old_slot)) in order[..n].iter().enumerate() {
+            bands[new_slot] = b;
+            old_to_new[usize::from(old_slot)] = new_slot as u8;
+        }
+        let remap = |code: &mut [Op]| {
+            for op in code {
+                if let Op::LoadBand(slot) = op {
+                    *slot = old_to_new[usize::from(*slot)];
+                }
+            }
+        };
+        remap(&mut ops);
+        for st in &mut stages {
+            remap(&mut st.input_ops);
+        }
+    }
     let total_ops = ops.len() + stages.iter().map(|s| s.input_ops.len()).sum::<usize>();
     if total_ops > opts.max_ops {
         return Err(CompileError::limit(Limit::Ops, total_ops, opts.max_ops));

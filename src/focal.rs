@@ -14,9 +14,85 @@
 //!   when any required stencil neighbor is `NaN`.
 
 use std::cell::RefCell;
+use std::fmt;
 use std::num::NonZeroU8;
 
-use crate::error::EvalError;
+use crate::error::{BufferRole, CompileError, CompileErrorKind, EvalError};
+
+/// Width and height of a 2D raster plane in pixels.
+///
+/// ```
+/// use rastermath::PlaneSize;
+///
+/// let out = PlaneSize::new(256, 256);
+/// let padded = out.pad(2).unwrap();
+/// assert_eq!(padded, PlaneSize::new(260, 260));
+/// assert_eq!(padded.unpad(2), Some(out));
+/// assert_eq!(out.to_string(), "256x256");
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PlaneSize {
+    /// Width in pixels (columns).
+    pub width: usize,
+    /// Height in pixels (rows).
+    pub height: usize,
+}
+
+impl PlaneSize {
+    /// Construct a `width x height` plane size.
+    #[inline]
+    pub const fn new(width: usize, height: usize) -> Self {
+        Self { width, height }
+    }
+
+    /// Total number of samples (`width * height`), or `None` on `usize` overflow.
+    #[inline]
+    pub const fn len(self) -> Option<usize> {
+        self.width.checked_mul(self.height)
+    }
+
+    /// Whether either dimension is zero.
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.width == 0 || self.height == 0
+    }
+
+    /// Expand by `halo` pixels on every side (`width + 2*halo`, `height + 2*halo`), or `None`
+    /// on overflow.
+    #[inline]
+    pub const fn pad(self, halo: usize) -> Option<Self> {
+        let Some(pad) = halo.checked_mul(2) else {
+            return None;
+        };
+        let (Some(width), Some(height)) =
+            (self.width.checked_add(pad), self.height.checked_add(pad))
+        else {
+            return None;
+        };
+        Some(Self { width, height })
+    }
+
+    /// Shrink by `halo` pixels on every side (`width - 2*halo`, `height - 2*halo`), or `None`
+    /// if either dimension is smaller than `2 * halo`.
+    #[inline]
+    pub const fn unpad(self, halo: usize) -> Option<Self> {
+        let Some(pad) = halo.checked_mul(2) else {
+            return None;
+        };
+        let (Some(width), Some(height)) =
+            (self.width.checked_sub(pad), self.height.checked_sub(pad))
+        else {
+            return None;
+        };
+        Some(Self { width, height })
+    }
+}
+
+impl fmt::Display for PlaneSize {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}x{}", self.width, self.height)
+    }
+}
 
 /// A focal window radius in pixels: `1..=32` (a `(2r+1) x (2r+1)` window).
 ///
@@ -50,6 +126,40 @@ impl Radius {
     }
 }
 
+impl fmt::Display for Radius {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl From<Radius> for u8 {
+    #[inline]
+    fn from(r: Radius) -> Self {
+        r.0.get()
+    }
+}
+
+impl From<Radius> for usize {
+    #[inline]
+    fn from(r: Radius) -> Self {
+        r.get()
+    }
+}
+
+impl TryFrom<u8> for Radius {
+    type Error = CompileError;
+
+    #[inline]
+    fn try_from(r: u8) -> Result<Self, Self::Error> {
+        Self::new(r).ok_or_else(|| {
+            CompileError::new(
+                CompileErrorKind::InvalidArgument,
+                format!("focal radius {r} out of range (expected 1..={})", Self::MAX),
+            )
+        })
+    }
+}
+
 /// The statistic of a focal window. All of them ignore `NaN` samples.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -79,13 +189,17 @@ pub enum Gradient {
 
 /// A spatial (neighbourhood) operator: one stage of a [`SpatialProgram`](crate::SpatialProgram).
 ///
+/// Like [`Program::eval_plane`](crate::Program::eval_plane), [`SpatialOp::eval`] takes the
+/// **padded input** dimensions `(padded_w, padded_h)` and writes the
+/// `(padded_w - 2*halo) x (padded_h - 2*halo)` interior into `out`.
+///
 /// ```
 /// use rastermath::{Gradient, Radius, SpatialOp, WindowStat};
 ///
 /// let mean = SpatialOp::Window { stat: WindowStat::Mean, radius: Radius::new(1).unwrap() };
-/// let src = [1.0f32; 9];
+/// let src = [1.0f32; 9]; // 3x3 padded input -> 1x1 output
 /// let mut out = [0.0f32; 1];
-/// mean.eval(&src, 1, 1, &mut out).unwrap();
+/// mean.eval(&src, 3, 3, &mut out).unwrap();
 /// assert_eq!(out[0], 1.0);
 /// assert_eq!(SpatialOp::Gradient(Gradient::Magnitude).name(), "grad");
 /// ```
@@ -132,19 +246,45 @@ impl SpatialOp {
         }
     }
 
-    /// Evaluate over a `(out_w + 2*halo) x (out_h + 2*halo)` input plane, writing the
-    /// `out_w x out_h` interior into `out`.
+    /// Output interior size for a `padded` input plane, or [`EvalError::PlaneTooSmall`].
+    #[inline]
+    pub const fn output_size(self, padded: PlaneSize) -> Result<PlaneSize, EvalError> {
+        let halo = self.halo();
+        match padded.unpad(halo) {
+            Some(out) => Ok(out),
+            None => Err(EvalError::PlaneTooSmall {
+                width: padded.width,
+                height: padded.height,
+                halo,
+            }),
+        }
+    }
+
+    /// Required padded input size for an `output` interior plane, or
+    /// [`EvalError::DimensionOverflow`].
+    #[inline]
+    pub const fn padded_size(self, output: PlaneSize) -> Result<PlaneSize, EvalError> {
+        match output.pad(self.halo()) {
+            Some(padded) => Ok(padded),
+            None => Err(EvalError::DimensionOverflow),
+        }
+    }
+
+    /// Evaluate over a padded `padded_w x padded_h` input plane, writing the
+    /// `(padded_w - 2*halo) x (padded_h - 2*halo)` interior into `out`.
     ///
-    /// Dimensions are checked with checked arithmetic before any buffer is touched. Empty
-    /// outputs (`out_w == 0 || out_h == 0`) are a no-op.
+    /// Matches [`Program::eval_plane`](crate::Program::eval_plane): dimensions are checked with
+    /// checked arithmetic before any buffer is touched, planes smaller than `2 * halo` return
+    /// [`EvalError::PlaneTooSmall`], and an empty interior (`padded_w == 2 * halo` or
+    /// `padded_h == 2 * halo`) is a no-op.
     pub fn eval(
         self,
         src: &[f32],
-        out_w: usize,
-        out_h: usize,
+        padded_w: usize,
+        padded_h: usize,
         out: &mut [f32],
     ) -> Result<(), EvalError> {
-        self.check_buffers(src, out_w, out_h, out)?;
+        let (out_w, out_h) = self.check_buffers(src, padded_w, padded_h, out)?;
         apply(self, src, out_w, out_h, out);
         Ok(())
     }
@@ -154,12 +294,12 @@ impl SpatialOp {
     pub fn eval_with_scratch(
         self,
         src: &[f32],
-        out_w: usize,
-        out_h: usize,
+        padded_w: usize,
+        padded_h: usize,
         scratch: &mut crate::PlaneScratch,
         out: &mut [f32],
     ) -> Result<(), EvalError> {
-        self.check_buffers(src, out_w, out_h, out)?;
+        let (out_w, out_h) = self.check_buffers(src, padded_w, padded_h, out)?;
         apply_with_scratch(self, src, out_w, out_h, &mut scratch.focal, out);
         Ok(())
     }
@@ -167,33 +307,48 @@ impl SpatialOp {
     fn check_buffers(
         self,
         src: &[f32],
-        out_w: usize,
-        out_h: usize,
+        padded_w: usize,
+        padded_h: usize,
         out: &[f32],
-    ) -> Result<(), EvalError> {
-        if out_w == 0 || out_h == 0 {
-            return Ok(());
+    ) -> Result<(usize, usize), EvalError> {
+        let halo = self.halo();
+        let pad = 2 * halo;
+        if padded_w < pad || padded_h < pad {
+            return Err(EvalError::PlaneTooSmall {
+                width: padded_w,
+                height: padded_h,
+                halo,
+            });
         }
-        let pad = 2 * self.halo();
-        let in_w = out_w.checked_add(pad).ok_or(EvalError::DimensionOverflow)?;
-        let in_h = out_h.checked_add(pad).ok_or(EvalError::DimensionOverflow)?;
-        let in_len = in_w.checked_mul(in_h).ok_or(EvalError::DimensionOverflow)?;
+        let out_w = padded_w - pad;
+        let out_h = padded_h - pad;
+        if out_w == 0 || out_h == 0 {
+            return Ok((out_w, out_h));
+        }
+        let in_len = padded_w
+            .checked_mul(padded_h)
+            .ok_or(EvalError::DimensionOverflow)?;
         let out_len = out_w
             .checked_mul(out_h)
             .ok_or(EvalError::DimensionOverflow)?;
         if src.len() < in_len {
             return Err(EvalError::BufferLen {
+                role: BufferRole::Input {
+                    slot: 0,
+                    band: None,
+                },
                 needed: in_len,
                 got: src.len(),
             });
         }
         if out.len() < out_len {
             return Err(EvalError::BufferLen {
+                role: BufferRole::Output,
                 needed: out_len,
                 got: out.len(),
             });
         }
-        Ok(())
+        Ok((out_w, out_h))
     }
 }
 

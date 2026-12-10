@@ -67,14 +67,15 @@ fn median_midpoint_handles_large_bands_in_scalar_and_row() {
 
 #[test]
 fn compiles_and_evaluates_titiler_expressions() {
+    // Compiled programs sort `bands()` ascending by band number.
     let prog = PointwiseProgram::compile("(b4 - b3) / (b4 + b3)").unwrap();
-    assert_eq!(band_numbers(prog.bands()), [4, 3]);
-    let v = prog.eval(&[0.6, 0.2]);
+    assert_eq!(band_numbers(prog.bands()), [3, 4]);
+    let v = prog.eval(&[0.2, 0.6]);
     assert!((v - 0.5).abs() < 1e-6);
 
     let evi = PointwiseProgram::compile("2.5 * (b4 - b3) / (b4 + 6 * b3 - 7.5 * b1 + 1)").unwrap();
-    assert_eq!(band_numbers(evi.bands()), [4, 3, 1]);
-    let ev = evi.eval(&[0.5, 0.1, 0.05]);
+    assert_eq!(band_numbers(evi.bands()), [1, 3, 4]);
+    let ev = evi.eval(&[0.05, 0.1, 0.5]);
     let expected = 2.5 * (0.5 - 0.1) / (0.5 + 0.6 - 0.375 + 1.0);
     assert!((ev - expected).abs() < 1e-5);
 
@@ -611,7 +612,7 @@ fn focal_and_gradient_compile_validation_and_halo_bounds() {
     assert_eq!(cloud.stages.len(), 1);
     assert_eq!(cloud.stages[0].out_halo, 0);
     assert!(has_where(&Program::Spatial(cloud.clone())));
-    assert_eq!(band_numbers(cloud.bands()), [2, 1]);
+    assert_eq!(band_numbers(cloud.bands()), [1, 2]);
     assert_eq!(
         cloud.spatial_ops().collect::<Vec<_>>(),
         [SpatialOp::Window {
@@ -766,9 +767,9 @@ fn focal_ops_match_brute_force_reference_and_constant_10k_std_is_zero() {
     // 3. Sentinel-2 cloud-mask dilation: `where(focal_max(in(b2, 3, 8, 9), 4), nan, b1)`.
     let (fw4, fh4, b1_4, b2_4) = make_grid(4);
     let prog_cloud = Program::compile("where(focal_max(in(b2, 3, 8, 9), 4), nan, b1)").unwrap();
-    // `bands()` is `[b2, b1]`
+    // `bands()` is sorted ascending: `[b1, b2]`.
     prog_cloud
-        .eval_plane(&[&b2_4, &b1_4], fw4, fh4, &mut got)
+        .eval_plane(&[&b1_4, &b2_4], fw4, fh4, &mut got)
         .unwrap();
     for y in 0..out_h {
         for x in 0..out_w {
@@ -883,19 +884,19 @@ fn round_uses_ties_to_even_scalar_and_row() {
 }
 
 #[test]
-fn eval_by_band_uses_1based_band_numbers_not_slot_order() {
+fn eval_by_band_uses_1based_band_numbers_and_sorted_slots_match_contiguous_bands() {
     let prog = PointwiseProgram::compile("(b2-b1)/(b2+b1)").unwrap();
-    assert_eq!(band_numbers(prog.bands()), [2, 1]);
-    // `eval_by_band(&[b1, b2])` computes (30 - 10) / (30 + 10) == +0.5 (not -0.5!).
+    assert_eq!(band_numbers(prog.bands()), [1, 2]);
+    // Both `eval(&[b1, b2])` and `eval_by_band_number(&[b1, b2])` compute (30 - 10) / (30 + 10) == +0.5!
     let val = prog.eval_by_band_number(&[10.0, 30.0]);
     assert!((val - 0.5).abs() < 1e-6, "expected +0.5, got {val}");
-
-    // Contrast with slot-ordered `eval(&[b2, b1])`:
-    let slot_val = prog.eval(&[30.0, 10.0]);
+    let slot_val = prog.eval(&[10.0, 30.0]);
     assert!((slot_val - 0.5).abs() < 1e-6);
 
-    // Missing band evaluates to NaN without panicking.
+    // Sparse bands: slots are sorted `[b1, b4]`, while `eval_by_band_number` indexes `[b1, b2, b3, b4]`.
     let p4 = PointwiseProgram::compile("b4 - b1").unwrap();
+    assert_eq!(band_numbers(p4.bands()), [1, 4]);
+    assert!((p4.eval(&[1.0, 10.0]) - 9.0).abs() < 1e-6);
     assert!(p4.eval_by_band_number(&[1.0, 2.0]).is_nan());
     assert!((p4.eval_by_band_number(&[1.0, 2.0, 3.0, 10.0]) - 9.0).abs() < 1e-6);
 }
@@ -1895,12 +1896,31 @@ fn eval_plane_checks_sizes_before_touching_data() {
     );
     assert_eq!(
         pw.eval_plane(&[&plane, &plane[..3]], 2, 2, &mut out),
-        Err(EvalError::BufferLen { needed: 4, got: 3 })
+        Err(EvalError::BufferLen {
+            role: BufferRole::Input {
+                slot: 1,
+                band: Some(Band::new(2).unwrap()),
+            },
+            needed: 4,
+            got: 3
+        })
     );
+    let err_in = pw
+        .eval_plane(&[&plane, &plane[..3]], 2, 2, &mut out)
+        .unwrap_err();
+    assert!(err_in.to_string().contains("slot 1 (b2)"), "{err_in}");
     assert_eq!(
         pw.eval_plane(&[&plane, &plane], 2, 2, &mut out[..3]),
-        Err(EvalError::BufferLen { needed: 4, got: 3 })
+        Err(EvalError::BufferLen {
+            role: BufferRole::Output,
+            needed: 4,
+            got: 3
+        })
     );
+    let err_out = pw
+        .eval_plane(&[&plane, &plane], 2, 2, &mut out[..3])
+        .unwrap_err();
+    assert!(err_out.to_string().contains("output buffer"), "{err_out}");
     pw.eval_plane(&[&plane, &plane], 2, 2, &mut out).unwrap();
     assert_eq!(out, [2.0; 4]);
 
@@ -2047,7 +2067,14 @@ fn eval_slices_and_eval_row_slices_match_scalar_across_widths() {
     );
     assert_eq!(
         prog.eval_slices(&[&a, &a[..3], &a], &mut scratch, &mut out),
-        Err(EvalError::BufferLen { needed: 4, got: 3 })
+        Err(EvalError::BufferLen {
+            role: BufferRole::Input {
+                slot: 1,
+                band: Some(Band::new(2).unwrap()),
+            },
+            needed: 4,
+            got: 3
+        })
     );
 
     // eval_row_slices zero-copy fixed-width
@@ -2095,18 +2122,122 @@ fn plane_scratch_matches_tls_and_reports_retained_memory() {
         .unwrap();
     assert_eq!(pw_sc, pw_tls);
 
-    // Standalone SpatialOp with explicit scratch
+    // Standalone SpatialOp with explicit scratch (padded dims match Program::eval_plane)
     let op = SpatialOp::Window {
         stat: WindowStat::Max,
         radius: Radius::new(2).unwrap(),
     };
     let mut op_tls = vec![0.0f32; out_w * out_h];
     let mut op_sc = vec![0.0f32; out_w * out_h];
-    op.eval(&b1, out_w, out_h, &mut op_tls).unwrap();
-    op.eval_with_scratch(&b1, out_w, out_h, &mut scratch, &mut op_sc)
+    op.eval(&b1, fw, fh, &mut op_tls).unwrap();
+    op.eval_with_scratch(&b1, fw, fh, &mut scratch, &mut op_sc)
         .unwrap();
     assert_eq!(op_sc, op_tls);
 
     scratch.clear();
     assert_eq!(scratch.retained_bytes(), 0);
+}
+
+#[test]
+fn ergonomic_constructors_accessors_traits_and_by_band_number_planes() {
+    // PointwiseProgram::compile_with
+    let opts = CompileOptions::new().max_ops(2);
+    assert!(PointwiseProgram::compile_with("b1 + b2", &opts).is_err());
+    let pw = PointwiseProgram::compile_with("b3 - b1", &CompileOptions::new().max_ops(3)).unwrap();
+    assert_eq!(band_numbers(pw.bands()), [1, 3]);
+
+    // Program accessors and From impls
+    let prog: Program = pw.clone().into();
+    assert!(!prog.is_spatial());
+    assert_eq!(prog.as_pointwise(), Some(&pw));
+    assert!(prog.as_spatial().is_none());
+
+    let sp: Program = "focal_mean(b3 - b1, 1)".parse().unwrap();
+    assert!(sp.is_spatial());
+    assert!(sp.as_pointwise().is_none());
+    let sp_inner = sp.as_spatial().unwrap().clone();
+    let sp_roundtrip: Program = sp_inner.into();
+    assert_eq!(sp_roundtrip, sp);
+
+    // FromStr on PointwiseProgram and Band; TryFrom / From / Display on Band, Radius, Arity, Pow2
+    let parsed_pw: PointwiseProgram = "(b2 - b1) / (b2 + b1)".parse().unwrap();
+    assert_eq!(
+        parsed_pw.bands(),
+        &[Band::try_from(1).unwrap(), Band::try_from(2).unwrap()]
+    );
+    assert_eq!("b3".parse::<Band>().unwrap(), Band::new(3).unwrap());
+    assert_eq!("B12".parse::<Band>().unwrap(), Band::new(12).unwrap());
+    assert_eq!(u16::from(Band::new(7).unwrap()), 7);
+    assert!(Band::try_from(0).is_err());
+    for bad_band in ["", "b", "b0", "b+1", "b-1", "x1", "b99999"] {
+        assert!(
+            bad_band.parse::<Band>().is_err(),
+            "should reject {bad_band:?}"
+        );
+    }
+
+    let r = Radius::try_from(4).unwrap();
+    assert_eq!(r.to_string(), "4");
+    assert_eq!(u8::from(r), 4);
+    assert_eq!(usize::from(r), 4);
+    assert!(Radius::try_from(0).is_err());
+    assert!(Radius::try_from(33).is_err());
+
+    let a = Arity::try_from(5).unwrap();
+    assert_eq!(a.to_string(), "5");
+    assert_eq!(u8::from(a), 5);
+    assert!(Arity::try_from(0).is_err());
+    assert!(Arity::try_from(17).is_err());
+
+    let p2 = Pow2::try_from(8.0).unwrap();
+    assert_eq!(p2.to_string(), "8");
+    assert_eq!(f32::from(p2), 8.0);
+    assert!(Pow2::try_from(3.0).is_err());
+
+    // eval_plane_by_band_number (both pointwise & spatial, TLS & explicit scratch) + eval_slices_by_band_number
+    let b1 = [1.0f32; 16];
+    let b2 = [99.0f32; 16];
+    let b3 = [5.0f32; 16];
+    let b4 = [42.0f32; 16];
+    let mut out_pw = [0.0f32; 16];
+    prog.eval_plane_by_band_number(&[&b1, &b2, &b3, &b4], 4, 4, &mut out_pw)
+        .unwrap();
+    assert_eq!(out_pw, [4.0; 16]);
+    let mut out_slices = [0.0f32; 16];
+    pw.eval_slices_by_band_number(
+        &[&b1, &b2, &b3, &b4],
+        &mut RowScratch::new(),
+        &mut out_slices,
+    )
+    .unwrap();
+    assert_eq!(out_slices, [4.0; 16]);
+
+    let mut out_sp = [0.0f32; 4];
+    let mut scratch = PlaneScratch::new();
+    sp.eval_plane_by_band_number(&[&b1, &b2, &b3], 4, 4, &mut out_sp)
+        .unwrap();
+    assert_eq!(out_sp, [4.0; 4]);
+    let mut out_sp_sc = [0.0f32; 4];
+    sp.eval_plane_by_band_number_with_scratch(&[&b1, &b2, &b3], 4, 4, &mut scratch, &mut out_sp_sc)
+        .unwrap();
+    assert_eq!(out_sp_sc, [4.0; 4]);
+
+    // Too few 1-based bands returns BandCount naming the highest referenced band
+    assert_eq!(
+        prog.eval_plane_by_band_number(&[&b1, &b2], 4, 4, &mut out_pw),
+        Err(EvalError::BandCount {
+            expected: 3,
+            got: 2
+        })
+    );
+
+    // PlaneSize helpers on Program
+    assert_eq!(
+        sp.padded_size(PlaneSize::new(2, 2)),
+        Ok(PlaneSize::new(4, 4))
+    );
+    assert_eq!(
+        sp.output_size(PlaneSize::new(4, 4)),
+        Ok(PlaneSize::new(2, 2))
+    );
 }

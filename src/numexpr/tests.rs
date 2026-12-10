@@ -404,3 +404,19 @@ fn case_insensitive_functions_preserve_sources() {
         CompileErrorKind::SpatialNotAllowed { op: "grad" }
     );
 }
+
+#[test]
+fn indexing_and_batch_eval_helpers() {
+    let prog = NumexprProgram::parse("b1 + b2; b1 * b2; b1 > b2", 2).unwrap();
+    assert_eq!(prog.len(), 3);
+    assert!(!prog.is_empty());
+    assert_eq!(prog.output(0).unwrap().source(), "b1 + b2");
+    assert_eq!(prog.output(1).unwrap().source(), "b1 * b2");
+    assert_eq!(prog.output(2).unwrap().kind(), Kind::Bool);
+    assert!(prog.output(3).is_none());
+
+    assert_eq!(prog.eval_all(&[3.0, 4.0]), vec![7.0, 12.0, 0.0]);
+    let mut buf = [0.0f64; 3];
+    prog.eval_all_into(&[5.0, 2.0], &mut buf);
+    assert_eq!(buf, [7.0, 10.0, 1.0]);
+}
