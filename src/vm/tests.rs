@@ -1692,3 +1692,20 @@ fn compile_with_limit_respects_small_budgets() {
     let long = vec!["b1"; 10].join("+");
     assert!(ExprProgram::compile_with_limit(&long, 1).is_err());
 }
+
+#[test]
+fn scalar_eval_guards_against_oversized_max_depth() {
+    let mut prog = ExprProgram::compile("b1 + 1").unwrap();
+    assert_eq!(prog.eval(&[1.0]), 2.0);
+    prog.max_depth = MAX_VM_STACK as u8 + 1;
+    assert!(prog.eval(&[1.0]).is_nan());
+    assert!(prog.eval_by_band(&[1.0]).is_nan());
+    assert!(prog.eval_f64(&[1.0]).is_nan());
+}
+
+#[test]
+fn bitor_compiles_through_resolved_call_and_evaluates() {
+    let prog = ExprProgram::compile("b1 | b2").unwrap();
+    assert_eq!(prog.ops.last(), pointwise_op(ResolvedCall::BitOr).as_ref());
+    assert_eq!(prog.eval(&[12.0, 10.0]), 14.0);
+}

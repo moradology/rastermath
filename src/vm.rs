@@ -2496,6 +2496,9 @@ impl ExprProgram {
     /// [`Self::eval_by_band`] instead.
     #[inline(always)]
     pub fn eval(&self, bands: &[f32]) -> f32 {
+        if self.max_depth as usize > MAX_VM_STACK {
+            return f32::NAN;
+        }
         eval_ops_scalar(
             &self.ops,
             |slot| bands.get(slot as usize).copied().unwrap_or(f32::NAN),
@@ -2505,6 +2508,9 @@ impl ExprProgram {
 
     /// Evaluate a wide raster pixel with operands in `used_bands` order.
     pub fn eval_f64(&self, bands: &[f64]) -> f64 {
+        if self.max_depth as usize > MAX_VM_STACK {
+            return f64::NAN;
+        }
         scalar64::eval_ops_scalar(
             &self.ops,
             |slot| bands.get(slot as usize).copied().unwrap_or(f64::NAN),
@@ -2525,6 +2531,9 @@ impl ExprProgram {
     /// order for zero-indirection inner-loop rendering.
     #[inline(always)]
     pub fn eval_by_band(&self, bands_1based: &[f32]) -> f32 {
+        if self.max_depth as usize > MAX_VM_STACK {
+            return f32::NAN;
+        }
         eval_ops_scalar(
             &self.ops,
             |slot| {
@@ -2704,6 +2713,10 @@ fn eval_ops_rect(
             dst_row[x_off..x_off + 64].copy_from_slice(row_out);
         }
         for x in (chunks * 64)..rw {
+            if max_depth as usize > MAX_VM_STACK {
+                dst_row[x] = f32::NAN;
+                continue;
+            }
             dst_row[x] = eval_ops_scalar(
                 ops,
                 |slot| {
@@ -3385,12 +3398,18 @@ impl VmCompiler {
                         self.ops.push(pilot_op);
                         return Ok(ResolvedCall::BitAnd.returns_bool(&[lhs_bool, rhs_bool]));
                     }
-                    BinaryOp::BitOr => Op::BitOr,
+                    BinaryOp::BitOr => {
+                        let Some(pilot_op) = pointwise_op(ResolvedCall::BitOr) else {
+                            unreachable!("BitOr is declared in ops::with_pilot_expr_ops!");
+                        };
+                        self.ops.push(pilot_op);
+                        return Ok(ResolvedCall::BitOr.returns_bool(&[lhs_bool, rhs_bool]));
+                    }
                     BinaryOp::Shl => Op::Shl,
                     BinaryOp::Shr => Op::Shr,
                 };
                 self.ops.push(vm_op);
-                Ok(matches!(op, BinaryOp::BitOr) && lhs_bool && rhs_bool)
+                Ok(false)
             }
             Expr::Cmp { op, lhs, rhs } => {
                 self.lower(lhs)?;
