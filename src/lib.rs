@@ -65,8 +65,8 @@ pub use error::{CompileError, CompileErrorKind, EvalError, GpuUnsupported, Limit
 pub use focal::{Gradient, Radius, SpatialOp, WindowStat};
 pub use numexpr::NumexprProgram;
 pub use vm::{
-    Arithmetic, Backend, Band, CompileOptions, OpBudget, PointwiseProgram, Precision, Program,
-    RowScratch, SpatialProgram,
+    Arithmetic, Backend, Band, CompileOptions, OpBudget, PlaneScratch, PointwiseProgram, Precision,
+    Program, RowScratch, SpatialProgram,
 };
 
 /// Compiles and runs the README examples as doctests.

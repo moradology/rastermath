@@ -1996,3 +1996,117 @@ fn var_std_of_huge_finite_bands_do_not_overflow() {
     assert_eq!(std.eval_f64(&[m, m / 2.0]), m / 4.0);
     assert_eq!(var.eval_f64(&[1.0, 3.0]), 1.0);
 }
+
+#[test]
+fn band_as_u16_slice_is_zero_cost_transparent_view() {
+    let bands = mk_bands(&[1, 3, 7, 16]);
+    let view = Band::as_u16_slice(&bands);
+    assert_eq!(view, &[1, 3, 7, 16]);
+    assert_eq!(view.as_ptr() as usize, bands.as_ptr() as usize);
+    assert_eq!(Band::as_u16_slice(&[]), &[] as &[u16]);
+}
+
+#[test]
+fn eval_slices_and_eval_row_slices_match_scalar_across_widths() {
+    let prog = PointwiseProgram::compile("(b1 - b2) / (b1 + b2) + sqrt(abs(b3))").unwrap();
+    let mut scratch = RowScratch::new();
+    for len in [0usize, 1, 5, 63, 64, 65, 130] {
+        let b1: Vec<f32> = (0..len)
+            .map(|i| {
+                if i % 13 == 0 {
+                    f32::NAN
+                } else {
+                    i as f32 + 1.0
+                }
+            })
+            .collect();
+        let b2: Vec<f32> = (0..len).map(|i| (i as f32) * 0.5 - 2.0).collect();
+        let b3: Vec<f32> = (0..len).map(|i| (i as f32) * 0.25 - 10.0).collect();
+        let mut out = vec![0.0f32; len];
+        prog.eval_slices(&[&b1, &b2, &b3], &mut scratch, &mut out)
+            .unwrap();
+        for i in 0..len {
+            let want = prog.eval(&[b1[i], b2[i], b3[i]]);
+            if want.is_nan() {
+                assert!(out[i].is_nan(), "len={len} i={i}: expected NaN");
+            } else {
+                assert_eq!(out[i].to_bits(), want.to_bits(), "len={len} i={i}");
+            }
+        }
+    }
+
+    // Error checking before touching output
+    let a = [1.0f32; 4];
+    let mut out = [0.0f32; 4];
+    assert_eq!(
+        prog.eval_slices(&[&a, &a], &mut scratch, &mut out),
+        Err(EvalError::BandCount {
+            expected: 3,
+            got: 2
+        })
+    );
+    assert_eq!(
+        prog.eval_slices(&[&a, &a[..3], &a], &mut scratch, &mut out),
+        Err(EvalError::BufferLen { needed: 4, got: 3 })
+    );
+
+    // eval_row_slices zero-copy fixed-width
+    let r1 = [1.0f32, 2.0, 3.0, 4.0];
+    let r2 = [0.5f32, 1.5, 2.5, 3.5];
+    let r3 = [4.0f32, 9.0, 16.0, 25.0];
+    let mut row_out = [0.0f32; 4];
+    let mut rscratch = RowScratch::new();
+    prog.eval_row_slices(&[&r1, &r2, &r3], &mut rscratch, &mut row_out);
+    for i in 0..4 {
+        assert_eq!(
+            row_out[i].to_bits(),
+            prog.eval(&[r1[i], r2[i], r3[i]]).to_bits()
+        );
+    }
+}
+
+#[test]
+fn plane_scratch_matches_tls_and_reports_retained_memory() {
+    let mut scratch = PlaneScratch::new();
+    assert_eq!(scratch.retained_bytes(), 0);
+    assert!(format!("{scratch:?}").contains("PlaneScratch"));
+
+    // Spatial program with nested stages
+    let sp = Program::compile("focal_mean(b1 + 1, 2) - grad(b2)").unwrap();
+    let (out_w, out_h, halo) = (70usize, 12usize, sp.halo());
+    let (fw, fh) = (out_w + 2 * halo, out_h + 2 * halo);
+    let b1: Vec<f32> = (0..fw * fh).map(|i| (i % 37) as f32).collect();
+    let b2: Vec<f32> = (0..fw * fh).map(|i| ((i * 3) % 29) as f32).collect();
+
+    let mut tls_out = vec![0.0f32; out_w * out_h];
+    let mut sc_out = vec![0.0f32; out_w * out_h];
+    sp.eval_plane(&[&b1, &b2], fw, fh, &mut tls_out).unwrap();
+    sp.eval_plane_with_scratch(&[&b1, &b2], fw, fh, &mut scratch, &mut sc_out)
+        .unwrap();
+    assert_eq!(sc_out, tls_out);
+    assert!(scratch.retained_bytes() > 0);
+
+    // Pointwise program also reuses the same PlaneScratch cleanly
+    let pw = Program::compile("b1 * 2 + b2").unwrap();
+    let mut pw_tls = vec![0.0f32; fw * fh];
+    let mut pw_sc = vec![0.0f32; fw * fh];
+    pw.eval_plane(&[&b1, &b2], fw, fh, &mut pw_tls).unwrap();
+    pw.eval_plane_with_scratch(&[&b1, &b2], fw, fh, &mut scratch, &mut pw_sc)
+        .unwrap();
+    assert_eq!(pw_sc, pw_tls);
+
+    // Standalone SpatialOp with explicit scratch
+    let op = SpatialOp::Window {
+        stat: WindowStat::Max,
+        radius: Radius::new(2).unwrap(),
+    };
+    let mut op_tls = vec![0.0f32; out_w * out_h];
+    let mut op_sc = vec![0.0f32; out_w * out_h];
+    op.eval(&b1, out_w, out_h, &mut op_tls).unwrap();
+    op.eval_with_scratch(&b1, out_w, out_h, &mut scratch, &mut op_sc)
+        .unwrap();
+    assert_eq!(op_sc, op_tls);
+
+    scratch.clear();
+    assert_eq!(scratch.retained_bytes(), 0);
+}

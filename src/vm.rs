@@ -1813,7 +1813,12 @@ struct StageEvalScratch {
     stage_planes: Vec<Vec<f32>>,
     in_buf: Vec<f32>,
     row_stack: Vec<[f32; 64]>,
-    row_out: [f32; 64],
+}
+
+impl Default for StageEvalScratch {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl StageEvalScratch {
@@ -1822,7 +1827,6 @@ impl StageEvalScratch {
             stage_planes: Vec::new(),
             in_buf: Vec::new(),
             row_stack: Vec::new(),
-            row_out: [0.0f32; 64],
         }
     }
 
@@ -1838,12 +1842,71 @@ impl StageEvalScratch {
             + self.row_stack.capacity() * std::mem::size_of::<[f32; 64]>()
     }
 
+    fn release(&mut self) {
+        self.stage_planes = Vec::new();
+        self.in_buf = Vec::new();
+        self.row_stack = Vec::new();
+    }
+
     fn trim_to_budget(&mut self) {
         if self.retained_bytes() > MAX_STAGE_SCRATCH_BYTES {
-            self.stage_planes = Vec::new();
-            self.in_buf = Vec::new();
-            self.row_stack = Vec::new();
+            self.release();
         }
+    }
+}
+
+/// Caller-owned reusable scratch buffers for plane evaluation.
+///
+/// Pass a `&mut PlaneScratch` to [`Program::eval_plane_with_scratch`],
+/// [`PointwiseProgram::eval_plane_with_scratch`], [`SpatialProgram::eval_plane_with_scratch`],
+/// or [`SpatialOp::eval_with_scratch`] to avoid thread-local scratch pools, keep deterministic
+/// memory ownership across worker pools, and allow reentrant evaluation.
+///
+/// ```
+/// use rastermath::{PlaneScratch, Program};
+///
+/// let prog = Program::compile("focal_mean(b1, 1)").unwrap();
+/// let mut scratch = PlaneScratch::new();
+/// let padded = [2.0f32; 16];
+/// let mut out = [0.0f32; 4];
+/// prog.eval_plane_with_scratch(&[&padded], 4, 4, &mut scratch, &mut out).unwrap();
+/// assert_eq!(out, [2.0; 4]);
+/// assert!(scratch.retained_bytes() > 0);
+/// scratch.clear();
+/// assert_eq!(scratch.retained_bytes(), 0);
+/// ```
+#[derive(Default)]
+pub struct PlaneScratch {
+    stage: StageEvalScratch,
+    pub(crate) focal: crate::focal::FocalScratch,
+}
+
+impl std::fmt::Debug for PlaneScratch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlaneScratch")
+            .field("retained_bytes", &self.retained_bytes())
+            .finish()
+    }
+}
+
+impl PlaneScratch {
+    /// An empty scratch; buffers grow on demand to the largest plane evaluated with it.
+    #[inline]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Total heap bytes currently retained across all internal stage and focal scratch buffers.
+    #[inline]
+    pub fn retained_bytes(&self) -> usize {
+        self.stage.retained_bytes() + self.focal.retained_bytes()
+    }
+
+    /// Release all retained scratch allocations back to the allocator.
+    #[inline]
+    pub fn clear(&mut self) {
+        self.stage.release();
+        self.focal.release();
     }
 }
 
@@ -1869,6 +1932,7 @@ thread_local! {
 /// assert_eq!(b3.to_string(), "b3");
 /// assert!(Band::new(0).is_none());
 /// ```
+#[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Band(NonZeroU16);
 
@@ -1892,6 +1956,26 @@ impl Band {
     #[inline]
     pub const fn index0(self) -> usize {
         self.0.get() as usize - 1
+    }
+
+    /// Zero-cost view of a slice of [`Band`]s as 1-based `u16` band numbers.
+    ///
+    /// Both `Band` and `NonZeroU16` are `#[repr(transparent)]` over `u16`, so this
+    /// reinterprets the slice in place without allocating or copying.
+    ///
+    /// ```
+    /// use rastermath::{Band, PointwiseProgram};
+    ///
+    /// let prog = PointwiseProgram::compile("b1 + b3").unwrap();
+    /// assert_eq!(Band::as_u16_slice(prog.bands()), &[1, 3]);
+    /// ```
+    #[inline]
+    pub const fn as_u16_slice(bands: &[Self]) -> &[u16] {
+        // SAFETY: `Band` is `#[repr(transparent)]` over `NonZeroU16`, which is
+        // `#[repr(transparent)]` over `u16` with identical size, alignment, and value
+        // representation for every valid `Band`. The returned slice borrows `bands` with
+        // the same lifetime and length.
+        unsafe { std::slice::from_raw_parts(bands.as_ptr().cast::<u16>(), bands.len()) }
     }
 }
 
@@ -2152,6 +2236,24 @@ impl Program {
         }
     }
 
+    /// Like [`Self::eval_plane`], using caller-owned [`PlaneScratch`] instead of thread-local
+    /// scratch buffers.
+    pub fn eval_plane_with_scratch(
+        &self,
+        bands: &[&[f32]],
+        padded_w: usize,
+        padded_h: usize,
+        scratch: &mut PlaneScratch,
+        out: &mut [f32],
+    ) -> Result<(), EvalError> {
+        match self {
+            Self::Pointwise(p) => {
+                p.eval_plane_with_scratch(bands, padded_w, padded_h, scratch, out)
+            }
+            Self::Spatial(s) => s.eval_plane_with_scratch(bands, padded_w, padded_h, scratch, out),
+        }
+    }
+
     /// The point-wise program, or [`CompileErrorKind::SpatialNotAllowed`] naming the first
     /// spatial operator.
     pub fn into_pointwise(self) -> Result<PointwiseProgram, CompileError> {
@@ -2359,6 +2461,35 @@ impl PointwiseProgram {
             self.bands.len(),
             "PointwiseProgram::eval_row: one row per band slot"
         );
+        self.eval_row_source(RowSource::Array(rows), scratch, out);
+    }
+
+    /// Evaluate `N` contiguous pixels from borrowed `&[f32; N]` band rows without copying.
+    ///
+    /// # Panics
+    ///
+    /// If `rows.len() != self.bands().len()`.
+    pub fn eval_row_slices<const N: usize>(
+        &self,
+        rows: &[&[f32; N]],
+        scratch: &mut RowScratch<N>,
+        out: &mut [f32; N],
+    ) {
+        assert_eq!(
+            rows.len(),
+            self.bands.len(),
+            "PointwiseProgram::eval_row_slices: one row per band slot"
+        );
+        self.eval_row_source(RowSource::SliceRefs(rows), scratch, out);
+    }
+
+    #[inline(always)]
+    fn eval_row_source<const N: usize>(
+        &self,
+        src: RowSource<'_, N>,
+        scratch: &mut RowScratch<N>,
+        out: &mut [f32; N],
+    ) {
         let needed = usize::from(self.depth).max(1);
         if scratch.0.len() < needed {
             scratch.0.resize(needed, [0.0f32; N]);
@@ -2366,9 +2497,77 @@ impl PointwiseProgram {
         let stack = &mut scratch.0[..needed];
         #[cfg(target_arch = "wasm32")]
         if N == 64 {
-            return eval_ops_chunk_64(&self.ops, RowSource::Array(rows), stack, out);
+            return eval_ops_chunk_64(&self.ops, src, stack, out);
         }
-        eval_ops_row_with_slice(&self.ops, RowSource::Array(rows), stack, out);
+        eval_ops_row_with_slice(&self.ops, src, stack, out);
+    }
+
+    /// Evaluate arbitrary-length planar slices in slot order without copying into `[f32; N]`
+    /// buffers.
+    ///
+    /// Each slice in `bands` must hold at least `out.len()` samples. Full 64-pixel chunks run
+    /// through the vectorized row interpreter directly into `out`; any remainder runs through
+    /// the scalar evaluator.
+    ///
+    /// ```
+    /// use rastermath::{PointwiseProgram, RowScratch};
+    ///
+    /// let prog = PointwiseProgram::compile("b1 + b2 * 2").unwrap();
+    /// let b1 = [1.0f32, 2.0, 3.0];
+    /// let b2 = [10.0f32, 20.0, 30.0];
+    /// let mut scratch = RowScratch::new();
+    /// let mut out = [0.0f32; 3];
+    /// prog.eval_slices(&[&b1, &b2], &mut scratch, &mut out).unwrap();
+    /// assert_eq!(out, [21.0, 42.0, 63.0]);
+    /// ```
+    pub fn eval_slices(
+        &self,
+        bands: &[&[f32]],
+        scratch: &mut RowScratch<64>,
+        out: &mut [f32],
+    ) -> Result<(), EvalError> {
+        if bands.len() != self.bands.len() {
+            return Err(EvalError::BandCount {
+                expected: self.bands.len(),
+                got: bands.len(),
+            });
+        }
+        let len = out.len();
+        if let Some(short) = bands.iter().find(|b| b.len() < len) {
+            return Err(EvalError::BufferLen {
+                needed: len,
+                got: short.len(),
+            });
+        }
+        if len == 0 {
+            return Ok(());
+        }
+        let (out_chunks, out_tail) = out.as_chunks_mut::<64>();
+        if !out_chunks.is_empty() {
+            let needed = usize::from(self.depth).max(1);
+            if scratch.0.len() < needed {
+                scratch.0.resize(needed, [0.0f32; 64]);
+            }
+            let stack = &mut scratch.0[..needed];
+            for (c, out_chunk) in out_chunks.iter_mut().enumerate() {
+                eval_ops_chunk_64::<64>(
+                    &self.ops,
+                    RowSource::Slices {
+                        bands,
+                        stages: &[],
+                        x_off: c * 64,
+                    },
+                    stack,
+                    out_chunk,
+                );
+            }
+        }
+        let tail_start = out_chunks.len() * 64;
+        for (i, dst) in out_tail.iter_mut().enumerate() {
+            let x = tail_start + i;
+            *dst = eval_ops_scalar(&self.ops, |slot| bands[usize::from(slot)][x], |_| f32::NAN);
+        }
+        Ok(())
     }
 
     /// Whether the GPU WGSL VM can run this program: every op has a wire opcode, and the band
@@ -2407,30 +2606,56 @@ impl PointwiseProgram {
         }
         STAGE_SCRATCH.with(|cell| {
             let mut guard = StageScratchGuard(cell.borrow_mut());
-            let sc = &mut *guard.0;
-            eval_ops_rect(
-                &self.ops,
-                self.depth,
-                &EvalRectCtx {
-                    band_planes: bands,
-                    full_w: w,
-                    total_halo: 0,
-                    stage_planes: &[],
-                    stages: &[],
-                },
-                EvalRectRegion {
-                    rw: out_w,
-                    rh: out_h,
-                    req_halo: 0,
-                },
-                EvalRectScratch {
-                    row_stack: &mut sc.row_stack,
-                    row_out: &mut sc.row_out,
-                },
-                out,
-            );
+            self.eval_plane_checked(bands, w, out_w, out_h, &mut guard.0.row_stack, out);
         });
         Ok(())
+    }
+
+    /// Like [`Self::eval_plane`], using caller-owned [`PlaneScratch`] instead of thread-local
+    /// scratch buffers.
+    pub fn eval_plane_with_scratch(
+        &self,
+        bands: &[&[f32]],
+        w: usize,
+        h: usize,
+        scratch: &mut PlaneScratch,
+        out: &mut [f32],
+    ) -> Result<(), EvalError> {
+        let (out_w, out_h) = check_plane(self.bands.len(), 0, bands, w, h, out)?;
+        if out_w == 0 || out_h == 0 {
+            return Ok(());
+        }
+        self.eval_plane_checked(bands, w, out_w, out_h, &mut scratch.stage.row_stack, out);
+        Ok(())
+    }
+
+    fn eval_plane_checked(
+        &self,
+        bands: &[&[f32]],
+        full_w: usize,
+        out_w: usize,
+        out_h: usize,
+        row_stack: &mut Vec<[f32; 64]>,
+        out: &mut [f32],
+    ) {
+        eval_ops_rect(
+            &self.ops,
+            self.depth,
+            &EvalRectCtx {
+                band_planes: bands,
+                full_w,
+                total_halo: 0,
+                stage_planes: &[],
+                stages: &[],
+            },
+            EvalRectRegion {
+                rw: out_w,
+                rh: out_h,
+                req_halo: 0,
+            },
+            row_stack,
+            out,
+        );
     }
 }
 
@@ -2480,96 +2705,142 @@ impl SpatialProgram {
 
         STAGE_SCRATCH.with(|cell| {
             let mut guard = StageScratchGuard(cell.borrow_mut());
-            let sc = &mut *guard.0;
-            let n_stages = self.stages.len();
-            if sc.stage_planes.len() < n_stages {
-                sc.stage_planes.resize_with(n_stages, Vec::new);
-            }
-            let direct_root = self.ops.as_slice() == [Op::LoadStage((n_stages - 1) as u8)]
-                && self.stages[n_stages - 1].out_halo == 0;
-            for (i, stage) in self.stages.iter().enumerate() {
-                let out_halo = usize::from(stage.out_halo);
-                let in_halo = out_halo + stage.op.halo();
-                let sw = out_w + 2 * out_halo;
-                let sh = out_h + 2 * out_halo;
-                let iw = out_w + 2 * in_halo;
-                let ih = out_h + 2 * in_halo;
+            self.eval_plane_checked(band_planes, full_w, out_w, out_h, &mut guard.0, None, out);
+        });
+        Ok(())
+    }
 
-                let (prior, remaining) = sc.stage_planes.split_at_mut(i);
-                let dest = if direct_root && i + 1 == n_stages {
-                    &mut *out
-                } else {
-                    let plane = &mut remaining[0];
-                    let len = sw * sh;
-                    if plane.len() < len {
-                        plane.resize(len, 0.0);
-                    }
-                    &mut plane[..len]
-                };
-                let input = if let [Op::LoadBand(slot)] = stage.input_ops.as_slice()
-                    && in_halo == total_halo
-                {
-                    band_planes[usize::from(*slot)]
-                } else if let [Op::LoadStage(dep)] = stage.input_ops.as_slice()
-                    && usize::from(self.stages[usize::from(*dep)].out_halo) == in_halo
-                {
-                    &prior[usize::from(*dep)][..iw * ih]
-                } else {
-                    let in_len = iw * ih;
-                    if sc.in_buf.len() < in_len {
-                        sc.in_buf.resize(in_len, 0.0);
-                    }
-                    eval_ops_rect(
-                        &stage.input_ops,
-                        stage.input_depth,
-                        &EvalRectCtx {
-                            band_planes,
-                            full_w,
-                            total_halo,
-                            stage_planes: prior,
-                            stages: &self.stages[..i],
-                        },
-                        EvalRectRegion {
-                            rw: iw,
-                            rh: ih,
-                            req_halo: in_halo,
-                        },
-                        EvalRectScratch {
-                            row_stack: &mut sc.row_stack,
-                            row_out: &mut sc.row_out,
-                        },
-                        &mut sc.in_buf[..in_len],
-                    );
-                    &sc.in_buf[..in_len]
-                };
-                crate::focal::apply(stage.op, input, sw, sh, dest);
-            }
+    /// Like [`Self::eval_plane`], using caller-owned [`PlaneScratch`] instead of thread-local
+    /// scratch buffers.
+    pub fn eval_plane_with_scratch(
+        &self,
+        band_planes: &[&[f32]],
+        full_w: usize,
+        full_h: usize,
+        scratch: &mut PlaneScratch,
+        out: &mut [f32],
+    ) -> Result<(), EvalError> {
+        let total_halo = self.halo();
+        let (out_w, out_h) = check_plane(
+            self.bands.len(),
+            total_halo,
+            band_planes,
+            full_w,
+            full_h,
+            out,
+        )?;
+        if out_w == 0 || out_h == 0 {
+            return Ok(());
+        }
 
-            if !direct_root {
+        self.eval_plane_checked(
+            band_planes,
+            full_w,
+            out_w,
+            out_h,
+            &mut scratch.stage,
+            Some(&mut scratch.focal),
+            out,
+        );
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_plane_checked(
+        &self,
+        band_planes: &[&[f32]],
+        full_w: usize,
+        out_w: usize,
+        out_h: usize,
+        sc: &mut StageEvalScratch,
+        mut focal_scratch: Option<&mut crate::focal::FocalScratch>,
+        out: &mut [f32],
+    ) {
+        let total_halo = self.halo();
+        let n_stages = self.stages.len();
+        if sc.stage_planes.len() < n_stages {
+            sc.stage_planes.resize_with(n_stages, Vec::new);
+        }
+        let direct_root = self.ops.as_slice() == [Op::LoadStage((n_stages - 1) as u8)]
+            && self.stages[n_stages - 1].out_halo == 0;
+        for (i, stage) in self.stages.iter().enumerate() {
+            let out_halo = usize::from(stage.out_halo);
+            let in_halo = out_halo + stage.op.halo();
+            let sw = out_w + 2 * out_halo;
+            let sh = out_h + 2 * out_halo;
+            let iw = out_w + 2 * in_halo;
+            let ih = out_h + 2 * in_halo;
+
+            let (prior, remaining) = sc.stage_planes.split_at_mut(i);
+            let dest = if direct_root && i + 1 == n_stages {
+                &mut *out
+            } else {
+                let plane = &mut remaining[0];
+                let len = sw * sh;
+                if plane.len() < len {
+                    plane.resize(len, 0.0);
+                }
+                &mut plane[..len]
+            };
+            let input = if let [Op::LoadBand(slot)] = stage.input_ops.as_slice()
+                && in_halo == total_halo
+            {
+                band_planes[usize::from(*slot)]
+            } else if let [Op::LoadStage(dep)] = stage.input_ops.as_slice()
+                && usize::from(self.stages[usize::from(*dep)].out_halo) == in_halo
+            {
+                &prior[usize::from(*dep)][..iw * ih]
+            } else {
+                let in_len = iw * ih;
+                if sc.in_buf.len() < in_len {
+                    sc.in_buf.resize(in_len, 0.0);
+                }
                 eval_ops_rect(
-                    &self.ops,
-                    self.depth,
+                    &stage.input_ops,
+                    stage.input_depth,
                     &EvalRectCtx {
                         band_planes,
                         full_w,
                         total_halo,
-                        stage_planes: &sc.stage_planes[..n_stages],
-                        stages: &self.stages,
+                        stage_planes: prior,
+                        stages: &self.stages[..i],
                     },
                     EvalRectRegion {
-                        rw: out_w,
-                        rh: out_h,
-                        req_halo: 0,
+                        rw: iw,
+                        rh: ih,
+                        req_halo: in_halo,
                     },
-                    EvalRectScratch {
-                        row_stack: &mut sc.row_stack,
-                        row_out: &mut sc.row_out,
-                    },
-                    out,
+                    &mut sc.row_stack,
+                    &mut sc.in_buf[..in_len],
                 );
+                &sc.in_buf[..in_len]
+            };
+            match focal_scratch.as_deref_mut() {
+                Some(fs) => crate::focal::apply_with_scratch(stage.op, input, sw, sh, fs, dest),
+                None => crate::focal::apply(stage.op, input, sw, sh, dest),
             }
-        });
-        Ok(())
+        }
+
+        if !direct_root {
+            eval_ops_rect(
+                &self.ops,
+                self.depth,
+                &EvalRectCtx {
+                    band_planes,
+                    full_w,
+                    total_halo,
+                    stage_planes: &sc.stage_planes[..n_stages],
+                    stages: &self.stages,
+                },
+                EvalRectRegion {
+                    rw: out_w,
+                    rh: out_h,
+                    req_halo: 0,
+                },
+                &mut sc.row_stack,
+                out,
+            );
+        }
     }
 }
 
@@ -2642,6 +2913,7 @@ fn compile_impl(
 
 enum RowSource<'a, const N: usize> {
     Array(&'a [[f32; N]]),
+    SliceRefs(&'a [&'a [f32; N]]),
     Slices {
         bands: &'a [&'a [f32]],
         stages: &'a [&'a [f32]],
@@ -2665,18 +2937,12 @@ struct EvalRectRegion {
     req_halo: usize,
 }
 
-#[derive(Debug)]
-struct EvalRectScratch<'a> {
-    row_stack: &'a mut Vec<[f32; 64]>,
-    row_out: &'a mut [f32; 64],
-}
-
 fn eval_ops_rect(
     ops: &[Op],
     max_depth: u8,
     ctx: &EvalRectCtx<'_>,
     rect: EvalRectRegion,
-    scratch: EvalRectScratch<'_>,
+    row_stack: &mut Vec<[f32; 64]>,
     out: &mut [f32],
 ) {
     let EvalRectCtx {
@@ -2687,7 +2953,6 @@ fn eval_ops_rect(
         stages,
     } = *ctx;
     let EvalRectRegion { rw, rh, req_halo } = rect;
-    let EvalRectScratch { row_stack, row_out } = scratch;
     let band_margin = total_halo - req_halo;
     let out_w = full_w - 2 * total_halo;
     let needed = (max_depth as usize).max(1);
@@ -2695,61 +2960,55 @@ fn eval_ops_rect(
         row_stack.resize(needed, [0.0f32; 64]);
     }
     let stack = &mut row_stack[..needed];
-    let mut band_row_slices: Vec<&[f32]> = Vec::with_capacity(band_planes.len());
-    let mut stage_row_slices: Vec<&[f32]> = Vec::with_capacity(stages.len());
+    let n_bands = band_planes.len();
+    let n_stages = stages.len();
+    debug_assert!(n_bands <= MAX_EXPR_BANDS && n_stages <= MAX_STAGES);
+    let mut band_row_slices: [&[f32]; MAX_EXPR_BANDS] = [&[]; MAX_EXPR_BANDS];
+    let mut stage_row_slices: [&[f32]; MAX_STAGES] = [&[]; MAX_STAGES];
 
     for y in 0..rh {
-        band_row_slices.clear();
         let b_row_off = (y + band_margin) * full_w + band_margin;
-        for bp in band_planes {
-            band_row_slices.push(&bp[b_row_off..b_row_off + rw]);
+        for (dst, bp) in band_row_slices[..n_bands].iter_mut().zip(band_planes) {
+            *dst = &bp[b_row_off..b_row_off + rw];
         }
-        stage_row_slices.clear();
         for (j, st) in stages.iter().enumerate() {
             let oh = usize::from(st.out_halo);
             // Halo planning gives every stage that `ops` reads at least `req_halo` of border.
             // Earlier stages it does not read may have less; they get an empty row, which the
             // evaluators never index.
-            if oh >= req_halo {
+            stage_row_slices[j] = if oh >= req_halo {
                 let m = oh - req_halo;
                 let sw = out_w + 2 * oh;
                 let s_off = (y + m) * sw + m;
-                stage_row_slices.push(&stage_planes[j][s_off..s_off + rw]);
+                &stage_planes[j][s_off..s_off + rw]
             } else {
-                stage_row_slices.push(&[]);
-            }
+                &[]
+            };
         }
 
         let dst_row = &mut out[y * rw..(y + 1) * rw];
-        let chunks = rw / 64;
-        for c in 0..chunks {
-            let x_off = c * 64;
+        let (dst_chunks, dst_tail) = dst_row.as_chunks_mut::<64>();
+        for (c, dst_chunk) in dst_chunks.iter_mut().enumerate() {
             eval_ops_chunk_64::<64>(
                 ops,
                 RowSource::Slices {
-                    bands: &band_row_slices,
-                    stages: &stage_row_slices,
-                    x_off,
+                    bands: &band_row_slices[..n_bands],
+                    stages: &stage_row_slices[..n_stages],
+                    x_off: c * 64,
                 },
                 stack,
-                row_out,
+                dst_chunk,
             );
-            dst_row[x_off..x_off + 64].copy_from_slice(row_out);
         }
-        for x in (chunks * 64)..rw {
-            dst_row[x] = eval_ops_scalar(
+        let tail_start = dst_chunks.len() * 64;
+        for (i, dst) in dst_tail.iter_mut().enumerate() {
+            let x = tail_start + i;
+            *dst = eval_ops_scalar(
                 ops,
-                |slot| {
-                    band_row_slices
-                        .get(slot as usize)
-                        .and_then(|r| r.get(x))
-                        .copied()
-                        .unwrap_or(f32::NAN)
-                },
+                |slot| band_row_slices[usize::from(slot)][x],
                 |idx| {
-                    stage_row_slices
-                        .get(idx as usize)
-                        .and_then(|r| r.get(x))
+                    stage_row_slices[usize::from(idx)]
+                        .get(x)
                         .copied()
                         .unwrap_or(f32::NAN)
                 },
@@ -2765,6 +3024,7 @@ fn row_source_band<'a, const N: usize>(
 ) -> Option<&'a [f32; N]> {
     match src {
         RowSource::Array(band_rows) => band_rows.get(slot as usize),
+        RowSource::SliceRefs(band_rows) => band_rows.get(slot as usize).copied(),
         RowSource::Slices { bands, x_off, .. } => bands
             .get(slot as usize)
             .and_then(|r| r.get(*x_off..))
@@ -3007,7 +3267,7 @@ fn eval_ops_row_with_slice<const N: usize>(
             }
             Op::LoadStage(stage_idx) => {
                 match &src {
-                    RowSource::Array(_) => stack[sp].fill(f32::NAN),
+                    RowSource::Array(_) | RowSource::SliceRefs(_) => stack[sp].fill(f32::NAN),
                     RowSource::Slices { stages, x_off, .. } => {
                         if let Some(row) = stages
                             .get(stage_idx as usize)

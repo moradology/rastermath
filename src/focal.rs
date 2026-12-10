@@ -144,6 +144,33 @@ impl SpatialOp {
         out_h: usize,
         out: &mut [f32],
     ) -> Result<(), EvalError> {
+        self.check_buffers(src, out_w, out_h, out)?;
+        apply(self, src, out_w, out_h, out);
+        Ok(())
+    }
+
+    /// Like [`Self::eval`], using caller-owned [`PlaneScratch`](crate::PlaneScratch) instead of
+    /// thread-local scratch buffers (deterministic memory ownership and reentrant).
+    pub fn eval_with_scratch(
+        self,
+        src: &[f32],
+        out_w: usize,
+        out_h: usize,
+        scratch: &mut crate::PlaneScratch,
+        out: &mut [f32],
+    ) -> Result<(), EvalError> {
+        self.check_buffers(src, out_w, out_h, out)?;
+        apply_with_scratch(self, src, out_w, out_h, &mut scratch.focal, out);
+        Ok(())
+    }
+
+    fn check_buffers(
+        self,
+        src: &[f32],
+        out_w: usize,
+        out_h: usize,
+        out: &[f32],
+    ) -> Result<(), EvalError> {
         if out_w == 0 || out_h == 0 {
             return Ok(());
         }
@@ -166,7 +193,6 @@ impl SpatialOp {
                 got: out.len(),
             });
         }
-        apply(self, src, out_w, out_h, out);
         Ok(())
     }
 }
@@ -386,14 +412,20 @@ impl<T> MonoidScratch<T> {
     }
 }
 
-struct FocalScratch {
+pub(crate) struct FocalScratch {
     f32_buf: MonoidScratch<f32>,
     mean_buf: MonoidScratch<MeanAcc>,
     std_buf: MonoidScratch<StdAcc>,
 }
 
+impl Default for FocalScratch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl FocalScratch {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             f32_buf: MonoidScratch::default(),
             mean_buf: MonoidScratch::default(),
@@ -402,18 +434,23 @@ impl FocalScratch {
     }
 
     #[inline]
-    fn retained_bytes(&self) -> usize {
+    pub(crate) fn retained_bytes(&self) -> usize {
         self.f32_buf.retained_bytes()
             + self.mean_buf.retained_bytes()
             + self.std_buf.retained_bytes()
     }
 
     #[inline]
+    pub(crate) fn release(&mut self) {
+        self.f32_buf.release();
+        self.mean_buf.release();
+        self.std_buf.release();
+    }
+
+    #[inline]
     fn trim_if_oversized(&mut self) {
         if self.retained_bytes() > MAX_FOCAL_SCRATCH_BYTES {
-            self.f32_buf.release();
-            self.mean_buf.release();
-            self.std_buf.release();
+            self.release();
         }
     }
 }
@@ -583,8 +620,9 @@ fn sobel_grad_2d(src: &[f32], out_w: usize, out_h: usize, g: Gradient, out: &mut
     }
 }
 
-/// Evaluate `op` without size checks beyond slice indexing. Callers guarantee
-/// `src.len() >= (out_w + 2*halo) * (out_h + 2*halo)` and `out.len() >= out_w * out_h`.
+/// Evaluate `op` without size checks beyond slice indexing, using thread-local scratch.
+/// Callers guarantee `src.len() >= (out_w + 2*halo) * (out_h + 2*halo)` and
+/// `out.len() >= out_w * out_h`.
 pub(crate) fn apply(op: SpatialOp, src: &[f32], out_w: usize, out_h: usize, out: &mut [f32]) {
     if out_w == 0 || out_h == 0 {
         return;
@@ -592,6 +630,51 @@ pub(crate) fn apply(op: SpatialOp, src: &[f32], out_w: usize, out_h: usize, out:
     match op {
         SpatialOp::Window { stat, radius } => window(stat, radius.get(), src, out_w, out_h, out),
         SpatialOp::Gradient(g) => sobel_grad_2d(src, out_w, out_h, g, out),
+    }
+}
+
+/// Evaluate `op` without size checks beyond slice indexing, using caller-owned scratch.
+pub(crate) fn apply_with_scratch(
+    op: SpatialOp,
+    src: &[f32],
+    out_w: usize,
+    out_h: usize,
+    scratch: &mut FocalScratch,
+    out: &mut [f32],
+) {
+    if out_w == 0 || out_h == 0 {
+        return;
+    }
+    match op {
+        SpatialOp::Window { stat, radius } => {
+            window_with_scratch(stat, radius.get(), src, out_w, out_h, scratch, out);
+        }
+        SpatialOp::Gradient(g) => sobel_grad_2d(src, out_w, out_h, g, out),
+    }
+}
+
+fn window_with_scratch(
+    stat: WindowStat,
+    radius: usize,
+    src: &[f32],
+    out_w: usize,
+    out_h: usize,
+    sc: &mut FocalScratch,
+    out: &mut [f32],
+) {
+    match stat {
+        WindowStat::Max => {
+            gil_werman_2d::<MaxMonoid>(src, out_w, out_h, radius, &mut sc.f32_buf, out);
+        }
+        WindowStat::Min => {
+            gil_werman_2d::<MinMonoid>(src, out_w, out_h, radius, &mut sc.f32_buf, out);
+        }
+        WindowStat::Mean => {
+            gil_werman_2d::<MeanMonoid>(src, out_w, out_h, radius, &mut sc.mean_buf, out);
+        }
+        WindowStat::Std => {
+            gil_werman_2d::<StdMonoid>(src, out_w, out_h, radius, &mut sc.std_buf, out);
+        }
     }
 }
 
@@ -606,21 +689,7 @@ fn window(
 ) {
     FOCAL_SCRATCH.with(|cell| {
         let mut guard = FocalScratchGuard(cell.borrow_mut());
-        let sc = &mut guard.0;
-        match stat {
-            WindowStat::Max => {
-                gil_werman_2d::<MaxMonoid>(src, out_w, out_h, radius, &mut sc.f32_buf, out);
-            }
-            WindowStat::Min => {
-                gil_werman_2d::<MinMonoid>(src, out_w, out_h, radius, &mut sc.f32_buf, out);
-            }
-            WindowStat::Mean => {
-                gil_werman_2d::<MeanMonoid>(src, out_w, out_h, radius, &mut sc.mean_buf, out);
-            }
-            WindowStat::Std => {
-                gil_werman_2d::<StdMonoid>(src, out_w, out_h, radius, &mut sc.std_buf, out);
-            }
-        }
+        window_with_scratch(stat, radius, src, out_w, out_h, &mut guard.0, out);
     });
 }
 
