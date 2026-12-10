@@ -1979,3 +1979,15 @@ fn bitor_compiles_through_resolved_call_and_evaluates() {
     );
     assert_eq!(prog.eval(&[12.0, 10.0]), 14.0);
 }
+
+#[test]
+fn var_std_of_huge_finite_bands_do_not_overflow() {
+    let var = PointwiseProgram::compile("var(b1, b2)").unwrap();
+    let std = PointwiseProgram::compile("std(b1, b2)").unwrap();
+    let m = f64::MAX;
+    assert_eq!(var.eval_f64(&[m, m]), 0.0);
+    assert_eq!(std.eval_f64(&[m, m]), 0.0);
+    assert_eq!(std.eval_f64(&[m, -m]), m);
+    assert_eq!(std.eval_f64(&[m, m / 2.0]), m / 4.0);
+    assert_eq!(var.eval_f64(&[1.0, 3.0]), 1.0);
+}

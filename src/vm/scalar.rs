@@ -382,33 +382,25 @@ pub(super) fn eval_ops_scalar(
             Op::Var(n) | Op::Std(n) => {
                 let k = n.usize();
                 let base = sp - k;
-                let mut sum = 0.0f64;
                 let mut has_nan = false;
                 for i in 0..k {
-                    let v = stack[base + i];
-                    if v.is_nan() {
+                    if stack[base + i].is_nan() {
                         has_nan = true;
                         break;
                     }
-                    sum += f64::from(v);
                 }
+                let vals = &stack[base..base + k];
                 sp = base + 1;
                 stack[base] = if has_nan || k == 0 {
                     Scalar::NAN
                 } else if k == 1 {
                     0.0
                 } else {
-                    let mean = sum / (k as f64);
-                    let mut sq = 0.0f64;
-                    for i in 0..k {
-                        let d = f64::from(stack[base + i]) - mean;
-                        sq += d * d;
-                    }
-                    let var = sq / (k as f64);
+                    let (var, scale) = variance_parts(vals);
                     if matches!(op, Op::Std(_)) {
-                        var.sqrt() as Scalar
+                        (var.sqrt() * scale) as Scalar
                     } else {
-                        var as Scalar
+                        (var * scale * scale) as Scalar
                     }
                 };
             }
@@ -417,3 +409,31 @@ pub(super) fn eval_ops_scalar(
     if sp > 0 { stack[sp - 1] } else { Scalar::NAN }
 }
 
+
+/// Population variance of non-NaN `vals` (len >= 2) as `(var, scale)`, where the
+/// true variance is `var * scale * scale`. Rescales into `[-1, 1]` only when
+/// the plain sums overflow for finite inputs, so ordinary results are unchanged.
+fn variance_parts(vals: &[Scalar]) -> (f64, f64) {
+    let n = vals.len() as f64;
+    let parts = |scale: f64| {
+        let mean = vals.iter().map(|&v| f64::from(v) / scale).sum::<f64>() / n;
+        let sq = vals
+            .iter()
+            .map(|&v| {
+                let d = f64::from(v) / scale - mean;
+                d * d
+            })
+            .sum::<f64>();
+        sq / n
+    };
+    let plain = parts(1.0);
+    if plain.is_finite() {
+        return (plain, 1.0);
+    }
+    let scale = vals.iter().fold(0.0f64, |m, &v| m.max(f64::from(v).abs()));
+    if scale.is_finite() && scale > 0.0 {
+        (parts(scale), scale)
+    } else {
+        (plain, 1.0)
+    }
+}
