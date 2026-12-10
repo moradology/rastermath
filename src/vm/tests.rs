@@ -1689,7 +1689,7 @@ fn compile_with_limit_respects_small_budgets() {
     let err = ExprProgram::compile_with_limit("b1 + b2", 2).unwrap_err();
     assert!(err.contains("max 2"), "{err}");
     // The expression-length cap scales with the caller's budget, not the default one.
-    let long = vec!["b1"; 10].join("+");
+    let long = ["b1"; 10].join("+");
     assert!(ExprProgram::compile_with_limit(&long, 1).is_err());
 }
 
