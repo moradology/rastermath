@@ -1,0 +1,276 @@
+//! Structured errors for compilation ([`CompileError`]), evaluation ([`EvalError`]) and GPU
+//! eligibility ([`GpuUnsupported`]).
+
+use std::borrow::Cow;
+use std::fmt;
+use std::ops::Range;
+
+use crate::wire::Op;
+
+/// Why an expression or a piece of bytecode was rejected.
+///
+/// [`kind`](Self::kind) is the machine-readable category, [`span`](Self::span) the byte range
+/// of the offending source text when there is one, and [`Display`](fmt::Display) a
+/// human-readable message.
+///
+/// ```
+/// use rastermath::{CompileErrorKind, Program};
+///
+/// let err = Program::compile("b1 + foo").unwrap_err();
+/// assert!(matches!(err.kind(), CompileErrorKind::UnknownIdentifier));
+/// assert_eq!(err.span(), Some(5..8));
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompileError {
+    kind: CompileErrorKind,
+    span: Option<Range<usize>>,
+    message: Cow<'static, str>,
+}
+
+impl CompileError {
+    pub(crate) fn new(kind: CompileErrorKind, message: impl Into<Cow<'static, str>>) -> Self {
+        Self {
+            kind,
+            span: None,
+            message: message.into(),
+        }
+    }
+
+    pub(crate) fn syntax(message: impl Into<Cow<'static, str>>) -> Self {
+        Self::new(CompileErrorKind::Syntax, message)
+    }
+
+    pub(crate) fn bytecode(message: impl Into<Cow<'static, str>>) -> Self {
+        Self::new(CompileErrorKind::InvalidBytecode, message)
+    }
+
+    pub(crate) fn limit(what: Limit, got: usize, max: usize) -> Self {
+        Self::new(
+            CompileErrorKind::LimitExceeded { what, got, max },
+            format!("{what} ({got}) exceeds limit ({max})"),
+        )
+    }
+
+    /// Attach `span` unless one is already set.
+    pub(crate) fn with_span(mut self, span: Option<Range<usize>>) -> Self {
+        if self.span.is_none() {
+            self.span = span;
+        }
+        self
+    }
+
+    /// Shift the span by `by` bytes (for errors from a sub-slice of the source).
+    pub(crate) fn offset(mut self, by: usize) -> Self {
+        if let Some(span) = &mut self.span {
+            *span = span.start + by..span.end + by;
+        }
+        self
+    }
+
+    /// The error category.
+    pub fn kind(&self) -> &CompileErrorKind {
+        &self.kind
+    }
+
+    /// Byte range of the offending source text, when the error points at one.
+    pub fn span(&self) -> Option<Range<usize>> {
+        self.span.clone()
+    }
+
+    /// The human-readable message, without the span.
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+}
+
+impl fmt::Display for CompileError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)?;
+        if let Some(span) = &self.span {
+            write!(f, " (at bytes {}..{})", span.start, span.end)?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for CompileError {}
+
+/// Category of a [`CompileError`].
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompileErrorKind {
+    /// Malformed source: a bad token, an unbalanced parenthesis, a missing operand, an empty
+    /// expression.
+    Syntax,
+    /// An identifier that is neither a band (`b1`, `b2`, ...) nor a known constant.
+    UnknownIdentifier,
+    /// A function the dialect does not provide.
+    UnknownFunction,
+    /// A known function called with the wrong number of arguments. For variadic functions
+    /// `expected` is the bound that was crossed.
+    Arity {
+        /// The argument count the function takes.
+        expected: u8,
+        /// The argument count it was given.
+        got: usize,
+    },
+    /// An argument of the right count but the wrong form (for example a non-constant focal
+    /// radius).
+    InvalidArgument,
+    /// A size limit was exceeded.
+    LimitExceeded {
+        /// Which limit.
+        what: Limit,
+        /// The size found.
+        got: usize,
+        /// The maximum allowed.
+        max: usize,
+    },
+    /// A spatial (neighbourhood) operator where only point-wise evaluation is possible.
+    SpatialNotAllowed {
+        /// Canonical name of the spatial operator (`focal_max`, `grad`, ...).
+        op: &'static str,
+    },
+    /// Hand-built bytecode that fails validation (stack underflow, a dangling band slot, a
+    /// `LoadStage` in a point-wise program, duplicate bands, ...).
+    InvalidBytecode,
+}
+
+/// A size limit named by [`CompileErrorKind::LimitExceeded`].
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Limit {
+    /// Source length in bytes.
+    SourceBytes,
+    /// Lexical tokens.
+    Tokens,
+    /// Parse-tree nodes.
+    AstNodes,
+    /// Parse-tree height.
+    AstDepth,
+    /// Parser recursion (parentheses, unary operators, calls, powers).
+    Nesting,
+    /// Compiled ops across the root and every spatial stage.
+    Ops,
+    /// Distinct input bands.
+    Bands,
+    /// Peak VM stack depth.
+    StackDepth,
+    /// Spatial stages.
+    Stages,
+    /// Total spatial halo in pixels.
+    Halo,
+    /// `;`-separated results of a numexpr expression.
+    Results,
+}
+
+impl fmt::Display for Limit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::SourceBytes => "expression length in bytes",
+            Self::Tokens => "token count",
+            Self::AstNodes => "parse-tree node count",
+            Self::AstDepth => "parse-tree depth",
+            Self::Nesting => "nesting depth",
+            Self::Ops => "op count",
+            Self::Bands => "distinct band count",
+            Self::StackDepth => "VM stack depth",
+            Self::Stages => "spatial stage count",
+            Self::Halo => "spatial halo in pixels",
+            Self::Results => "result count",
+        })
+    }
+}
+
+/// Why an evaluation over planes or buffers was rejected before touching any data.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvalError {
+    /// The number of band planes differs from the program's band count.
+    BandCount {
+        /// The program's band count.
+        expected: usize,
+        /// The number of planes supplied.
+        got: usize,
+    },
+    /// The padded plane is smaller than twice the program's halo in some dimension.
+    PlaneTooSmall {
+        /// Padded width supplied.
+        width: usize,
+        /// Padded height supplied.
+        height: usize,
+        /// Halo required on every side.
+        halo: usize,
+    },
+    /// An input or output buffer is shorter than its dimensions require.
+    BufferLen {
+        /// Samples required.
+        needed: usize,
+        /// Samples supplied.
+        got: usize,
+    },
+    /// A dimension product overflows `usize`.
+    DimensionOverflow,
+}
+
+impl fmt::Display for EvalError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BandCount { expected, got } => {
+                write!(f, "expected {expected} band planes, got {got}")
+            }
+            Self::PlaneTooSmall {
+                width,
+                height,
+                halo,
+            } => write!(
+                f,
+                "padded plane {width}x{height} is smaller than twice the halo ({halo} px)"
+            ),
+            Self::BufferLen { needed, got } => {
+                write!(f, "buffer holds {got} samples, needs {needed}")
+            }
+            Self::DimensionOverflow => f.write_str("plane dimensions overflow usize"),
+        }
+    }
+}
+
+impl std::error::Error for EvalError {}
+
+/// Why a [`PointwiseProgram`](crate::PointwiseProgram) cannot run on the GPU WGSL VM.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GpuUnsupported {
+    /// An op with no wire opcode (CPU-only).
+    Op(Op),
+    /// More distinct bands than [`wire::GPU_MAX_BANDS`](crate::wire::GPU_MAX_BANDS).
+    TooManyBands {
+        /// The program's band count.
+        got: usize,
+        /// The GPU limit.
+        max: usize,
+    },
+    /// More ops than [`wire::GPU_MAX_OPS`](crate::wire::GPU_MAX_OPS).
+    TooManyOps {
+        /// The program's op count.
+        got: usize,
+        /// The GPU limit.
+        max: usize,
+    },
+}
+
+impl fmt::Display for GpuUnsupported {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Op(op) => write!(f, "{op:?} has no GPU wire opcode"),
+            Self::TooManyBands { got, max } => {
+                write!(f, "program reads {got} bands; the GPU takes at most {max}")
+            }
+            Self::TooManyOps { got, max } => {
+                write!(f, "program has {got} ops; the GPU takes at most {max}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for GpuUnsupported {}

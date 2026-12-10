@@ -20,6 +20,9 @@ default = []
 # Disable every explicit SIMD kernel (today: `wasm32` `simd128`) and use the portable scalar /
 # auto-vectorized paths. Used to run Miri and to A/B-test SIMD kernels against scalar.
 force-scalar = []
+# Expose `rastermath::conformance`: the declared cross-backend cases and parser probes used by
+# differential tests and the fuzz targets. Not part of the evaluation API.
+conformance = []
 
 [dependencies]
 

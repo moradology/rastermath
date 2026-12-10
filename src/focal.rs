@@ -1,4 +1,4 @@
-//! Separable O(1)/px 2D spatial focal & morphological kernels for [`crate::vm::ExprProgram`].
+//! Separable O(1)/px 2D spatial focal & morphological kernels for spatial programs.
 //!
 //! All window operators (`focal_max`, `focal_min`, `focal_mean`, `focal_std`) use a
 //! subtraction-free 2D separable Van Herk / Gil–Werman block scan (`O(radius * width)` scratch,
@@ -14,38 +14,156 @@
 //!   when any required stencil neighbor is `NaN`.
 
 use std::cell::RefCell;
+use std::num::NonZeroU8;
 
-/// Spatial neighborhood operator defining an [`crate::vm::ExprStage`] boundary.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SpatialOp {
-    /// Windowed `NaN`-ignoring maximum over a `(2r+1)²` neighborhood.
-    FocalMax,
-    /// Windowed `NaN`-ignoring minimum over a `(2r+1)²` neighborhood.
-    FocalMin,
-    /// Windowed mean of finite samples over a `(2r+1)²` neighborhood.
-    FocalMean,
-    /// Windowed population standard deviation of finite samples over a `(2r+1)²` neighborhood.
-    FocalStd,
-    /// 3×3 Sobel derivative along x (pixel units).
+use crate::error::EvalError;
+
+/// A focal window radius in pixels: `1..=32` (a `(2r+1) x (2r+1)` window).
+///
+/// ```
+/// use rastermath::Radius;
+///
+/// assert_eq!(Radius::new(3).map(Radius::get), Some(3));
+/// assert!(Radius::new(0).is_none());
+/// assert!(Radius::new(33).is_none());
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Radius(NonZeroU8);
+
+impl Radius {
+    /// The largest radius.
+    pub const MAX: u8 = 32;
+
+    /// `r` if it is in `1..=32`.
+    pub const fn new(r: u8) -> Option<Self> {
+        match NonZeroU8::new(r) {
+            Some(nz) if r <= Self::MAX => Some(Self(nz)),
+            _ => None,
+        }
+    }
+
+    /// The radius in pixels.
+    pub const fn get(self) -> usize {
+        self.0.get() as usize
+    }
+}
+
+/// The statistic of a focal window. All of them ignore `NaN` samples.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WindowStat {
+    /// `NaN`-ignoring maximum (`NaN` only when every sample is `NaN`).
+    Max,
+    /// `NaN`-ignoring minimum (`NaN` only when every sample is `NaN`).
+    Min,
+    /// Mean of the finite samples.
+    Mean,
+    /// Population standard deviation of the finite samples.
+    Std,
+}
+
+/// A 3×3 Sobel gradient, in pixel units. `NaN` at the centre, or at any weighted
+/// neighbour, gives `NaN`.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Gradient {
+    /// Derivative along x.
     Dx,
-    /// 3×3 Sobel derivative along y (pixel units).
+    /// Derivative along y.
     Dy,
-    /// 3×3 Sobel gradient magnitude `hypot(dx, dy)`.
-    Grad,
+    /// Gradient magnitude `hypot(dx, dy)`.
+    Magnitude,
+}
+
+/// A spatial (neighbourhood) operator: one stage of a [`SpatialProgram`](crate::SpatialProgram).
+///
+/// ```
+/// use rastermath::{Gradient, Radius, SpatialOp, WindowStat};
+///
+/// let mean = SpatialOp::Window { stat: WindowStat::Mean, radius: Radius::new(1).unwrap() };
+/// let src = [1.0f32; 9];
+/// let mut out = [0.0f32; 1];
+/// mean.eval(&src, 1, 1, &mut out).unwrap();
+/// assert_eq!(out[0], 1.0);
+/// assert_eq!(SpatialOp::Gradient(Gradient::Magnitude).name(), "grad");
+/// ```
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SpatialOp {
+    /// A `(2r+1) x (2r+1)` window statistic.
+    Window {
+        /// The statistic.
+        stat: WindowStat,
+        /// The window radius.
+        radius: Radius,
+    },
+    /// A 3×3 Sobel gradient (halo 1).
+    Gradient(Gradient),
 }
 
 impl SpatialOp {
     /// Canonical function name as written in expressions.
     pub const fn name(self) -> &'static str {
         match self {
-            Self::FocalMax => "focal_max",
-            Self::FocalMin => "focal_min",
-            Self::FocalMean => "focal_mean",
-            Self::FocalStd => "focal_std",
-            Self::Dx => "dx",
-            Self::Dy => "dy",
-            Self::Grad => "grad",
+            Self::Window { stat, .. } => match stat {
+                WindowStat::Max => "focal_max",
+                WindowStat::Min => "focal_min",
+                WindowStat::Mean => "focal_mean",
+                WindowStat::Std => "focal_std",
+            },
+            Self::Gradient(g) => match g {
+                Gradient::Dx => "dx",
+                Gradient::Dy => "dy",
+                Gradient::Magnitude => "grad",
+            },
         }
+    }
+
+    /// Border (pixels) the input needs on every side of the output: the radius, or `1` for
+    /// gradients.
+    pub const fn halo(self) -> usize {
+        match self {
+            Self::Window { radius, .. } => radius.get(),
+            Self::Gradient(_) => 1,
+        }
+    }
+
+    /// Evaluate over a `(out_w + 2*halo) x (out_h + 2*halo)` input plane, writing the
+    /// `out_w x out_h` interior into `out`.
+    ///
+    /// Dimensions are checked with checked arithmetic before any buffer is touched. Empty
+    /// outputs (`out_w == 0 || out_h == 0`) are a no-op.
+    pub fn eval(
+        self,
+        src: &[f32],
+        out_w: usize,
+        out_h: usize,
+        out: &mut [f32],
+    ) -> Result<(), EvalError> {
+        if out_w == 0 || out_h == 0 {
+            return Ok(());
+        }
+        let pad = 2 * self.halo();
+        let in_w = out_w.checked_add(pad).ok_or(EvalError::DimensionOverflow)?;
+        let in_h = out_h.checked_add(pad).ok_or(EvalError::DimensionOverflow)?;
+        let in_len = in_w.checked_mul(in_h).ok_or(EvalError::DimensionOverflow)?;
+        let out_len = out_w
+            .checked_mul(out_h)
+            .ok_or(EvalError::DimensionOverflow)?;
+        if src.len() < in_len {
+            return Err(EvalError::BufferLen {
+                needed: in_len,
+                got: src.len(),
+            });
+        }
+        if out.len() < out_len {
+            return Err(EvalError::BufferLen {
+                needed: out_len,
+                got: out.len(),
+            });
+        }
+        apply(self, src, out_w, out_h, out);
+        Ok(())
     }
 }
 
@@ -425,7 +543,7 @@ fn gil_werman_2d<M: FocalMonoid>(
     }
 }
 
-fn sobel_grad_2d(src: &[f32], out_w: usize, out_h: usize, op: SpatialOp, out: &mut [f32]) {
+fn sobel_grad_2d(src: &[f32], out_w: usize, out_h: usize, g: Gradient, out: &mut [f32]) {
     let rw = out_w + 2;
     let rh = out_h + 2;
     assert!(src.len() >= rw * rh && out.len() >= out_w * out_h);
@@ -452,126 +570,54 @@ fn sobel_grad_2d(src: &[f32], out_w: usize, out_h: usize, op: SpatialOp, out: &m
 
             let dx = || ((ne - nw) + 2.0 * (e - w) + (se - sw)) * 0.125;
             let dy = || ((sw - nw) + 2.0 * (s - n) + (se - ne)) * 0.125;
-            dst[px] = match op {
-                SpatialOp::Dx => dx() as f32,
-                SpatialOp::Dy => dy() as f32,
-                SpatialOp::Grad => dx().hypot(dy()) as f32,
-                _ => unreachable!(),
+            dst[px] = match g {
+                Gradient::Dx => dx() as f32,
+                Gradient::Dy => dy() as f32,
+                Gradient::Magnitude => dx().hypot(dy()) as f32,
             };
         }
     }
 }
 
-/// Evaluate a single 2D spatial focal or gradient operator over a `(out_w + 2*radius) x (out_h + 2*radius)`
-/// input plane, writing the `out_w x out_h` interior result into `out`.
-///
-/// # Panics
-///
-/// Panics if the arguments are invalid (see [`try_eval_spatial_op`]): a dimension product
-/// overflows `usize`, `src` or `out` is too short, or a gradient operator (`dx` / `dy` / `grad`) is given `radius != 1`.
-pub fn eval_spatial_op(
-    op: SpatialOp,
-    src: &[f32],
-    out_w: usize,
-    out_h: usize,
-    radius: usize,
-    out: &mut [f32],
-) {
-    if let Err(e) = try_eval_spatial_op(op, src, out_w, out_h, radius, out) {
-        panic!("eval_spatial_op: {e}");
+/// Evaluate `op` without size checks beyond slice indexing. Callers guarantee
+/// `src.len() >= (out_w + 2*halo) * (out_h + 2*halo)` and `out.len() >= out_w * out_h`.
+pub(crate) fn apply(op: SpatialOp, src: &[f32], out_w: usize, out_h: usize, out: &mut [f32]) {
+    if out_w == 0 || out_h == 0 {
+        return;
+    }
+    match op {
+        SpatialOp::Window { stat, radius } => window(stat, radius.get(), src, out_w, out_h, out),
+        SpatialOp::Gradient(g) => sobel_grad_2d(src, out_w, out_h, g, out),
     }
 }
 
-/// Fallible [`eval_spatial_op`]: validates all dimensions with checked arithmetic before
-/// touching any buffer.
-///
-/// Returns an error if `out_w + 2*radius`, `out_h + 2*radius`, their product, or
-/// `out_w * out_h` overflows `usize`; if `src` / `out` are shorter than required; or if a Sobel gradient (`dx`, `dy`, `grad`) is given
-/// `radius != 1`. Empty outputs (`out_w == 0 || out_h == 0`) are a no-op.
-///
-/// ```
-/// use rastermath::focal::{SpatialOp, try_eval_spatial_op};
-///
-/// let src = [1.0f32; 9];
-/// let mut out = [0.0f32; 1];
-/// try_eval_spatial_op(SpatialOp::FocalMean, &src, 1, 1, 1, &mut out).unwrap();
-/// assert_eq!(out[0], 1.0);
-/// assert!(try_eval_spatial_op(SpatialOp::Grad, &src, 1, 1, 2, &mut out).is_err());
-/// ```
-pub fn try_eval_spatial_op(
-    op: SpatialOp,
+/// A window statistic at any radius (tests exercise radii past [`Radius::MAX`]).
+fn window(
+    stat: WindowStat,
+    radius: usize,
     src: &[f32],
     out_w: usize,
     out_h: usize,
-    radius: usize,
     out: &mut [f32],
-) -> Result<(), String> {
-    let is_gradient = matches!(op, SpatialOp::Dx | SpatialOp::Dy | SpatialOp::Grad);
-    if is_gradient && radius != 1 {
-        return Err(format!(
-            "'{}' is a 3x3 stencil and requires radius 1 (got {radius})",
-            op.name()
-        ));
-    }
-    if out_w == 0 || out_h == 0 {
-        return Ok(());
-    }
-    let overflow = || format!("'{}' dimensions overflow usize", op.name());
-    let pad = radius.checked_mul(2).ok_or_else(overflow)?;
-    let in_w = out_w.checked_add(pad).ok_or_else(overflow)?;
-    let in_h = out_h.checked_add(pad).ok_or_else(overflow)?;
-    let in_len = in_w.checked_mul(in_h).ok_or_else(overflow)?;
-    let out_len = out_w.checked_mul(out_h).ok_or_else(overflow)?;
-    // Gil–Werman column scratch is `(2r + 1) * out_w`.
-    pad.checked_add(1)
-        .and_then(|k| k.checked_mul(out_w))
-        .ok_or_else(overflow)?;
-    // Mean/std accumulate the finite-sample count of a whole window in `u32`.
-    if matches!(op, SpatialOp::FocalMean | SpatialOp::FocalStd) {
-        let side = pad.checked_add(1).ok_or_else(overflow)? as u64;
-        if side * side > u64::from(u32::MAX) {
-            return Err(format!(
-                "'{}' window {side}x{side} has too many samples for a 32-bit count (max radius 32767)",
-                op.name()
-            ));
+) {
+    FOCAL_SCRATCH.with(|cell| {
+        let mut guard = FocalScratchGuard(cell.borrow_mut());
+        let sc = &mut guard.0;
+        match stat {
+            WindowStat::Max => {
+                gil_werman_2d::<MaxMonoid>(src, out_w, out_h, radius, &mut sc.f32_buf, out);
+            }
+            WindowStat::Min => {
+                gil_werman_2d::<MinMonoid>(src, out_w, out_h, radius, &mut sc.f32_buf, out);
+            }
+            WindowStat::Mean => {
+                gil_werman_2d::<MeanMonoid>(src, out_w, out_h, radius, &mut sc.mean_buf, out);
+            }
+            WindowStat::Std => {
+                gil_werman_2d::<StdMonoid>(src, out_w, out_h, radius, &mut sc.std_buf, out);
+            }
         }
-    }
-    if src.len() < in_len {
-        return Err(format!(
-            "'{}' input has {} samples, needs {in_w}x{in_h} = {in_len}",
-            op.name(),
-            src.len()
-        ));
-    }
-    if out.len() < out_len {
-        return Err(format!(
-            "'{}' output has {} samples, needs {out_w}x{out_h} = {out_len}",
-            op.name(),
-            out.len()
-        ));
-    }
-    match op {
-        SpatialOp::FocalMax => FOCAL_SCRATCH.with(|cell| {
-            let mut guard = FocalScratchGuard(cell.borrow_mut());
-            gil_werman_2d::<MaxMonoid>(src, out_w, out_h, radius, &mut guard.0.f32_buf, out);
-        }),
-        SpatialOp::FocalMin => FOCAL_SCRATCH.with(|cell| {
-            let mut guard = FocalScratchGuard(cell.borrow_mut());
-            gil_werman_2d::<MinMonoid>(src, out_w, out_h, radius, &mut guard.0.f32_buf, out);
-        }),
-        SpatialOp::FocalMean => FOCAL_SCRATCH.with(|cell| {
-            let mut guard = FocalScratchGuard(cell.borrow_mut());
-            gil_werman_2d::<MeanMonoid>(src, out_w, out_h, radius, &mut guard.0.mean_buf, out);
-        }),
-        SpatialOp::FocalStd => FOCAL_SCRATCH.with(|cell| {
-            let mut guard = FocalScratchGuard(cell.borrow_mut());
-            gil_werman_2d::<StdMonoid>(src, out_w, out_h, radius, &mut guard.0.std_buf, out);
-        }),
-        SpatialOp::Dx | SpatialOp::Dy | SpatialOp::Grad => {
-            sobel_grad_2d(src, out_w, out_h, op, out);
-        }
-    }
-    Ok(())
+    });
 }
 
 #[cfg(test)]

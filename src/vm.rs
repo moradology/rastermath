@@ -1,157 +1,164 @@
 //! Chunk-vectorized stack-VM compiler and evaluator for band-math expressions.
 //!
-//! [`ExprProgram::compile`] lowers the shared [`crate::ast::Expr`] tree to flat [`Op`]
-//! bytecode (plus optional spatial [`ExprStage`]s), which can be evaluated per pixel
-//! ([`ExprProgram::eval`]), per row ([`ExprProgram::eval_row`]) or over a padded plane
-//! ([`ExprProgram::eval_plane_with_halo`]). [`ir`] holds the stable GPU wire-opcode contract.
+//! [`Program::compile`] lowers the shared expression tree to flat [`Op`] bytecode. A
+//! point-wise expression becomes a [`PointwiseProgram`], evaluated per pixel
+//! ([`PointwiseProgram::eval`]), per row ([`PointwiseProgram::eval_row`]) or over a plane;
+//! an expression with focal or gradient operators becomes a [`SpatialProgram`], a DAG of
+//! spatial stages evaluated over a padded plane ([`Program::eval_plane`]).
 //!
-//! Bytecode built outside the compiler should go through
-//! [`ExprProgram::try_from_pointwise_ops`] or [`ExprProgram::validate`].
+//! Every program is validated on construction and its fields are private, so evaluation never
+//! meets malformed bytecode.
 
 use std::cell::RefCell;
+use std::num::NonZeroU16;
+use std::ops::Range;
 
 use crate::ast::{
     BinaryOp, CmpOp, Expr, ExprDialect, MAX_EXPR_BANDS, ResolvedCall, UnaryOp, parse_expr,
-    push_unique,
+    push_unique, subspan,
 };
-use crate::focal::{SpatialOp, eval_spatial_op};
+use crate::error::{CompileError, CompileErrorKind, EvalError, GpuUnsupported, Limit};
+use crate::focal::{Gradient, Radius, SpatialOp, WindowStat};
+use crate::wire::{GPU_MAX_BANDS, GPU_MAX_OPS, Op, Pow2};
 
-/// Maximum distinct band slots supported by the GPU WGSL expression VM.
-pub const GPU_MAX_BANDS: usize = 8;
-
-/// Hard instruction budget supported by the GPU WGSL expression VM (single or packed RGB).
-pub const GPU_MAX_OPS: usize = 256;
-
-/// Floating-point evaluation precision of an expression backend.
+/// Floating-point evaluation precision of a [`Backend`].
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExprPrecision {
-    /// 32-bit IEEE-754 floating point (`expr_vm` and `common_expr_vm.wgsl`).
+pub enum Precision {
+    /// 32-bit IEEE-754 floating point.
     F32,
-    /// 64-bit IEEE-754 floating point (`point_expr`).
+    /// 64-bit IEEE-754 floating point.
     F64,
 }
 
-/// Division and non-finite arithmetic policy of an expression backend.
+/// Division and non-finite arithmetic policy of a [`Backend`].
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub enum ExprArithmetic {
+pub enum Arithmetic {
     /// Tile-rendering policy: near-zero denominators (`|d| < div_epsilon`) yield `NaN`
     /// (transparent/nodata pixel).
     Tile {
         /// Denominators with `|d| <` this yield `NaN`.
         div_epsilon: f32,
     },
-    /// Point/numexpr policy: IEEE-754 division with NumPy `nan_to_num` applied when every
+    /// numexpr policy: IEEE-754 division with NumPy `nan_to_num` applied when every
     /// referenced band is non-NaN (`0/0 -> 0.0`, `±1/0 -> f64::MAX / f64::MIN`).
-    PointIeeeNanToNum,
+    IeeeNanToNum,
 }
 
-/// Bytecode instruction-count budget of an expression backend.
+/// Bytecode instruction-count budget of a [`Backend`].
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpBudget {
-    /// Tree-walking evaluator with no VM bytecode ceiling (bounded by parser byte/result limits).
+    /// Tree-walking evaluator with no bytecode (bounded by parser size limits).
     NoBytecode,
-    /// Default bytecode ceiling (`ExprProgram::compile`), raisable via `compile_with_limit`.
+    /// Default bytecode ceiling, adjustable with [`CompileOptions::max_ops`].
     Default(usize),
     /// Hard bytecode ceiling enforced by the backend buffer and shader dispatch.
     Hard(usize),
 }
 
-/// Explicit compile-time capability contract for each expression backend in cogzilla.
+/// An expression evaluator and what it can do.
 ///
-/// Covers CPU-`f32` ([`Self::CPU_F32`]), CPU-`f64` ([`Self::CPU_F64`]), and GPU-WGSL
-/// ([`Self::GPU_WGSL`]), serving as the single source of truth for precision, division policy,
-/// bitwise width, band/op limits, and GPU call eligibility.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ExprCapabilities {
-    /// Front-end syntax and function-resolution dialect.
-    pub dialect: ExprDialect,
-    /// Native scalar evaluation precision.
-    pub precision: ExprPrecision,
-    /// Division-by-zero and non-finite result policy.
-    pub arithmetic: ExprArithmetic,
-    /// Integer bit width for bitwise and shift operators (note: `bit(x, k)` accepts `0..32` on all backends).
-    pub bitwise_width: u8,
-    /// Maximum distinct input bands (`None` means bounded by the caller's dataset band count).
-    pub max_bands: Option<usize>,
-    /// Bytecode instruction budget.
-    pub max_ops: OpBudget,
-    /// Whether 2D spatial neighborhood operators (`focal_*`, `dx`, `dy`, `grad`) are supported.
-    pub spatial_ops: bool,
+/// ```
+/// use rastermath::{Backend, wire};
+///
+/// assert_eq!(Backend::GpuWgsl.max_bands(), Some(wire::GPU_MAX_BANDS));
+/// assert!(Backend::CpuF32.spatial_ops());
+/// assert!(!Backend::CpuF64.caret_pow());
+/// ```
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Backend {
+    /// The CPU `f32` tile VM ([`Program`]).
+    CpuF32,
+    /// The CPU `f64` numexpr evaluator ([`NumexprProgram`](crate::NumexprProgram)).
+    CpuF64,
+    /// The GPU WGSL `f32` stack VM (`common_expr_vm.wgsl`), fed by
+    /// [`PointwiseProgram::check_gpu`] programs.
+    GpuWgsl,
 }
 
-impl ExprCapabilities {
-    /// CPU `f32` tile-rendering stack-VM (`crate::vm::ExprProgram`).
-    pub const CPU_F32: Self = Self {
-        dialect: ExprDialect::TileF32,
-        precision: ExprPrecision::F32,
-        arithmetic: ExprArithmetic::Tile {
-            div_epsilon: DIV_EPSILON,
-        },
-        bitwise_width: 32,
-        max_bands: Some(MAX_EXPR_BANDS),
-        max_ops: OpBudget::Default(ExprProgram::MAX_OPS),
-        spatial_ops: true,
-    };
+impl Backend {
+    /// Front-end syntax and function-resolution dialect.
+    pub const fn dialect(self) -> ExprDialect {
+        match self {
+            Self::CpuF32 | Self::GpuWgsl => ExprDialect::TileF32,
+            Self::CpuF64 => ExprDialect::PointF64,
+        }
+    }
 
-    /// CPU `f64` numexpr tree-walker (`crate::point::Program`).
-    pub const CPU_F64: Self = Self {
-        dialect: ExprDialect::PointF64,
-        precision: ExprPrecision::F64,
-        arithmetic: ExprArithmetic::PointIeeeNanToNum,
-        bitwise_width: 64,
-        max_bands: None,
-        max_ops: OpBudget::NoBytecode,
-        spatial_ops: false,
-    };
+    /// Native scalar evaluation precision.
+    pub const fn precision(self) -> Precision {
+        match self {
+            Self::CpuF32 | Self::GpuWgsl => Precision::F32,
+            Self::CpuF64 => Precision::F64,
+        }
+    }
 
-    /// GPU WGSL `f32` stack-VM (`common_expr_vm.wgsl`).
-    pub const GPU_WGSL: Self = Self {
-        dialect: ExprDialect::TileF32,
-        precision: ExprPrecision::F32,
-        arithmetic: ExprArithmetic::Tile {
-            div_epsilon: DIV_EPSILON,
-        },
-        bitwise_width: 32,
-        max_bands: Some(GPU_MAX_BANDS),
-        max_ops: OpBudget::Hard(GPU_MAX_OPS),
-        spatial_ops: false,
-    };
+    /// Division-by-zero and non-finite result policy.
+    pub const fn arithmetic(self) -> Arithmetic {
+        match self {
+            Self::CpuF32 | Self::GpuWgsl => Arithmetic::Tile {
+                div_epsilon: Program::DIV_EPSILON,
+            },
+            Self::CpuF64 => Arithmetic::IeeeNanToNum,
+        }
+    }
+
+    /// Integer bit width of bitwise and shift operators (`bit(x, k)` takes `0..32` everywhere).
+    pub const fn bitwise_width(self) -> u8 {
+        match self {
+            Self::CpuF32 | Self::GpuWgsl => 32,
+            Self::CpuF64 => 64,
+        }
+    }
+
+    /// Maximum distinct input bands (`None`: bounded by the caller's band count).
+    pub const fn max_bands(self) -> Option<usize> {
+        match self {
+            Self::CpuF32 => Some(MAX_EXPR_BANDS),
+            Self::GpuWgsl => Some(GPU_MAX_BANDS),
+            Self::CpuF64 => None,
+        }
+    }
+
+    /// Bytecode instruction budget.
+    pub const fn max_ops(self) -> OpBudget {
+        match self {
+            Self::CpuF32 => OpBudget::Default(CompileOptions::DEFAULT_MAX_OPS),
+            Self::GpuWgsl => OpBudget::Hard(GPU_MAX_OPS),
+            Self::CpuF64 => OpBudget::NoBytecode,
+        }
+    }
+
+    /// Whether spatial neighbourhood operators (`focal_*`, `dx`, `dy`, `grad`) are supported.
+    pub const fn spatial_ops(self) -> bool {
+        matches!(self, Self::CpuF32)
+    }
 
     /// Whether `^` is accepted as an exponentiation alias for `**`.
     pub const fn caret_pow(self) -> bool {
-        self.dialect.parse_options().allow_caret_pow
+        self.dialect().parse_options().allow_caret_pow
     }
 
     /// Whether the bare `nan` identifier literal is accepted.
     pub const fn nan_literal(self) -> bool {
-        self.dialect.allows_nan_literal()
+        self.dialect().allows_nan_literal()
     }
 }
 
 /// Whether `call` lowers to a GPU-supported WGSL VM opcode.
-pub const fn gpu_supports_call(call: ResolvedCall) -> bool {
+#[cfg(test)]
+pub(crate) const fn gpu_supports_call(call: ResolvedCall) -> bool {
     match pointwise_op(call) {
         Some(op) => op.gpu_supported(),
         None => false,
     }
 }
 
-pub use crate::math_fast::{DIV_EPSILON, fast_db_from_power};
-
-/// The stable bytecode IR contract.
-///
-/// [`Op`] is the VM instruction set. [`Op::wire_opcode`] maps each GPU-capable instruction to a
-/// dense, **append-only** wire number (`0..=52` at 0.1.0) that WGSL/GPU backends switch on;
-/// numbers are never reused or renumbered within a major version. [`Op::GPU_WIRE_OPCODES`]
-/// lists every `(name, opcode)` pair in ascending order. CPU-only ops (`IsFinite`, `IsNan`,
-/// `IsInf`, `Median`, `Std`, `Var`, `LoadStage`) return `None`. GPU limits are
-/// [`GPU_MAX_BANDS`] and [`GPU_MAX_OPS`].
-pub mod ir {
-    pub use super::{GPU_MAX_BANDS, GPU_MAX_OPS, MAX_VM_STACK, Op};
-    pub use crate::ast::{CmpOp, MAX_EXPR_BANDS};
-    pub use crate::ops::PILOT_WGSL_SWITCH_CASES as WGSL_SWITCH_CASES;
-}
-pub(crate) use crate::math_fast::{fast_atan_f32, fast_atan2_f32};
+use crate::math_fast::{DIV_EPSILON, fast_db_from_power};
+use crate::math_fast::{fast_atan_f32, fast_atan2_f32};
 
 macro_rules! pilot_scalar_arm_body {
     (Unary, $vm_scalar:path, $stack:ident, $sp:ident) => {{
@@ -1406,138 +1413,6 @@ fn eval_tanh_row_wasm(s: &mut [f32]) {
     }
 }
 
-/// One stack-VM instruction.
-///
-/// Operands are popped from and results pushed to an `f32` stack of at most
-/// [`MAX_VM_STACK`] slots. `NaN` is nodata and propagates through arithmetic. Every
-/// GPU-supported opcode has a stable wire number ([`Op::wire_opcode`]).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Op {
-    /// Push a constant.
-    PushConst(f32),
-    /// Push band slot `n` (index into `used_bands`).
-    LoadBand(u8),
-    /// Load precomputed output pixel from spatial stage `stage_idx` (`stages[stage_idx]`).
-    LoadStage(u8),
-    /// Pop 2, push `a + b`.
-    Add,
-    /// Pop 2, push `a - b`.
-    Sub,
-    /// Pop 2, push `a * b`.
-    Mul,
-    /// Pop 2, push `a / b` (`NaN` for near-zero `b`).
-    Div,
-    /// Pop 2, push the floored remainder `a % b`.
-    Mod,
-    /// `% c` by a constant positive power of two `c`, the floored remainder worked as
-    /// `a - c * floor(a / c)`: exact for such `c`, and free of a `fmod` call per pixel. Only
-    /// `c` is held, not its reciprocal too, so that an op stays eight bytes (see the test):
-    /// `a / c` and `a * (1 / c)` are the same number when `c` is a power of two.
-    ModPow2(f32),
-    /// Pop 2, push `a ** b`.
-    Pow,
-    /// Pop 2, push bitwise / logical AND.
-    BitAnd,
-    /// Pop 2, push bitwise / logical OR.
-    BitOr,
-    /// Logical NOT: `1` if zero, `0` otherwise (`NaN` stays `NaN`).
-    BitNot,
-    /// Pop 2, push bitwise XOR.
-    BitXor,
-    /// Bitwise two's-complement NOT of a whole number.
-    BitNotInt,
-    /// Pop 2, push `a << b`.
-    Shl,
-    /// Pop 2, push `a >> b`.
-    Shr,
-    /// Pop 2, push bit `b` of `a`.
-    Bit,
-    /// Pop `n + 1`, push `1` if the first equals any of the `n` candidates.
-    In(u8),
-    /// Negate the top of stack.
-    Neg,
-    /// Base-10 logarithm.
-    Log10,
-    /// Natural logarithm (`log` / `ln`).
-    Ln,
-    /// Base-2 logarithm.
-    Log2,
-    /// `ln(1 + x)`, accurate near zero.
-    Log1p,
-    /// Decibels from power: `10 * log10(x)`.
-    Db,
-    /// Natural exponential `e^x`.
-    Exp,
-    /// `e^x - 1`, accurate near zero.
-    Expm1,
-    /// Square root.
-    Sqrt,
-    /// Absolute value.
-    Abs,
-    /// Sign: `-1`, `0` or `1` (`NaN` stays `NaN`).
-    Sign,
-    /// Sine (radians).
-    Sin,
-    /// Cosine (radians).
-    Cos,
-    /// Tangent (radians).
-    Tan,
-    /// Inverse sine.
-    Arcsin,
-    /// Inverse cosine.
-    Arccos,
-    /// Inverse tangent.
-    Arctan,
-    /// Pop 2, push `arctan2(a, b)`.
-    Arctan2,
-    /// Hyperbolic sine.
-    Sinh,
-    /// Hyperbolic cosine.
-    Cosh,
-    /// Hyperbolic tangent.
-    Tanh,
-    /// Pop 2, push the minimum (`NaN` if either is `NaN`).
-    Min,
-    /// Pop 2, push the maximum (`NaN` if either is `NaN`).
-    Max,
-    /// Pop 3 (`x, lo, hi`), push `x` clamped.
-    Clip,
-    /// Pop 2, push `a < b`.
-    Lt,
-    /// Pop 2, push `a <= b`.
-    Le,
-    /// Pop 2, push `a > b`.
-    Gt,
-    /// Pop 2, push `a >= b`.
-    Ge,
-    /// Pop 2, push `a == b`.
-    Eq,
-    /// Pop 2, push `a != b`.
-    Ne,
-    /// Pop 3 (`cond, a, b`), push `a` where `cond` is non-zero else `b`.
-    Where,
-    /// Round toward positive infinity.
-    Ceil,
-    /// Round toward negative infinity.
-    Floor,
-    /// Round to nearest, ties to even.
-    Round,
-    /// Round toward zero.
-    Trunc,
-    /// `1` if finite, else `0`.
-    IsFinite,
-    /// `1` if `NaN`, else `0`.
-    IsNan,
-    /// `1` if infinite, else `0`.
-    IsInf,
-    /// Pop `n`, push their median.
-    Median(u8),
-    /// Pop `n`, push their population standard deviation.
-    Std(u8),
-    /// Pop `n`, push their population variance.
-    Var(u8),
-}
-
 macro_rules! gpu_wire_ops_with_pilots {
     (
         [ $( $variant:ident $( ( $($pat:tt)* ) )? => $id:expr ),* $(,)? ]
@@ -1576,7 +1451,8 @@ macro_rules! gpu_wire_ops_with_pilots {
             /// Single authoritative wire opcode number shared with GPU WGSL expression evaluators.
             ///
             /// Returns `None` only for CPU-only ops (`IsFinite`, `IsNan`, `IsInf`, `Median`,
-            /// `Std`, `Var`, `LoadStage`). Every other [`Op`] has a dense, stable wire opcode in `0..=52`.
+            /// `Std`, `Var`, `LoadStage`). Every other [`Op`] has a dense, stable wire opcode
+            /// (see [`crate::wire`]).
             pub const fn wire_opcode(self) -> Option<u32> {
                 Some(match self {
                     $( Self::$variant $( ( $($pat)* ) )? => $id, )*
@@ -1595,11 +1471,10 @@ macro_rules! gpu_wire_ops_with_pilots {
             pub const fn gpu_supported(self) -> bool {
                 self.wire_opcode().is_some()
             }
-
-            /// Exhaustive list of `(name, wire_opcode)` pairs for every GPU-supported opcode,
-            /// in ascending wire-ID order.
-            pub const GPU_WIRE_OPCODES: &[(&str, u32)] = &GPU_WIRE_OPCODES_SORTED;
         }
+
+        /// Every `(name, wire_opcode)` pair, in ascending wire-number order.
+        pub(crate) const GPU_WIRE_OPCODES: &[(&str, u32)] = &GPU_WIRE_OPCODES_SORTED;
     };
 }
 
@@ -1803,7 +1678,7 @@ macro_rules! define_pilot_vm_lowering {
     ) => {
         /// Map a resolved pointwise `TileF32` function call to its VM [`Op`].
         /// Returns `None` for spatial neighborhood operators and `PointF64`-only calls.
-        pub const fn pointwise_op(call: ResolvedCall) -> Option<Op> {
+        pub(crate) const fn pointwise_op(call: ResolvedCall) -> Option<Op> {
             Some(match call {
                 ResolvedCall::IsFinite => Op::IsFinite,
                 ResolvedCall::IsNan => Op::IsNan,
@@ -1842,51 +1717,16 @@ macro_rules! define_pilot_vm_lowering {
 
 crate::ops::with_pilot_expr_ops!(define_pilot_vm_lowering);
 
-/// One spatial neighborhood stage in a compiled [`ExprProgram`].
-#[derive(Debug, Clone, PartialEq)]
-pub struct ExprStage {
-    /// Spatial operator applied by this stage.
-    pub op: SpatialOp,
-    /// Bytecode producing the stage input plane.
-    pub input_ops: Vec<Op>,
-    /// Peak VM stack depth of `input_ops`.
-    pub input_max_depth: u8,
-    /// Neighborhood radius in pixels (`1` for gradients).
-    pub radius: u8,
-    /// Halo (pixels) this stage must produce around the output domain for downstream stages.
-    pub out_halo: u8,
-}
-
-/// Compiled bytecode (point-wise or stage-planned spatial DAG) for any TiTiler-style band-math
-/// expression (e.g. `(b1-b2)/(b1+b2)` or `where(focal_max(in(b2, 3, 8, 9), 4), nan, b1)`).
-#[derive(Debug, Clone)]
-pub struct ExprProgram {
-    /// Root bytecode (stack VM).
-    pub ops: Vec<Op>,
-    /// Unique 1-based band indices referenced by the expression, in slot order `0..used_bands.len()`.
-    pub used_bands: Vec<u16>,
-    /// Peak VM stack depth computed at compile time (<= 32).
-    pub max_depth: u8,
-    /// Ordered spatial stages (topological order: dependencies before dependents). Empty for point-wise expressions.
-    pub stages: Vec<ExprStage>,
-    /// Total spatial halo radius required around the output domain (<= 32). `0` for point-wise expressions.
-    pub halo_px: u8,
-}
-
-/// Maximum operand stack depth enforced by both CPU `expr_vm` and GPU `common_expr_vm.wgsl`.
-pub const MAX_VM_STACK: usize = 32;
+/// Maximum operand stack depth enforced by both the CPU VM and `common_expr_vm.wgsl`.
+pub(crate) const MAX_VM_STACK: usize = 32;
 const MAX_STAGES: usize = 64;
 
-fn compute_max_depth(ops: &[Op]) -> Result<u8, String> {
-    validate_ops(ops, usize::MAX, usize::MAX)
-}
-
-/// `(pops, pushes)` stack effect of one opcode, or an error for an invalid immediate.
-fn op_stack_effect(op: Op) -> Result<(usize, usize), String> {
+/// `(pops, pushes)` stack effect of one opcode.
+fn op_stack_effect(op: Op) -> (usize, usize) {
     if let Some(pop_delta) = pilot_stack_pop_delta(op) {
-        return Ok((pop_delta + 1, 1));
+        return (pop_delta + 1, 1);
     }
-    Ok(match op {
+    match op {
         Op::PushConst(_) | Op::LoadBand(_) | Op::LoadStage(_) => (0, 1),
         Op::Add
         | Op::Sub
@@ -1901,81 +1741,53 @@ fn op_stack_effect(op: Op) -> Result<(usize, usize), String> {
         | Op::Eq
         | Op::Ne => (2, 1),
         Op::Clip | Op::Where => (3, 1),
-        Op::In(n) => {
-            if !(1..=MAX_EXPR_BANDS).contains(&(n as usize)) {
-                return Err(format!(
-                    "In({n}) candidate count must be in 1..={MAX_EXPR_BANDS}"
-                ));
-            }
-            (n as usize + 1, 1)
-        }
-        Op::ModPow2(c) => {
-            if !is_valid_mod_pow2_immediate(c) {
-                return Err(format!(
-                    "ModPow2({c}) immediate must be a power of two in [2^-20, 1e30]"
-                ));
-            }
-            (1, 1)
-        }
-        Op::Median(n) | Op::Std(n) | Op::Var(n) => {
-            if !(1..=MAX_EXPR_BANDS).contains(&(n as usize)) {
-                return Err(format!(
-                    "{op:?} operand count must be in 1..={MAX_EXPR_BANDS}"
-                ));
-            }
-            (n as usize, 1)
-        }
+        Op::In(n) => (n.usize() + 1, 1),
+        Op::Median(n) | Op::Std(n) | Op::Var(n) => (n.usize(), 1),
         // Remaining ops are unary (in-place on the stack top).
         _ => (1, 1),
-    })
-}
-
-/// Whether `c` is a legal `Op::ModPow2` immediate: a normal power of two in `[2^-20, 1e30]`.
-///
-/// Row evaluation multiplies by the reciprocal, which is only exact for powers of two.
-fn is_valid_mod_pow2_immediate(c: f32) -> bool {
-    const MOD_POW2_MIN: f32 = 1.0 / 1_048_576.0; // 2^-20
-    (MOD_POW2_MIN..=1.0e30).contains(&c) && c.is_normal() && c.to_bits() & 0x007f_ffff == 0
+    }
 }
 
 /// Validate VM bytecode and return its peak stack depth.
 ///
 /// Checks that every opcode has enough operands (no stack underflow), that the stack never
 /// exceeds [`MAX_VM_STACK`], that `LoadBand` slots are `< n_bands` and `LoadStage` indices are
-/// `< n_stages`, that variadic immediates are in range, and that exactly one value remains.
-fn validate_ops(ops: &[Op], n_bands: usize, n_stages: usize) -> Result<u8, String> {
+/// `< n_stages`, and that exactly one value remains.
+fn validate_ops(ops: &[Op], n_bands: usize, n_stages: usize) -> Result<u8, CompileError> {
     let mut max_depth = 0usize;
     let mut depth = 0usize;
     for (pc, &op) in ops.iter().enumerate() {
         match op {
-            Op::LoadBand(slot) if slot as usize >= n_bands => {
-                return Err(format!(
-                    "op {pc}: LoadBand({slot}) out of range ({n_bands} used bands)"
-                ));
+            Op::LoadBand(slot) if usize::from(slot) >= n_bands => {
+                return Err(CompileError::bytecode(format!(
+                    "op {pc}: LoadBand({slot}) out of range ({n_bands} bands)"
+                )));
             }
-            Op::LoadStage(idx) if idx as usize >= n_stages => {
-                return Err(format!(
+            Op::LoadStage(idx) if usize::from(idx) >= n_stages => {
+                return Err(CompileError::bytecode(format!(
                     "op {pc}: LoadStage({idx}) out of range ({n_stages} available stages)"
-                ));
+                )));
             }
             _ => {}
         }
-        let (pops, pushes) = op_stack_effect(op).map_err(|e| format!("op {pc}: {e}"))?;
+        let (pops, pushes) = op_stack_effect(op);
         depth = depth
             .checked_sub(pops)
-            .ok_or_else(|| format!("op {pc}: stack underflow at {op:?}"))?
+            .ok_or_else(|| CompileError::bytecode(format!("op {pc}: stack underflow at {op:?}")))?
             + pushes;
         max_depth = max_depth.max(depth);
         if max_depth > MAX_VM_STACK {
-            return Err(format!(
-                "expression nesting depth ({max_depth}) exceeds limit ({MAX_VM_STACK})"
+            return Err(CompileError::limit(
+                Limit::StackDepth,
+                max_depth,
+                MAX_VM_STACK,
             ));
         }
     }
     if depth != 1 {
-        return Err(format!(
+        return Err(CompileError::bytecode(format!(
             "bytecode must leave exactly one value on the stack (leaves {depth})"
-        ));
+        )));
     }
     Ok(max_depth as u8)
 }
@@ -2032,359 +1844,596 @@ impl Drop for StageScratchGuard<'_> {
     }
 }
 
-fn validate_used_bands(used_bands: &[u16]) -> Result<(), String> {
-    if used_bands.len() > MAX_EXPR_BANDS {
-        return Err(format!(
-            "program references {} distinct bands (max {MAX_EXPR_BANDS})",
-            used_bands.len()
-        ));
-    }
-    let mut seen = std::collections::HashSet::with_capacity(used_bands.len());
-    for &band in used_bands {
-        if band == 0 {
-            return Err("used_bands contains band 0 (bands are 1-based)".to_string());
-        }
-        if !seen.insert(band) {
-            return Err(format!("used_bands lists band {band} more than once"));
-        }
-    }
-    Ok(())
-}
-
 thread_local! {
     static STAGE_SCRATCH: RefCell<StageEvalScratch> = RefCell::new(StageEvalScratch::new());
 }
 
-impl ExprProgram {
-    /// Maximum allowed spatial halo radius (in pixels) for focal / gradient chains.
-    pub const MAX_HALO_PX: usize = 32;
+/// A 1-based input band number (`b1` is `Band::new(1)`).
+///
+/// ```
+/// use rastermath::Band;
+///
+/// let b3 = Band::new(3).unwrap();
+/// assert_eq!((b3.number(), b3.index0()), (3, 2));
+/// assert_eq!(b3.to_string(), "b3");
+/// assert!(Band::new(0).is_none());
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Band(NonZeroU16);
 
-    /// Construct a point-wise (`halo_pixels() == 0`) program from prebuilt bytecode.
+impl Band {
+    /// Band `n`, or `None` for `0` (bands are 1-based).
+    pub const fn new(n: u16) -> Option<Self> {
+        match NonZeroU16::new(n) {
+            Some(nz) => Some(Self(nz)),
+            None => None,
+        }
+    }
+
+    /// The 1-based band number.
+    pub const fn number(self) -> u16 {
+        self.0.get()
+    }
+
+    /// The 0-based index (`number() - 1`).
+    pub const fn index0(self) -> usize {
+        self.0.get() as usize - 1
+    }
+}
+
+impl std::fmt::Display for Band {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "b{}", self.0)
+    }
+}
+
+/// Exact compile limits for [`Program::compile_with`].
+///
+/// Both limits are enforced as given; neither is raised to a floor.
+///
+/// ```
+/// use rastermath::{CompileErrorKind, CompileOptions, Limit, Program};
+///
+/// let opts = CompileOptions::default().max_ops(2);
+/// let err = Program::compile_with("b1 + b2", &opts).unwrap_err();
+/// assert!(matches!(
+///     err.kind(),
+///     CompileErrorKind::LimitExceeded { what: Limit::Ops, got: 3, max: 2 }
+/// ));
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompileOptions {
+    max_ops: usize,
+    max_source_bytes: usize,
+}
+
+impl Default for CompileOptions {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CompileOptions {
+    /// Default op budget across the root expression and every spatial stage.
+    pub const DEFAULT_MAX_OPS: usize = 256;
+    /// Default source length in bytes.
+    pub const DEFAULT_MAX_SOURCE_BYTES: usize = 4096;
+
+    /// The defaults: [`Self::DEFAULT_MAX_OPS`] ops and [`Self::DEFAULT_MAX_SOURCE_BYTES`] bytes.
+    pub const fn new() -> Self {
+        Self {
+            max_ops: Self::DEFAULT_MAX_OPS,
+            max_source_bytes: Self::DEFAULT_MAX_SOURCE_BYTES,
+        }
+    }
+
+    /// The most ops a program may compile to, counting the root and every spatial stage.
+    pub const fn max_ops(mut self, n: usize) -> Self {
+        self.max_ops = n;
+        self
+    }
+
+    /// The longest source accepted, in bytes.
+    pub const fn max_source_bytes(mut self, n: usize) -> Self {
+        self.max_source_bytes = n;
+        self
+    }
+}
+
+/// One spatial stage of a [`SpatialProgram`]: a spatial operator over the plane produced by
+/// `input_ops`.
+#[derive(Debug, Clone, PartialEq)]
+struct Stage {
+    op: SpatialOp,
+    /// Bytecode producing the stage input plane.
+    input_ops: Vec<Op>,
+    /// Peak VM stack depth of `input_ops`.
+    input_depth: u8,
+    /// Halo (pixels) this stage must produce around the output domain for downstream stages.
+    out_halo: u8,
+}
+
+/// A compiled band-math expression.
+///
+/// A point-wise expression (`(b2 - b1) / (b2 + b1)`) compiles to [`Program::Pointwise`]; one
+/// with focal or gradient operators (`focal_mean(b1, 2) - b1`) to [`Program::Spatial`].
+///
+/// ```
+/// use rastermath::Program;
+///
+/// let prog = Program::compile("(b2 - b1) / (b2 + b1)").unwrap();
+/// assert_eq!(prog.halo(), 0);
+/// let Program::Pointwise(ndvi) = &prog else { unreachable!() };
+/// assert!((ndvi.eval_by_band_number(&[0.1, 0.5]) - 2.0 / 3.0).abs() < 1e-6);
+///
+/// let smooth = Program::compile("focal_mean(b1, 2)").unwrap();
+/// assert_eq!(smooth.halo(), 2);
+/// ```
+#[derive(Debug, Clone, PartialEq)]
+pub enum Program {
+    /// No spatial operators: evaluable per pixel and per row.
+    Pointwise(PointwiseProgram),
+    /// At least one spatial operator: evaluable over padded planes only.
+    Spatial(SpatialProgram),
+}
+
+/// A validated point-wise program: flat bytecode over a list of bands.
+///
+/// Built by [`PointwiseProgram::compile`], [`Program::into_pointwise`] or, for hand-built
+/// bytecode, [`PointwiseProgram::from_ops`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct PointwiseProgram {
+    ops: Vec<Op>,
+    bands: Vec<Band>,
+    depth: u8,
+}
+
+/// A validated spatial program: a DAG of spatial stages feeding root bytecode.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpatialProgram {
+    ops: Vec<Op>,
+    bands: Vec<Band>,
+    depth: u8,
+    /// Topological order; never empty.
+    stages: Vec<Stage>,
+    /// Total halo, `1..=Program::MAX_HALO`.
+    halo: u8,
+}
+
+/// Reusable stack for [`PointwiseProgram::eval_row`], so rows don't re-zero a stack each call.
+#[derive(Debug, Clone, Default)]
+pub struct RowScratch<const N: usize>(Vec<[f32; N]>);
+
+impl<const N: usize> RowScratch<N> {
+    /// An empty scratch; it grows to the deepest program it is used with.
+    pub const fn new() -> Self {
+        Self(Vec::new())
+    }
+}
+
+/// Whether `op` maps every `NaN` input to a `NaN` output.
+fn op_nan_strict(op: &Op) -> bool {
+    !matches!(
+        op,
+        Op::Where | Op::IsNan | Op::IsFinite | Op::IsInf | Op::In(_)
+    )
+}
+
+impl Program {
+    /// Near-zero denominator guard: tile rendering (CPU and WGSL) maps `|d| < DIV_EPSILON`
+    /// to `NaN` (a transparent / nodata pixel).
+    pub const DIV_EPSILON: f32 = DIV_EPSILON;
+
+    /// Maximum total spatial halo (and focal radius), in pixels.
+    pub const MAX_HALO: usize = 32;
+
+    /// Parse and compile a tile-dialect expression with [`CompileOptions::default`].
+    pub fn compile(src: &str) -> Result<Self, CompileError> {
+        Self::compile_with(src, &CompileOptions::default())
+    }
+
+    /// Parse and compile a tile-dialect expression with exact limits.
+    pub fn compile_with(src: &str, opts: &CompileOptions) -> Result<Self, CompileError> {
+        compile_impl(src, opts, true)
+    }
+
+    /// Unique input bands in slot order: `LoadBand(i)` reads `bands()[i]`.
+    pub fn bands(&self) -> &[Band] {
+        match self {
+            Self::Pointwise(p) => &p.bands,
+            Self::Spatial(s) => &s.bands,
+        }
+    }
+
+    /// Border (pixels) the input planes need on every side of the output; `0` for point-wise.
+    pub fn halo(&self) -> usize {
+        match self {
+            Self::Pointwise(_) => 0,
+            Self::Spatial(s) => s.halo(),
+        }
+    }
+
+    /// Compiled op count across the root expression and every spatial stage.
+    pub fn op_count(&self) -> usize {
+        match self {
+            Self::Pointwise(p) => p.ops.len(),
+            Self::Spatial(s) => s.op_count(),
+        }
+    }
+
+    /// Whether any `NaN` input pixel gives a `NaN` output pixel.
     ///
-    /// The bytecode is validated (see [`Self::try_from_pointwise_ops`]). `max_depth` is a
-    /// caller hint: the stored depth is the larger of the hint and the validated peak depth,
-    /// capped at [`MAX_VM_STACK`], so an under-estimated hint can no longer under-size the
-    /// evaluation stack.
+    /// False when the program can see past nodata: through `where`, `in`, `isnan`, `isfinite`,
+    /// `isinf`, or a NaN-ignoring window (`focal_max`, `focal_min`, `focal_mean`,
+    /// `focal_std`). Callers may pre-mask nodata only for NaN-strict programs.
+    ///
+    /// ```
+    /// use rastermath::Program;
+    ///
+    /// assert!(Program::compile("b1 * 2").unwrap().nan_strict());
+    /// assert!(!Program::compile("where(isnan(b1), 0, b1)").unwrap().nan_strict());
+    /// assert!(!Program::compile("focal_max(b1, 1)").unwrap().nan_strict());
+    /// assert!(Program::compile("grad(b1)").unwrap().nan_strict());
+    /// ```
+    pub fn nan_strict(&self) -> bool {
+        match self {
+            Self::Pointwise(p) => p.ops.iter().all(op_nan_strict),
+            Self::Spatial(s) => {
+                s.ops.iter().all(op_nan_strict)
+                    && s.stages.iter().all(|st| {
+                        matches!(st.op, SpatialOp::Gradient(_))
+                            && st.input_ops.iter().all(op_nan_strict)
+                    })
+            }
+        }
+    }
+
+    /// Whether `f` holds for any op of the root expression or of any spatial stage.
+    pub fn any_op(&self, f: impl Fn(&Op) -> bool) -> bool {
+        match self {
+            Self::Pointwise(p) => p.ops.iter().any(f),
+            Self::Spatial(s) => {
+                s.ops.iter().any(&f) || s.stages.iter().any(|st| st.input_ops.iter().any(&f))
+            }
+        }
+    }
+
+    /// Evaluate over padded `padded_w x padded_h` band planes (one per [`bands`](Self::bands)
+    /// entry, in slot order), writing the `(padded_w - 2*halo) x (padded_h - 2*halo)`
+    /// interior into `out`.
+    ///
+    /// Every size is checked before any data is touched.
+    pub fn eval_plane(
+        &self,
+        bands: &[&[f32]],
+        padded_w: usize,
+        padded_h: usize,
+        out: &mut [f32],
+    ) -> Result<(), EvalError> {
+        match self {
+            Self::Pointwise(p) => p.eval_plane(bands, padded_w, padded_h, out),
+            Self::Spatial(s) => s.eval_plane(bands, padded_w, padded_h, out),
+        }
+    }
+
+    /// The point-wise program, or [`CompileErrorKind::SpatialNotAllowed`] naming the first
+    /// spatial operator.
+    pub fn into_pointwise(self) -> Result<PointwiseProgram, CompileError> {
+        match self {
+            Self::Pointwise(p) => Ok(p),
+            Self::Spatial(s) => Err(spatial_not_allowed(s.stages[0].op.name())),
+        }
+    }
+}
+
+fn spatial_not_allowed(op: &'static str) -> CompileError {
+    CompileError::new(
+        CompileErrorKind::SpatialNotAllowed { op },
+        format!(
+            "spatial operator '{op}' needs a 2D neighbourhood and cannot be evaluated per pixel"
+        ),
+    )
+}
+
+/// Check plane sizes for a program with `n_bands` bands and `halo`; returns the output size.
+fn check_plane(
+    n_bands: usize,
+    halo: usize,
+    bands: &[&[f32]],
+    padded_w: usize,
+    padded_h: usize,
+    out: &[f32],
+) -> Result<(usize, usize), EvalError> {
+    if bands.len() != n_bands {
+        return Err(EvalError::BandCount {
+            expected: n_bands,
+            got: bands.len(),
+        });
+    }
+    if padded_w < 2 * halo || padded_h < 2 * halo {
+        return Err(EvalError::PlaneTooSmall {
+            width: padded_w,
+            height: padded_h,
+            halo,
+        });
+    }
+    let out_w = padded_w - 2 * halo;
+    let out_h = padded_h - 2 * halo;
+    if out_w == 0 || out_h == 0 {
+        return Ok((out_w, out_h));
+    }
+    let out_len = out_w
+        .checked_mul(out_h)
+        .ok_or(EvalError::DimensionOverflow)?;
+    let full_len = padded_w
+        .checked_mul(padded_h)
+        .ok_or(EvalError::DimensionOverflow)?;
+    if out.len() < out_len {
+        return Err(EvalError::BufferLen {
+            needed: out_len,
+            got: out.len(),
+        });
+    }
+    if let Some(short) = bands.iter().find(|b| b.len() < full_len) {
+        return Err(EvalError::BufferLen {
+            needed: full_len,
+            got: short.len(),
+        });
+    }
+    Ok((out_w, out_h))
+}
+
+impl PointwiseProgram {
+    /// Parse and compile a point-wise tile-dialect expression with
+    /// [`CompileOptions::default`]; a spatial operator is
+    /// [`CompileErrorKind::SpatialNotAllowed`].
+    ///
+    /// ```
+    /// use rastermath::{CompileErrorKind, PointwiseProgram};
+    ///
+    /// let err = PointwiseProgram::compile("b1 - focal_mean(b1, 3)").unwrap_err();
+    /// assert!(matches!(err.kind(), CompileErrorKind::SpatialNotAllowed { op: "focal_mean" }));
+    /// assert_eq!(err.span(), Some(5..15));
+    /// ```
+    pub fn compile(src: &str) -> Result<Self, CompileError> {
+        match compile_impl(src, &CompileOptions::default(), false)? {
+            Program::Pointwise(p) => Ok(p),
+            Program::Spatial(s) => Err(spatial_not_allowed(s.stages[0].op.name())),
+        }
+    }
+
+    /// Validate hand-built bytecode over `bands` (slot `i` reads `bands[i]`).
+    ///
+    /// Rejects stack underflow, a peak stack depth over 32, a `LoadBand` slot past `bands`,
+    /// any `LoadStage`, a final stack depth other than one, duplicate bands, and more than
+    /// [`MAX_EXPR_BANDS`](crate::MAX_EXPR_BANDS) bands. The stack depth is computed.
+    ///
+    /// ```
+    /// use rastermath::{Band, PointwiseProgram, wire::Op};
+    ///
+    /// let b1 = Band::new(1).unwrap();
+    /// let neg = PointwiseProgram::from_ops(vec![Op::LoadBand(0), Op::Neg], vec![b1]).unwrap();
+    /// assert_eq!(neg.eval(&[2.0]), -2.0);
+    ///
+    /// // `Add` needs two operands.
+    /// assert!(PointwiseProgram::from_ops(vec![Op::LoadBand(0), Op::Add], vec![b1]).is_err());
+    /// ```
+    pub fn from_ops(ops: Vec<Op>, bands: Vec<Band>) -> Result<Self, CompileError> {
+        if bands.len() > MAX_EXPR_BANDS {
+            return Err(CompileError::limit(
+                Limit::Bands,
+                bands.len(),
+                MAX_EXPR_BANDS,
+            ));
+        }
+        for (i, b) in bands.iter().enumerate() {
+            if bands[..i].contains(b) {
+                return Err(CompileError::bytecode(format!("band {b} is listed twice")));
+            }
+        }
+        if let Some(pc) = ops.iter().position(|op| matches!(op, Op::LoadStage(_))) {
+            return Err(CompileError::bytecode(format!(
+                "op {pc}: LoadStage in a point-wise program"
+            )));
+        }
+        let depth = validate_ops(&ops, bands.len(), 0)?;
+        Ok(Self { ops, bands, depth })
+    }
+
+    /// The bytecode.
+    pub fn ops(&self) -> &[Op] {
+        &self.ops
+    }
+
+    /// Unique input bands in slot order: `LoadBand(i)` reads `bands()[i]`.
+    pub fn bands(&self) -> &[Band] {
+        &self.bands
+    }
+
+    /// Evaluate one pixel from its band values in **slot order** (`slots[i]` is the value of
+    /// `bands()[i]`). For a slice ordered by band number use [`Self::eval_by_band_number`].
     ///
     /// # Panics
     ///
-    /// Panics if the bytecode is malformed (stack underflow/overflow, out-of-range band slot,
-    /// `LoadStage` in a point-wise program, bad variadic immediate, or a final stack depth
-    /// other than 1). Use [`Self::try_from_pointwise_ops`] for untrusted bytecode.
-    pub fn from_pointwise_ops(ops: Vec<Op>, used_bands: Vec<u16>, max_depth: u8) -> Self {
-        let mut prog = match Self::try_from_pointwise_ops(ops, used_bands) {
-            Ok(prog) => prog,
-            Err(e) => panic!("ExprProgram::from_pointwise_ops: invalid bytecode: {e}"),
-        };
-        prog.max_depth = prog.max_depth.max(max_depth.min(MAX_VM_STACK as u8));
-        prog
+    /// If `slots.len() != self.bands().len()`.
+    #[inline(always)]
+    pub fn eval(&self, slots: &[f32]) -> f32 {
+        assert_eq!(
+            slots.len(),
+            self.bands.len(),
+            "PointwiseProgram::eval: one value per band slot"
+        );
+        eval_ops_scalar(&self.ops, |slot| slots[usize::from(slot)], |_| f32::NAN)
     }
 
-    /// Fallible, validating constructor for a point-wise program from prebuilt bytecode.
+    /// [`Self::eval`] in `f64`, for wide raster values.
     ///
-    /// Returns an error unless `ops` is well-formed: every opcode has enough operands, the
-    /// stack never exceeds [`MAX_VM_STACK`], every `LoadBand(slot)` has
-    /// `slot < used_bands.len()`, there are no `LoadStage` ops, variadic immediates
-    /// (`In`, `Median`, `Std`, `Var`) are in `1..=MAX_EXPR_BANDS`, and exactly one value
-    /// remains on the stack. `used_bands` must hold at most [`MAX_EXPR_BANDS`] entries. The peak stack depth is computed from the bytecode.
+    /// # Panics
     ///
-    /// ```
-    /// use rastermath::{ExprProgram, Op};
-    ///
-    /// let ok = ExprProgram::try_from_pointwise_ops(vec![Op::LoadBand(0), Op::Neg], vec![1]);
-    /// assert_eq!(ok.unwrap().eval(&[2.0]), -2.0);
-    ///
-    /// // `Add` needs two operands.
-    /// assert!(ExprProgram::try_from_pointwise_ops(vec![Op::LoadBand(0), Op::Add], vec![1]).is_err());
-    /// ```
-    pub fn try_from_pointwise_ops(ops: Vec<Op>, used_bands: Vec<u16>) -> Result<Self, String> {
-        validate_used_bands(&used_bands)?;
-        let max_depth = validate_ops(&ops, used_bands.len(), 0)?;
-        Ok(Self {
-            ops,
-            used_bands,
-            max_depth,
-            stages: Vec::new(),
-            halo_px: 0,
-        })
+    /// If `slots.len() != self.bands().len()`.
+    pub fn eval_f64(&self, slots: &[f64]) -> f64 {
+        assert_eq!(
+            slots.len(),
+            self.bands.len(),
+            "PointwiseProgram::eval_f64: one value per band slot"
+        );
+        scalar64::eval_ops_scalar(&self.ops, |slot| slots[usize::from(slot)], |_| f64::NAN)
     }
 
-    /// Validate the full program: root and stage bytecode, band and stage references,
-    /// recorded stack depths, spatial radii and halo bookkeeping.
+    /// Evaluate one pixel from values indexed by **1-based band number**
+    /// (`b1 -> bands_1based[0]`). A band past the end of the slice is nodata (`NaN`).
     ///
-    /// Programs from [`Self::compile`] and [`Self::try_from_pointwise_ops`] always pass. Use
-    /// this before evaluating an `ExprProgram` assembled by hand through its public fields.
-    pub fn validate(&self) -> Result<(), String> {
-        validate_used_bands(&self.used_bands)?;
-        if self.stages.len() > MAX_STAGES {
-            return Err(format!(
-                "program has {} spatial stages (max {MAX_STAGES})",
-                self.stages.len()
-            ));
+    /// ```
+    /// use rastermath::PointwiseProgram;
+    ///
+    /// let prog = PointwiseProgram::compile("(b2 - b1) / (b2 + b1)").unwrap();
+    /// assert_eq!(prog.eval_by_band_number(&[10.0, 30.0]), 0.5);
+    /// assert!(prog.eval_by_band_number(&[10.0]).is_nan());
+    /// ```
+    #[inline(always)]
+    pub fn eval_by_band_number(&self, bands_1based: &[f32]) -> f32 {
+        eval_ops_scalar(
+            &self.ops,
+            |slot| {
+                bands_1based
+                    .get(self.bands[usize::from(slot)].index0())
+                    .copied()
+                    .unwrap_or(f32::NAN)
+            },
+            |_| f32::NAN,
+        )
+    }
+
+    /// Evaluate `N` contiguous pixels, one `[f32; N]` row per band slot.
+    ///
+    /// # Panics
+    ///
+    /// If `rows.len() != self.bands().len()`.
+    pub fn eval_row<const N: usize>(
+        &self,
+        rows: &[[f32; N]],
+        scratch: &mut RowScratch<N>,
+        out: &mut [f32; N],
+    ) {
+        assert_eq!(
+            rows.len(),
+            self.bands.len(),
+            "PointwiseProgram::eval_row: one row per band slot"
+        );
+        let needed = usize::from(self.depth).max(1);
+        if scratch.0.len() < needed {
+            scratch.0.resize(needed, [0.0f32; N]);
         }
-        if self.halo_pixels() > Self::MAX_HALO_PX {
-            return Err(format!(
-                "halo ({} px) exceeds maximum allowed ({} px)",
-                self.halo_px,
-                Self::MAX_HALO_PX
-            ));
+        let stack = &mut scratch.0[..needed];
+        #[cfg(target_arch = "wasm32")]
+        if N == 64 {
+            return eval_ops_chunk_64(&self.ops, RowSource::Array(rows), stack, out);
         }
-        if self.stages.is_empty() && self.halo_px > 0 {
-            return Err(format!(
-                "halo ({} px) requires at least one spatial stage",
-                self.halo_px
-            ));
+        eval_ops_row_with_slice(&self.ops, RowSource::Array(rows), stack, out);
+    }
+
+    /// Whether the GPU WGSL VM can run this program: every op has a wire opcode, and the band
+    /// and op counts are within [`wire::GPU_MAX_BANDS`](crate::wire::GPU_MAX_BANDS) and
+    /// [`wire::GPU_MAX_OPS`](crate::wire::GPU_MAX_OPS).
+    pub fn check_gpu(&self) -> Result<(), GpuUnsupported> {
+        if let Some(&op) = self.ops.iter().find(|op| !op.gpu_supported()) {
+            return Err(GpuUnsupported::Op(op));
         }
-        if usize::from(self.max_depth) > MAX_VM_STACK {
-            return Err(format!(
-                "root: recorded max_depth {} exceeds limit ({MAX_VM_STACK})",
-                self.max_depth
-            ));
+        if self.bands.len() > GPU_MAX_BANDS {
+            return Err(GpuUnsupported::TooManyBands {
+                got: self.bands.len(),
+                max: GPU_MAX_BANDS,
+            });
         }
-        let depth = validate_ops(&self.ops, self.used_bands.len(), self.stages.len())
-            .map_err(|e| format!("root: {e}"))?;
-        if self.max_depth < depth {
-            return Err(format!(
-                "root: recorded max_depth {} is below the bytecode's peak depth {depth}",
-                self.max_depth
-            ));
-        }
-        for (i, stage) in self.stages.iter().enumerate() {
-            let depth = validate_ops(&stage.input_ops, self.used_bands.len(), i)
-                .map_err(|e| format!("stage {i}: {e}"))?;
-            if usize::from(stage.input_max_depth) > MAX_VM_STACK {
-                return Err(format!(
-                    "stage {i}: recorded input_max_depth {} exceeds limit ({MAX_VM_STACK})",
-                    stage.input_max_depth
-                ));
-            }
-            if stage.input_max_depth < depth {
-                return Err(format!(
-                    "stage {i}: recorded input_max_depth {} is below the bytecode's peak depth {depth}",
-                    stage.input_max_depth
-                ));
-            }
-            let radius_ok = match stage.op {
-                SpatialOp::Dx | SpatialOp::Dy | SpatialOp::Grad => stage.radius == 1,
-                _ => (1..=Self::MAX_HALO_PX).contains(&(stage.radius as usize)),
-            };
-            if !radius_ok {
-                return Err(format!(
-                    "stage {i}: invalid radius {} for '{}'",
-                    stage.radius,
-                    stage.op.name()
-                ));
-            }
-            let in_halo = usize::from(stage.out_halo) + usize::from(stage.radius);
-            if in_halo > self.halo_pixels() {
-                return Err(format!(
-                    "stage {i}: input halo ({in_halo} px) exceeds program halo ({} px)",
-                    self.halo_px
-                ));
-            }
-            for &op in &stage.input_ops {
-                if let Op::LoadStage(dep) = op
-                    && usize::from(self.stages[dep as usize].out_halo) < in_halo
-                {
-                    return Err(format!(
-                        "stage {i}: dependency stage {dep} has out_halo {} < required {in_halo}",
-                        self.stages[dep as usize].out_halo
-                    ));
-                }
-            }
+        if self.ops.len() > GPU_MAX_OPS {
+            return Err(GpuUnsupported::TooManyOps {
+                got: self.ops.len(),
+                max: GPU_MAX_OPS,
+            });
         }
         Ok(())
     }
 
-    /// Spatial border halo (in pixels) required around the output domain (`0` for point-wise expressions).
-    #[inline]
-    pub fn halo_pixels(&self) -> usize {
-        self.halo_px as usize
+    /// Evaluate over `w x h` band planes (no halo); see [`Program::eval_plane`].
+    pub fn eval_plane(
+        &self,
+        bands: &[&[f32]],
+        w: usize,
+        h: usize,
+        out: &mut [f32],
+    ) -> Result<(), EvalError> {
+        let (out_w, out_h) = check_plane(self.bands.len(), 0, bands, w, h, out)?;
+        if out_w == 0 || out_h == 0 {
+            return Ok(());
+        }
+        STAGE_SCRATCH.with(|cell| {
+            let mut guard = StageScratchGuard(cell.borrow_mut());
+            let sc = &mut *guard.0;
+            eval_ops_rect(
+                &self.ops,
+                self.depth,
+                &EvalRectCtx {
+                    band_planes: bands,
+                    full_w: w,
+                    total_halo: 0,
+                    stage_planes: &[],
+                    stages: &[],
+                },
+                EvalRectRegion {
+                    rw: out_w,
+                    rh: out_h,
+                    req_halo: 0,
+                },
+                EvalRectScratch {
+                    row_stack: &mut sc.row_stack,
+                    row_out: &mut sc.row_out,
+                },
+                out,
+            );
+        });
+        Ok(())
+    }
+}
+
+impl SpatialProgram {
+    /// The spatial operator of every stage, dependencies first.
+    pub fn spatial_ops(&self) -> impl Iterator<Item = SpatialOp> + '_ {
+        self.stages.iter().map(|s| s.op)
     }
 
-    /// True if the root expression or any upstream spatial stage uses `Op::Where`.
-    pub fn contains_where(&self) -> bool {
-        self.ops.contains(&Op::Where)
-            || self.stages.iter().any(|s| s.input_ops.contains(&Op::Where))
+    /// Border (pixels) the input planes need on every side of the output: `1..=32`.
+    pub fn halo(&self) -> usize {
+        usize::from(self.halo)
     }
 
-    /// True if the program can observe `NaN` (nodata) inputs via `where`, `isnan`, `isfinite`
-    /// or `isinf`, or through a NaN-ignoring focal window (`focal_max`, `focal_min`,
-    /// `focal_mean`, `focal_std`), so callers must not pre-mask nodata pixels.
-    pub fn observes_nan(&self) -> bool {
-        let is_nan_op = |op: &Op| matches!(op, Op::Where | Op::IsNan | Op::IsFinite | Op::IsInf);
-        let ignores_nan = |op: SpatialOp| {
-            matches!(
-                op,
-                SpatialOp::FocalMax
-                    | SpatialOp::FocalMin
-                    | SpatialOp::FocalMean
-                    | SpatialOp::FocalStd
-            )
-        };
-        self.ops.iter().any(is_nan_op)
-            || self
-                .stages
-                .iter()
-                .any(|s| ignores_nan(s.op) || s.input_ops.iter().any(is_nan_op))
+    /// Unique input bands in slot order.
+    pub fn bands(&self) -> &[Band] {
+        &self.bands
     }
 
-    /// Name of the first spatial operator in this program (used in `400` error diagnostics).
-    pub fn first_spatial_op_name(&self) -> Option<&'static str> {
-        self.stages.first().map(|s| s.op.name())
-    }
-
-    /// Total compiled opcode count across the root expression and all spatial stages.
-    pub fn op_count(&self) -> usize {
+    fn op_count(&self) -> usize {
         self.ops.len() + self.stages.iter().map(|s| s.input_ops.len()).sum::<usize>()
     }
 
-    /// Parse and compile a tile-dialect expression with the default op budget
-    /// ([`Self::MAX_OPS`]).
-    pub fn compile(input: &str) -> Result<Self, String> {
-        Self::compile_with_limit(input, Self::MAX_OPS)
-    }
-
-    /// The ops an expression may compile to ([`Self::compile`]).
-    pub const MAX_OPS: usize = 256;
-
-    /// [`Self::compile`] with room for `max_ops` ops: for band math made of expressions that
-    /// were each held to [`Self::MAX_OPS`] (an algorithm worked over an expression's
-    /// outputs). A program longer than the GPU's takes is evaluated on the CPU.
-    ///
-    /// `max_ops` is honored as given (a smaller budget than [`Self::MAX_OPS`] is stricter, not
-    /// raised); `0` is rejected.
-    pub fn compile_with_limit(input: &str, max_ops: usize) -> Result<Self, String> {
-        if max_ops == 0 {
-            return Err("max_ops must be at least 1".to_string());
-        }
-        // Characters in proportion to the ops allowed: 4096 for an expression as written.
-        let max_expr_chars = 16usize.saturating_mul(max_ops);
-        if input.len() > max_expr_chars {
-            return Err(format!(
-                "expression length ({}) exceeds limit ({max_expr_chars})",
-                input.len()
-            ));
-        }
-        let ast = parse_expr(input, ExprDialect::TileF32.parse_options())?;
-        let mut p = VmCompiler {
-            ops: Vec::new(),
-            used_bands: Vec::new(),
-            stages: Vec::new(),
-        };
-        p.lower(&ast)?;
-        let total_ops: usize =
-            p.ops.len() + p.stages.iter().map(|s| s.input_ops.len()).sum::<usize>();
-        if total_ops > max_ops {
-            return Err(format!("expression has {total_ops} ops (max {max_ops})"));
-        }
-        if p.used_bands.len() > MAX_EXPR_BANDS {
-            return Err(format!(
-                "expression references {} distinct bands (max {MAX_EXPR_BANDS})",
-                p.used_bands.len()
-            ));
-        }
-        let max_depth = compute_max_depth(&p.ops)?;
-
-        let mut total_halo = 0u16;
-        for i in (0..p.stages.len()).rev() {
-            let (dependencies, remaining) = p.stages.split_at_mut(i);
-            let stage = &remaining[0];
-            let in_halo = u16::from(stage.out_halo) + u16::from(stage.radius);
-            if in_halo > Self::MAX_HALO_PX as u16 {
-                return Err(format!(
-                    "total spatial halo ({in_halo} px) exceeds maximum allowed ({} px)",
-                    Self::MAX_HALO_PX
-                ));
-            }
-            total_halo = total_halo.max(in_halo);
-            for &op in &stage.input_ops {
-                if let Op::LoadStage(dep) = op {
-                    let dependency = &mut dependencies[dep as usize];
-                    dependency.out_halo = dependency.out_halo.max(in_halo as u8);
-                }
-            }
-        }
-
-        let prog = Self {
-            ops: p.ops,
-            used_bands: p.used_bands,
-            max_depth,
-            stages: p.stages,
-            halo_px: total_halo as u8,
-        };
-        // Defense in depth: compiled programs must always satisfy the bytecode invariants.
-        prog.validate()?;
-        Ok(prog)
-    }
-
-    /// Evaluate the compiled program (point-wise or multi-stage focal DAG) over padded
-    /// `full_w x full_h` band planes (`full_w = out_w + 2*halo`, `full_h = out_h + 2*halo`),
-    /// writing the `out_w x out_h` interior result into `out`.
-    pub fn eval_plane_with_halo(
+    /// Evaluate over padded band planes; see [`Program::eval_plane`].
+    pub fn eval_plane(
         &self,
         band_planes: &[&[f32]],
         full_w: usize,
         full_h: usize,
         out: &mut [f32],
-    ) {
-        let total_halo = self.halo_pixels();
-        debug_assert!(self.validate().is_ok(), "{:?}", self.validate());
-        assert!(
-            full_w >= 2 * total_halo && full_h >= 2 * total_halo,
-            "padded plane {full_w}x{full_h} smaller than 2*halo={}",
-            2 * total_halo
-        );
-        let out_w = full_w - 2 * total_halo;
-        let out_h = full_h - 2 * total_halo;
+    ) -> Result<(), EvalError> {
+        let total_halo = self.halo();
+        let (out_w, out_h) = check_plane(
+            self.bands.len(),
+            total_halo,
+            band_planes,
+            full_w,
+            full_h,
+            out,
+        )?;
         if out_w == 0 || out_h == 0 {
-            return;
-        }
-        let out_len = out_w
-            .checked_mul(out_h)
-            .expect("output dimensions overflow usize");
-        let full_len = full_w
-            .checked_mul(full_h)
-            .expect("padded plane dimensions overflow usize");
-        assert!(
-            out.len() >= out_len,
-            "output buffer smaller than {out_w}x{out_h}"
-        );
-        for bp in band_planes {
-            assert!(
-                bp.len() >= full_len,
-                "band plane smaller than {full_w}x{full_h}"
-            );
-        }
-
-        if self.stages.is_empty() {
-            STAGE_SCRATCH.with(|cell| {
-                let mut guard = StageScratchGuard(cell.borrow_mut());
-                let sc = &mut *guard.0;
-                eval_ops_rect(
-                    &self.ops,
-                    self.max_depth,
-                    &EvalRectCtx {
-                        band_planes,
-                        full_w,
-                        _full_h: full_h,
-                        total_halo,
-                        stage_planes: &[],
-                        stages: &[],
-                    },
-                    EvalRectRegion {
-                        rw: out_w,
-                        rh: out_h,
-                        req_halo: 0,
-                    },
-                    EvalRectScratch {
-                        row_stack: &mut sc.row_stack,
-                        row_out: &mut sc.row_out,
-                    },
-                    out,
-                );
-            });
-            return;
+            return Ok(());
         }
 
         STAGE_SCRATCH.with(|cell| {
@@ -2397,9 +2446,8 @@ impl ExprProgram {
             let direct_root = self.ops.as_slice() == [Op::LoadStage((n_stages - 1) as u8)]
                 && self.stages[n_stages - 1].out_halo == 0;
             for (i, stage) in self.stages.iter().enumerate() {
-                let out_halo = stage.out_halo as usize;
-                let radius = stage.radius as usize;
-                let in_halo = out_halo + radius;
+                let out_halo = usize::from(stage.out_halo);
+                let in_halo = out_halo + stage.op.halo();
                 let sw = out_w + 2 * out_halo;
                 let sh = out_h + 2 * out_halo;
                 let iw = out_w + 2 * in_halo;
@@ -2418,14 +2466,12 @@ impl ExprProgram {
                 };
                 let input = if let [Op::LoadBand(slot)] = stage.input_ops.as_slice()
                     && in_halo == total_halo
-                    && let Some(&band) = band_planes.get(*slot as usize)
                 {
-                    band
+                    band_planes[usize::from(*slot)]
                 } else if let [Op::LoadStage(dep)] = stage.input_ops.as_slice()
-                    && (*dep as usize) < i
-                    && self.stages[*dep as usize].out_halo as usize == in_halo
+                    && usize::from(self.stages[usize::from(*dep)].out_halo) == in_halo
                 {
-                    &prior[*dep as usize][..iw * ih]
+                    &prior[usize::from(*dep)][..iw * ih]
                 } else {
                     let in_len = iw * ih;
                     if sc.in_buf.len() < in_len {
@@ -2433,11 +2479,10 @@ impl ExprProgram {
                     }
                     eval_ops_rect(
                         &stage.input_ops,
-                        stage.input_max_depth,
+                        stage.input_depth,
                         &EvalRectCtx {
                             band_planes,
                             full_w,
-                            _full_h: full_h,
                             total_halo,
                             stage_planes: prior,
                             stages: &self.stages[..i],
@@ -2455,17 +2500,16 @@ impl ExprProgram {
                     );
                     &sc.in_buf[..in_len]
                 };
-                eval_spatial_op(stage.op, input, sw, sh, radius, dest);
+                crate::focal::apply(stage.op, input, sw, sh, dest);
             }
 
             if !direct_root {
                 eval_ops_rect(
                     &self.ops,
-                    self.max_depth,
+                    self.depth,
                     &EvalRectCtx {
                         band_planes,
                         full_w,
-                        _full_h: full_h,
                         total_halo,
                         stage_planes: &sc.stage_planes[..n_stages],
                         stages: &self.stages,
@@ -2483,138 +2527,75 @@ impl ExprProgram {
                 );
             }
         });
+        Ok(())
+    }
+}
+
+/// Parse, lower, check limits and validate once.
+fn compile_impl(
+    src: &str,
+    opts: &CompileOptions,
+    allow_spatial: bool,
+) -> Result<Program, CompileError> {
+    if src.len() > opts.max_source_bytes {
+        return Err(CompileError::limit(
+            Limit::SourceBytes,
+            src.len(),
+            opts.max_source_bytes,
+        ));
+    }
+    let ast = parse_expr(src, ExprDialect::TileF32.parse_options())?;
+    let mut c = VmCompiler {
+        src,
+        ops: Vec::new(),
+        bands: Vec::new(),
+        stages: Vec::new(),
+        allow_spatial,
+    };
+    c.lower(&ast)?;
+    let VmCompiler {
+        ops,
+        bands,
+        mut stages,
+        ..
+    } = c;
+    let total_ops = ops.len() + stages.iter().map(|s| s.input_ops.len()).sum::<usize>();
+    if total_ops > opts.max_ops {
+        return Err(CompileError::limit(Limit::Ops, total_ops, opts.max_ops));
+    }
+    let depth = validate_ops(&ops, bands.len(), stages.len())?;
+    if stages.is_empty() {
+        return Ok(Program::Pointwise(PointwiseProgram { ops, bands, depth }));
+    }
+    for i in 0..stages.len() {
+        stages[i].input_depth = validate_ops(&stages[i].input_ops, bands.len(), i)?;
     }
 
-    /// Zero-alloc in-register stack VM evaluation for a single pixel's sampled band values.
-    ///
-    /// **Slot order**: `bands` is indexed by compact first-appearance slot order
-    /// (`self.used_bands[slot]`), **not** by 1-based band number. For example, in
-    /// `"(b2 - b1) / (b2 + b1)"`, `self.used_bands` is `[2, 1]`, so `bands[0]` is `b2`
-    /// and `bands[1]` is `b1`.
-    ///
-    /// If you have a slice ordered by 1-based band number (`[b1, b2, b3, ...]`), call
-    /// [`Self::eval_by_band`] instead.
-    #[inline(always)]
-    pub fn eval(&self, bands: &[f32]) -> f32 {
-        if self.max_depth as usize > MAX_VM_STACK {
-            return f32::NAN;
+    // Halo planning, dependents before dependencies: a stage must produce enough border for
+    // every stage that reads it.
+    let mut total_halo = 0usize;
+    for i in (0..stages.len()).rev() {
+        let (dependencies, remaining) = stages.split_at_mut(i);
+        let stage = &remaining[0];
+        let in_halo = usize::from(stage.out_halo) + stage.op.halo();
+        if in_halo > Program::MAX_HALO {
+            return Err(CompileError::limit(Limit::Halo, in_halo, Program::MAX_HALO));
         }
-        eval_ops_scalar(
-            &self.ops,
-            |slot| bands.get(slot as usize).copied().unwrap_or(f32::NAN),
-            |_| f32::NAN,
-        )
-    }
-
-    /// Evaluate a wide raster pixel with operands in `used_bands` order.
-    pub fn eval_f64(&self, bands: &[f64]) -> f64 {
-        if self.max_depth as usize > MAX_VM_STACK {
-            return f64::NAN;
-        }
-        scalar64::eval_ops_scalar(
-            &self.ops,
-            |slot| bands.get(slot as usize).copied().unwrap_or(f64::NAN),
-            |_| f64::NAN,
-        )
-    }
-
-    /// Zero-alloc in-register stack VM evaluation for a single pixel, indexing
-    /// `bands_1based` by **1-based band number** (`b1 -> bands_1based[0]`,
-    /// `b2 -> bands_1based[1]`, …) rather than [`Self::used_bands`] first-appearance
-    /// slot order.
-    ///
-    /// For example, `ExprProgram::compile("(b2-b1)/(b2+b1)")?.eval_by_band(&[10.0, 30.0])`
-    /// evaluates `(30.0 - 10.0) / (30.0 + 10.0) == 0.5`. Missing or out-of-range bands
-    /// evaluate to `NaN`.
-    ///
-    /// Compare with [`Self::eval`], which expects its slice in [`Self::used_bands`] slot
-    /// order for zero-indirection inner-loop rendering.
-    #[inline(always)]
-    pub fn eval_by_band(&self, bands_1based: &[f32]) -> f32 {
-        if self.max_depth as usize > MAX_VM_STACK {
-            return f32::NAN;
-        }
-        eval_ops_scalar(
-            &self.ops,
-            |slot| {
-                self.used_bands
-                    .get(slot as usize)
-                    .and_then(|&band| band.checked_sub(1))
-                    .and_then(|idx| bands_1based.get(idx as usize))
-                    .copied()
-                    .unwrap_or(f32::NAN)
-            },
-            |_| f32::NAN,
-        )
-    }
-
-    /// Scanline-vectorized bytecode VM evaluation across `N` contiguous pixels (`[f32; N]`),
-    /// reusing a caller-provided scratch stack buffer to avoid zeroing 8–32 KiB per scanline.
-    pub fn eval_row_with_scratch<const N: usize>(
-        &self,
-        band_rows: &[[f32; N]],
-        scratch: &mut Vec<[f32; N]>,
-        out: &mut [f32; N],
-    ) {
-        let depth = self.max_depth as usize;
-        if depth > MAX_VM_STACK || self.ops.is_empty() {
-            let mut vals = [0.0f32; 16];
-            let nb = band_rows.len().min(16);
-            for px in 0..N {
-                for b in 0..nb {
-                    vals[b] = band_rows[b][px];
-                }
-                out[px] = self.eval(&vals[..nb]);
+        total_halo = total_halo.max(in_halo);
+        for &op in &stage.input_ops {
+            if let Op::LoadStage(dep) = op {
+                let dependency = &mut dependencies[usize::from(dep)];
+                dependency.out_halo = dependency.out_halo.max(in_halo as u8);
             }
-            return;
-        }
-        let needed = depth.max(1);
-        if scratch.len() < needed {
-            scratch.resize(needed, [0.0f32; N]);
-        }
-        self.eval_row_with_slice(band_rows, &mut scratch[..needed], out);
-    }
-
-    /// Scanline-vectorized bytecode VM evaluation across `N` contiguous pixels (`[f32; N]`).
-    /// Uses a compact 4-slot stack when `max_depth <= 4` (NDVI, NDWI, EVI, etc. — 4× less stack
-    /// zeroing per scanline), 16 slots up to depth 16, and 32 slots up to `MAX_VM_STACK`.
-    pub fn eval_row<const N: usize>(&self, band_rows: &[[f32; N]], out: &mut [f32; N]) {
-        if (self.max_depth as usize) > MAX_VM_STACK || self.ops.is_empty() {
-            let mut vals = [0.0f32; 16];
-            let nb = band_rows.len().min(16);
-            for px in 0..N {
-                for b in 0..nb {
-                    vals[b] = band_rows[b][px];
-                }
-                out[px] = self.eval(&vals[..nb]);
-            }
-            return;
-        }
-        if self.max_depth <= 4 {
-            let mut stack = [[0.0f32; N]; 4];
-            self.eval_row_with_slice(band_rows, &mut stack, out);
-        } else if self.max_depth <= 16 {
-            let mut stack = [[0.0f32; N]; 16];
-            self.eval_row_with_slice(band_rows, &mut stack, out);
-        } else {
-            let mut stack = [[0.0f32; N]; MAX_VM_STACK];
-            self.eval_row_with_slice(band_rows, &mut stack, out);
         }
     }
-
-    #[inline(always)]
-    fn eval_row_with_slice<const N: usize>(
-        &self,
-        band_rows: &[[f32; N]],
-        stack: &mut [[f32; N]],
-        out: &mut [f32; N],
-    ) {
-        #[cfg(target_arch = "wasm32")]
-        if N == 64 {
-            return eval_ops_chunk_64(&self.ops, RowSource::Array(band_rows), stack, out);
-        }
-        eval_ops_row_with_slice(&self.ops, RowSource::Array(band_rows), stack, out);
-    }
+    Ok(Program::Spatial(SpatialProgram {
+        ops,
+        bands,
+        depth,
+        stages,
+        halo: total_halo as u8,
+    }))
 }
 
 enum RowSource<'a, const N: usize> {
@@ -2630,10 +2611,9 @@ enum RowSource<'a, const N: usize> {
 struct EvalRectCtx<'a> {
     band_planes: &'a [&'a [f32]],
     full_w: usize,
-    _full_h: usize,
     total_halo: usize,
     stage_planes: &'a [Vec<f32>],
-    stages: &'a [ExprStage],
+    stages: &'a [Stage],
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2660,7 +2640,6 @@ fn eval_ops_rect(
     let EvalRectCtx {
         band_planes,
         full_w,
-        _full_h,
         total_halo,
         stage_planes,
         stages,
@@ -2685,7 +2664,10 @@ fn eval_ops_rect(
         }
         stage_row_slices.clear();
         for (j, st) in stages.iter().enumerate() {
-            let oh = st.out_halo as usize;
+            let oh = usize::from(st.out_halo);
+            // Halo planning gives every stage that `ops` reads at least `req_halo` of border.
+            // Earlier stages it does not read may have less; they get an empty row, which the
+            // evaluators never index.
             if oh >= req_halo {
                 let m = oh - req_halo;
                 let sw = out_w + 2 * oh;
@@ -2713,10 +2695,6 @@ fn eval_ops_rect(
             dst_row[x_off..x_off + 64].copy_from_slice(row_out);
         }
         for x in (chunks * 64)..rw {
-            if max_depth as usize > MAX_VM_STACK {
-                dst_row[x] = f32::NAN;
-                continue;
-            }
             dst_row[x] = eval_ops_scalar(
                 ops,
                 |slot| {
@@ -3040,6 +3018,7 @@ fn eval_ops_row_with_slice<const N: usize>(
                     }
                 }
                 Op::ModPow2(c) => {
+                    let c = c.get();
                     let s = &mut stack[sp - 1];
                     let r = c.recip();
                     for v in s.iter_mut() {
@@ -3095,7 +3074,7 @@ fn eval_ops_row_with_slice<const N: usize>(
                     }
                 }
                 Op::In(n) => {
-                    let k = n as usize;
+                    let k = n.usize();
                     let base = sp - (k + 1);
                     let (lo, hi) = stack.split_at_mut(base + 1);
                     let lhs = &mut lo[base];
@@ -3243,7 +3222,7 @@ fn eval_ops_row_with_slice<const N: usize>(
                     }
                 }
                 Op::Median(n) => {
-                    let k = n as usize;
+                    let k = n.usize();
                     let base = sp - k;
                     let mut tmp = [0.0f32; MAX_EXPR_BANDS];
                     for i in 0..N {
@@ -3271,7 +3250,7 @@ fn eval_ops_row_with_slice<const N: usize>(
                     sp = base + 1;
                 }
                 Op::Var(n) | Op::Std(n) => {
-                    let k = n as usize;
+                    let k = n.usize();
                     let base = sp - k;
                     let is_std = matches!(op, Op::Std(_));
                     for i in 0..N {
@@ -3312,18 +3291,38 @@ fn eval_ops_row_with_slice<const N: usize>(
     }
 }
 
-struct VmCompiler {
-    ops: Vec<Op>,
-    used_bands: Vec<u16>,
-    stages: Vec<ExprStage>,
+/// A resolved spatial call before its radius argument is read.
+#[derive(Clone, Copy)]
+enum SpatialCall {
+    Window(WindowStat),
+    Gradient(Gradient),
 }
 
-impl VmCompiler {
-    fn band_slot(&mut self, band_1based: u16) -> u8 {
-        push_unique(&mut self.used_bands, band_1based) as u8
+struct VmCompiler<'s> {
+    src: &'s str,
+    ops: Vec<Op>,
+    bands: Vec<Band>,
+    stages: Vec<Stage>,
+    allow_spatial: bool,
+}
+
+impl VmCompiler<'_> {
+    fn span(&self, sub: &str) -> Option<Range<usize>> {
+        subspan(self.src, sub)
     }
 
-    fn lower(&mut self, expr: &Expr<'_>) -> Result<bool, String> {
+    fn band_slot(&mut self, band: Band, raw: &str) -> Result<u8, CompileError> {
+        let slot = push_unique(&mut self.bands, band);
+        if self.bands.len() > MAX_EXPR_BANDS {
+            return Err(
+                CompileError::limit(Limit::Bands, self.bands.len(), MAX_EXPR_BANDS)
+                    .with_span(self.span(raw)),
+            );
+        }
+        Ok(slot as u8)
+    }
+
+    fn lower(&mut self, expr: &Expr<'_>) -> Result<bool, CompileError> {
         match expr {
             Expr::Num { value, .. } => {
                 self.ops.push(Op::PushConst(*value as f32));
@@ -3333,20 +3332,26 @@ impl VmCompiler {
                 let name = raw.to_ascii_lowercase();
                 if ExprDialect::TileF32.allows_nan_literal() && name == "nan" {
                     self.ops.push(Op::PushConst(f32::NAN));
-                    Ok(false)
-                } else if let Some(rest) = name.strip_prefix('b') {
-                    let b = rest
-                        .parse::<u16>()
-                        .map_err(|_| format!("invalid band identifier '{name}'"))?;
-                    if b == 0 {
-                        return Err("band indices are 1-based (b1, b2, ...)".to_string());
-                    }
-                    let slot = self.band_slot(b);
-                    self.ops.push(Op::LoadBand(slot));
-                    Ok(false)
-                } else {
-                    Err(format!("unknown identifier '{name}'"))
+                    return Ok(false);
                 }
+                let unknown = |msg: String| {
+                    CompileError::new(CompileErrorKind::UnknownIdentifier, msg)
+                        .with_span(self.span(raw))
+                };
+                let Some(rest) = name.strip_prefix('b') else {
+                    return Err(unknown(format!("unknown identifier '{raw}'")));
+                };
+                let n = rest
+                    .parse::<u16>()
+                    .map_err(|_| unknown(format!("invalid band identifier '{raw}'")))?;
+                let band = Band::new(n).ok_or_else(|| {
+                    unknown(format!(
+                        "invalid band identifier '{raw}': bands are 1-based (b1, b2, ...)"
+                    ))
+                })?;
+                let slot = self.band_slot(band, raw)?;
+                self.ops.push(Op::LoadBand(slot));
+                Ok(false)
             }
             Expr::Unary { op, expr } => match op {
                 UnaryOp::Neg => {
@@ -3377,33 +3382,32 @@ impl VmCompiler {
                         Op::Floor
                     }
                     BinaryOp::Mod => {
-                        // Only fold `% c` into `Op::ModPow2(c)` for powers of two in
-                        // `[2^-20, 1e30]`: `c >= 2^-20` covers common fractional divisors
-                        // (`0.5`, `0.25`, ...) while keeping `a / c` finite for raster
-                        // magnitudes up to `±3e32`, and `c <= 1e30` (`< 2^104`) keeps
-                        // `c * floor(a / c)` from overflowing.
-                        match self.ops.last() {
-                            Some(&Op::PushConst(c)) if is_valid_mod_pow2_immediate(c) => {
+                        // Fold `% c` into `Op::ModPow2(c)` only for the powers of two `Pow2`
+                        // admits (see its range rationale).
+                        let divisor = match self.ops.last() {
+                            Some(&Op::PushConst(c)) => Pow2::new(c),
+                            _ => None,
+                        };
+                        match divisor {
+                            Some(c) => {
                                 self.ops.pop();
                                 Op::ModPow2(c)
                             }
-                            _ => Op::Mod,
+                            None => Op::Mod,
                         }
                     }
                     BinaryOp::Pow => Op::Pow,
-                    BinaryOp::BitAnd => {
-                        let Some(pilot_op) = pointwise_op(ResolvedCall::BitAnd) else {
-                            unreachable!("BitAnd is declared in ops::with_pilot_expr_ops!");
+                    BinaryOp::BitAnd | BinaryOp::BitOr => {
+                        let call = if *op == BinaryOp::BitAnd {
+                            ResolvedCall::BitAnd
+                        } else {
+                            ResolvedCall::BitOr
+                        };
+                        let Some(pilot_op) = pointwise_op(call) else {
+                            unreachable!("BitAnd/BitOr are declared in ops::with_pilot_expr_ops!");
                         };
                         self.ops.push(pilot_op);
-                        return Ok(ResolvedCall::BitAnd.returns_bool(&[lhs_bool, rhs_bool]));
-                    }
-                    BinaryOp::BitOr => {
-                        let Some(pilot_op) = pointwise_op(ResolvedCall::BitOr) else {
-                            unreachable!("BitOr is declared in ops::with_pilot_expr_ops!");
-                        };
-                        self.ops.push(pilot_op);
-                        return Ok(ResolvedCall::BitOr.returns_bool(&[lhs_bool, rhs_bool]));
+                        return Ok(call.returns_bool(&[lhs_bool, rhs_bool]));
                     }
                     BinaryOp::Shl => Op::Shl,
                     BinaryOp::Shr => Op::Shr,
@@ -3425,19 +3429,21 @@ impl VmCompiler {
                 Ok(true)
             }
             Expr::Call { name, args } => {
-                let resolved = ExprDialect::TileF32.resolve_call(name, args.len())?;
-                if let Some((spatial_op, has_radius)) = match resolved {
-                    ResolvedCall::FocalMax => Some((SpatialOp::FocalMax, true)),
-                    ResolvedCall::FocalMin => Some((SpatialOp::FocalMin, true)),
-                    ResolvedCall::FocalMean => Some((SpatialOp::FocalMean, true)),
-                    ResolvedCall::FocalStd => Some((SpatialOp::FocalStd, true)),
-                    ResolvedCall::Dx => Some((SpatialOp::Dx, false)),
-                    ResolvedCall::Dy => Some((SpatialOp::Dy, false)),
-                    ResolvedCall::Grad => Some((SpatialOp::Grad, false)),
+                let resolved = ExprDialect::TileF32
+                    .resolve_call(name, args.len())
+                    .map_err(|e| e.with_span(self.span(name)))?;
+                let spatial = match resolved {
+                    ResolvedCall::FocalMax => Some(SpatialCall::Window(WindowStat::Max)),
+                    ResolvedCall::FocalMin => Some(SpatialCall::Window(WindowStat::Min)),
+                    ResolvedCall::FocalMean => Some(SpatialCall::Window(WindowStat::Mean)),
+                    ResolvedCall::FocalStd => Some(SpatialCall::Window(WindowStat::Std)),
+                    ResolvedCall::Dx => Some(SpatialCall::Gradient(Gradient::Dx)),
+                    ResolvedCall::Dy => Some(SpatialCall::Gradient(Gradient::Dy)),
+                    ResolvedCall::Grad => Some(SpatialCall::Gradient(Gradient::Magnitude)),
                     _ => None,
-                } {
-                    let lower_name = name.to_ascii_lowercase();
-                    return self.lower_spatial_call(&lower_name, spatial_op, has_radius, args);
+                };
+                if let Some(call) = spatial {
+                    return self.lower_spatial_call(name, call, args);
                 }
 
                 let mut arg_bools = [false; 3];
@@ -3459,26 +3465,36 @@ impl VmCompiler {
     fn lower_spatial_call(
         &mut self,
         name: &str,
-        op: SpatialOp,
-        has_radius: bool,
+        call: SpatialCall,
         args: &[Expr<'_>],
-    ) -> Result<bool, String> {
+    ) -> Result<bool, CompileError> {
         // Arity already validated by `ExprDialect::TileF32::resolve_call`.
-        let radius: u8 = if has_radius {
-            match args[1] {
-                Expr::Num {
-                    int_val: Some(r), ..
-                } if (1..=ExprProgram::MAX_HALO_PX as u32).contains(&r) => r as u8,
-                _ => {
-                    return Err(format!(
-                        "'{name}' radius must be a constant integer literal in 1..={}",
-                        ExprProgram::MAX_HALO_PX
-                    ));
-                }
+        let op = match call {
+            SpatialCall::Window(stat) => {
+                let radius = match args[1] {
+                    Expr::Num {
+                        int_val: Some(r), ..
+                    } => u8::try_from(r).ok().and_then(Radius::new),
+                    _ => None,
+                };
+                let Some(radius) = radius else {
+                    return Err(CompileError::new(
+                        CompileErrorKind::InvalidArgument,
+                        format!(
+                            "'{}' radius must be a constant integer literal in 1..={}",
+                            name.to_ascii_lowercase(),
+                            Radius::MAX
+                        ),
+                    )
+                    .with_span(self.span(name)));
+                };
+                SpatialOp::Window { stat, radius }
             }
-        } else {
-            1
+            SpatialCall::Gradient(g) => SpatialOp::Gradient(g),
         };
+        if !self.allow_spatial {
+            return Err(spatial_not_allowed(op.name()).with_span(self.span(name)));
+        }
 
         let saved_ops = std::mem::take(&mut self.ops);
         if let Err(e) = self.lower(&args[0]) {
@@ -3487,18 +3503,17 @@ impl VmCompiler {
         }
         let input_ops = std::mem::replace(&mut self.ops, saved_ops);
 
-        let input_max_depth = compute_max_depth(&input_ops)?;
         if self.stages.len() >= MAX_STAGES {
-            return Err(format!(
-                "expression has too many spatial stages (max {MAX_STAGES})"
-            ));
+            return Err(
+                CompileError::limit(Limit::Stages, self.stages.len() + 1, MAX_STAGES)
+                    .with_span(self.span(name)),
+            );
         }
         let stage_idx = self.stages.len() as u8;
-        self.stages.push(ExprStage {
+        self.stages.push(Stage {
             op,
             input_ops,
-            input_max_depth,
-            radius,
+            input_depth: 0,
             out_halo: 0,
         });
         self.ops.push(Op::LoadStage(stage_idx));

@@ -244,7 +244,7 @@ pub(super) fn eval_ops_scalar(
                 stack[sp - 1] = tile_div(stack[sp - 1], stack[sp]);
             }
             Op::ModPow2(c) => {
-                let c = Scalar::from(c);
+                let c = Scalar::from(c.get());
                 let a = stack[sp - 1];
                 stack[sp - 1] = mod_pow2_finish(a, c, a / c);
             }
@@ -282,7 +282,7 @@ pub(super) fn eval_ops_scalar(
                 };
             }
             Op::In(n) => {
-                let k = n as usize;
+                let k = n.usize();
                 let base = sp - (k + 1);
                 let x = stack[base];
                 let mut res = if x.is_nan() { Scalar::NAN } else { 0.0 };
@@ -354,7 +354,7 @@ pub(super) fn eval_ops_scalar(
                 stack[sp - 1] = if stack[sp - 1].is_infinite() { 1.0 } else { 0.0 };
             }
             Op::Median(n) => {
-                let k = n as usize;
+                let k = n.usize();
                 let base = sp - k;
                 let mut tmp = [0.0 as Scalar; MAX_EXPR_BANDS];
                 let mut has_nan = false;
@@ -380,7 +380,7 @@ pub(super) fn eval_ops_scalar(
                 };
             }
             Op::Var(n) | Op::Std(n) => {
-                let k = n as usize;
+                let k = n.usize();
                 let base = sp - k;
                 let mut sum = 0.0f64;
                 let mut has_nan = false;

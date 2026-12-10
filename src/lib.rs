@@ -1,22 +1,27 @@
 //! # rastermath
 //!
 //! Raster band-math expressions: a parser, a chunk-vectorized bytecode VM over `&[f32]` bands
-//! (NEON / AVX2 / wasm `simd128` with scalar fallbacks), focal (neighborhood) operators, an
-//! `f64` point evaluator, and a **stable wire-opcode IR** for GPU/WGSL backends.
+//! (NEON / AVX2 / wasm `simd128` with scalar fallbacks), focal (neighbourhood) operators, an
+//! `f64` numexpr evaluator, and a **stable wire-opcode IR** for GPU/WGSL backends.
 //!
-//! Modules:
-//!
-//! - [`ast`] — tokenizer, recursive-descent parser and the shared [`ast::Expr`] tree.
-//! - [`vm`] — [`vm::ExprProgram`] compiler/evaluator; [`vm::ir`] holds the stable opcode contract.
-//! - [`focal`] — [`focal::SpatialOp`] separable focal / morphological kernels.
-//! - [`point`] — [`point::Program`], a strict numexpr-style `f64` evaluator.
+//! - [`Program`] compiles a tile-dialect expression into a validated
+//!   [`PointwiseProgram`] or [`SpatialProgram`].
+//! - [`SpatialOp`] is a focal window ([`WindowStat`] over a [`Radius`]) or a Sobel
+//!   [`Gradient`].
+//! - [`NumexprProgram`] (in [`numexpr`]) is a strict numexpr-style `f64` evaluator.
+//! - [`wire`] holds the GPU opcode contract.
 //!
 //! ```
-//! use rastermath::ExprProgram;
+//! use rastermath::{Program, PointwiseProgram};
 //!
-//! let prog = ExprProgram::compile("(b2 - b1) / (b2 + b1)").unwrap();
-//! let ndvi = prog.eval_by_band(&[0.1, 0.5]); // b1 = red, b2 = nir
-//! assert!((ndvi - 0.6666667).abs() < 1e-5);
+//! let ndvi = PointwiseProgram::compile("(b2 - b1) / (b2 + b1)").unwrap();
+//! assert!((ndvi.eval_by_band_number(&[0.1, 0.5]) - 0.6666667).abs() < 1e-5);
+//!
+//! // Over planes: one plane per band, in `bands()` slot order.
+//! let prog = Program::compile("b1 * 2").unwrap();
+//! let mut out = [0.0f32; 4];
+//! prog.eval_plane(&[&[1.0, 2.0, 3.0, 4.0]], 2, 2, &mut out).unwrap();
+//! assert_eq!(out, [2.0, 4.0, 6.0, 8.0]);
 //! ```
 //!
 //! # SIMD policy
@@ -32,21 +37,38 @@
 //!
 //! # Robustness
 //!
-//! Parsing is bounded by [`ast::MAX_EXPR_TOKENS`], [`ast::MAX_AST_NODES`] and
-//! [`ast::MAX_AST_DEPTH`]. Externally built bytecode should go through
-//! [`ExprProgram::try_from_pointwise_ops`] or [`ExprProgram::validate`].
+//! Parsing is bounded in tokens, tree size and tree height, and compilation by
+//! [`CompileOptions`]; every limit is reported as [`CompileErrorKind::LimitExceeded`].
+//! Programs have private fields and are validated on construction, so hand-built bytecode
+//! enters only through [`PointwiseProgram::from_ops`]. Plane evaluation checks every size
+//! and returns [`EvalError`] instead of panicking.
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![warn(missing_docs, missing_debug_implementations, unreachable_pub)]
 #![deny(unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks)]
 
-pub mod ast;
-pub mod focal;
-pub mod math_fast;
-pub mod ops;
-pub mod point;
-pub mod vm;
+mod ast;
+mod error;
+mod focal;
+mod math_fast;
+pub mod numexpr;
+mod ops;
+mod vm;
+pub mod wire;
 
-pub use ast::{Expr, ExprDialect, ParseOptions, ResolvedCall, parse_expr};
-pub use focal::SpatialOp;
-pub use vm::ir::{GPU_MAX_BANDS, GPU_MAX_OPS, Op};
-pub use vm::{ExprProgram, ExprStage};
+#[cfg(feature = "conformance")]
+#[cfg_attr(docsrs, doc(cfg(feature = "conformance")))]
+pub mod conformance;
+
+pub use ast::{ExprDialect, MAX_EXPR_BANDS};
+pub use error::{CompileError, CompileErrorKind, EvalError, GpuUnsupported, Limit};
+pub use focal::{Gradient, Radius, SpatialOp, WindowStat};
+pub use numexpr::NumexprProgram;
+pub use vm::{
+    Arithmetic, Backend, Band, CompileOptions, OpBudget, PointwiseProgram, Precision, Program,
+    RowScratch, SpatialProgram,
+};
+
+/// Compiles and runs the README examples as doctests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;

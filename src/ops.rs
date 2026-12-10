@@ -5,7 +5,7 @@
 //! result kind / boolean propagation, `point_expr` (`f64`) lowering and evaluation, `expr_vm`
 //! (`f32`) lowering, scalar/row dispatch (including explicit bindings to specialized SIMD/fast
 //! kernels), GPU wire opcode IDs, WGSL switch-case generation, and the cross-backend test
-//! cases in [`PILOT_EXPR_CASES`] — derive from `with_pilot_expr_ops!`.
+//! cases in `PILOT_EXPR_CASES` — derive from `with_pilot_expr_ops!`.
 
 /// Declare the shared operations for each backend and the differential tests.
 ///
@@ -201,7 +201,7 @@ macro_rules! with_pilot_expr_ops {
                     [f64::NAN] => f64::NAN, f32::NAN;
                 ];
             Shl: "shl", [], Binary, JoinWhole, false,
-                Shift(true), eval_shl, Elementwise(eval_shl), 49, "eval_shift_f32(a, b, true)", cases[
+                Shift(Left), eval_shl, Elementwise(eval_shl), 49, "eval_shift_f32(a, b, true)", cases[
                     [1.0, 3.0] => 8.0, 8.0;
                     [5.0, 2.0] => 20.0, 20.0;
                     // `point_expr` uses 64-bit shifts; tiles use 32-bit shifts.
@@ -209,7 +209,7 @@ macro_rules! with_pilot_expr_ops {
                     [f64::NAN, 1.0] => f64::NAN, f32::NAN;
                 ];
             Shr: "shr", [], Binary, JoinWhole, false,
-                Shift(false), eval_shr, Elementwise(eval_shr), 50, "eval_shift_f32(a, b, false)", cases[
+                Shift(Right), eval_shr, Elementwise(eval_shr), 50, "eval_shift_f32(a, b, false)", cases[
                     [20.0, 2.0] => 5.0, 5.0;
                     [-8.0, 1.0] => -4.0, -4.0;
                     [8.0, 32.0] => 0.0, 0.0;
@@ -358,7 +358,7 @@ macro_rules! emit_pilot_wgsl {
     ) => {
         /// Generated WGSL `switch` cases for the declared expression operations, spliced into
         /// the WGSL backend (`common_expr_vm.wgsl`) at compile/init time.
-        pub const PILOT_WGSL_SWITCH_CASES: &str = concat!(
+        pub(crate) const PILOT_WGSL_SWITCH_CASES: &str = concat!(
             $( pilot_wgsl_case_str!($variant, $arity, $wire, $wgsl_expr), )*
         );
     };
@@ -376,11 +376,13 @@ macro_rules! supports_point {
 }
 pub(crate) use supports_point;
 
-mod cases {
+#[cfg(any(test, feature = "conformance"))]
+#[cfg_attr(not(feature = "conformance"), allow(unreachable_pub))]
+pub(crate) mod cases {
     /// One declared input and the result each dialect must produce for it.
-    #[doc(hidden)]
     #[derive(Debug)]
     pub struct PilotCase {
+        /// Operands, in call order.
         pub args: &'static [f64],
         /// Expected point result for operations that support the point dialect.
         pub point: f64,
@@ -402,14 +404,18 @@ mod cases {
     }
 
     /// A declared operation, every spelling the tile dialect accepts, and its cases.
-    #[doc(hidden)]
     #[derive(Debug)]
     pub struct PilotOpCases {
+        /// Canonical function name.
         pub name: &'static str,
+        /// Other spellings the tile dialect accepts.
         pub tile_aliases: &'static [&'static str],
+        /// Argument count.
         pub arity: usize,
+        /// Whether the point (numexpr) dialect provides the operation.
         #[cfg(test)]
         pub supports_point: bool,
+        /// Declared inputs and expected results.
         pub cases: &'static [PilotCase],
     }
 
@@ -436,8 +442,7 @@ mod cases {
                 $point_kind:ident($($point_arg:tt)*), $vm_scalar:path, $vm_row_kind:ident($($vm_row_arg:tt)*), $wire:literal, $wgsl_fn:literal, cases $cases:tt;)*
         ) => {
             /// Declared cases for every shared operation; the kernel and GPU parity tests iterate it.
-            #[doc(hidden)]
-        pub const PILOT_EXPR_CASES: &[PilotOpCases] = &[$(
+            pub const PILOT_EXPR_CASES: &[PilotOpCases] = &[$(
                 PilotOpCases {
                     name: $name,
                     tile_aliases: &[$($alias),*],
@@ -452,7 +457,8 @@ mod cases {
 
     with_pilot_expr_ops!(emit_pilot_cases);
 }
-pub use cases::*;
+#[cfg(test)]
+pub(crate) use cases::{PILOT_EXPR_CASES, PilotCase};
 
 #[cfg(test)]
 mod tests;

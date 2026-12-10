@@ -2,10 +2,10 @@
 //! TiTiler / numexpr band-math expression language.
 //!
 //! Both evaluators in `rastermath` consume this single front-end:
-//! - [`crate::vm::ExprProgram`] lowers [`Expr`] to flat `f32` stack-VM bytecode
-//!   (and optional spatial focal/gradient stages) for tile rendering and GPU execution.
-//! - [`crate::point::Program`] lowers [`Expr`] to a double-precision (`f64`)
-//!   numexpr-compatible evaluator for point/statistics/quality queries.
+//! - [`crate::vm`] lowers [`Expr`] to flat `f32` stack-VM bytecode (and optional spatial
+//!   focal/gradient stages) for tile rendering and GPU execution.
+//! - [`crate::numexpr`] lowers [`Expr`] to a double-precision (`f64`) numexpr-compatible
+//!   evaluator for point/statistics/quality queries.
 //!
 //! Operator precedence (lowest to highest), matching Python / numexpr:
 //! 1. Comparison (non-chaining): `<`, `<=`, `>`, `>=`, `==`, `!=`
@@ -18,52 +18,61 @@
 //! 8. Exponentiation (right-associative, binds tighter than unary on RHS): `**` (and `^` when enabled)
 //! 9. Primary: numeric literals, `(expr)`, identifiers (`b1..bn`, `nan`), function calls `f(a, ...)`
 
-/// Maximum expression nesting depth accepted by the canonical parser.
-pub const MAX_PARSE_DEPTH: usize = 64;
+use std::ops::Range;
 
-/// Maximum total AST nodes produced by [`parse_expr`].
+use crate::error::{CompileError, CompileErrorKind, Limit};
+use crate::wire::Arity;
+
+/// Maximum expression nesting depth accepted by the canonical parser.
+pub(crate) const MAX_PARSE_DEPTH: usize = 64;
+
+/// Maximum total AST nodes produced by `parse_expr`.
 ///
 /// Bounds parser memory and, together with [`MAX_AST_DEPTH`], the recursion depth of every
 /// consumer that walks the tree (lowering, evaluation, `Drop`). Flat chains such as
 /// `b1 + b1 + ... + b1` are rejected with an error rather than building an unbounded tree.
+#[cfg_attr(not(feature = "conformance"), allow(unreachable_pub))]
 pub const MAX_AST_NODES: usize = 16_384;
 
-/// Maximum height of the AST produced by [`parse_expr`].
+/// Maximum height of the AST produced by `parse_expr`.
 ///
-/// [`MAX_PARSE_DEPTH`] only bounds *parser recursion* (parentheses, unary ops, calls, powers);
+/// The parser's nesting limit (64) only bounds *parser recursion* (parentheses, unary ops, calls, powers);
 /// left-associative binary chains (`a + b + c + ...`) are parsed iteratively but still build a
 /// left-deep tree. This limit bounds the resulting tree height so recursive lowering and
 /// `Drop` cannot overflow the stack.
+#[cfg_attr(not(feature = "conformance"), allow(unreachable_pub))]
 pub const MAX_AST_DEPTH: usize = 512;
 
-/// Maximum tokens accepted by [`tokenize`] (bounds memory before parsing begins).
-pub const MAX_EXPR_TOKENS: usize = 8 * MAX_AST_NODES;
+/// Maximum tokens accepted by `tokenize` (bounds memory before parsing begins).
+pub(crate) const MAX_EXPR_TOKENS: usize = 8 * MAX_AST_NODES;
 
-/// Maximum distinct bands / multi-band reduction arguments (`median`, `std`, `var`).
+/// Maximum distinct bands in a tile program, and maximum operands of a multi-band reduction
+/// (`median`, `std`, `var`) or candidates of `in`.
 pub const MAX_EXPR_BANDS: usize = 16;
 
-/// Execution dialect for the canonical expression front-end.
+/// Expression dialect.
 ///
-/// Both evaluators in `rastermath` share the [`Expr`] AST and [`ExprDialect::resolve_call`]
-/// function table, while differing in explicit, documented ways:
-/// - [`ExprDialect::TileF32`] (`crate::vm::ExprProgram` / WGSL): `f32` evaluation,
+/// Both evaluators share one parser and function table, while differing in explicit,
+/// documented ways:
+/// - [`ExprDialect::TileF32`] ([`Program`](crate::Program) / WGSL): `f32` evaluation,
 ///   `^` exponentiation alias, `|denom| < 1e-12` -> `NaN`, 32-bit bitwise/shift widths,
 ///   and tile-only spatial/reduction functions.
-/// - [`ExprDialect::PointF64`] (`crate::point::Program`): `f64` numexpr evaluation,
+/// - [`ExprDialect::PointF64`] ([`NumexprProgram`](crate::NumexprProgram)): `f64` numexpr evaluation,
 ///   no `^` alias, IEEE-754 division + NumPy `nan_to_num`, 64-bit integer shifts
 ///   (`1 << 32 == 2^32`), and numexpr-only functions (`fmod`, `arcsinh`, `arccosh`,
 ///   `arctanh`, `real`, `ones_like`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ExprDialect {
-    /// Strict numexpr `f64` evaluator (`crate::point::Program`).
+    /// Strict numexpr `f64` evaluator ([`NumexprProgram`](crate::NumexprProgram)).
     PointF64,
-    /// Tile rendering `f32` stack-VM evaluator (`crate::vm::ExprProgram`).
+    /// Tile rendering `f32` stack-VM evaluator ([`Program`](crate::Program)).
     TileF32,
 }
 
 impl ExprDialect {
     /// Canonical parser options for this dialect.
-    pub const fn parse_options(self) -> ParseOptions {
+    pub(crate) const fn parse_options(self) -> ParseOptions {
         match self {
             Self::PointF64 => ParseOptions::point_expr(),
             Self::TileF32 => ParseOptions::expr_vm(),
@@ -79,69 +88,84 @@ impl ExprDialect {
     }
 
     /// Resolve a function call `name` (ASCII case-insensitively) and `arity` for this dialect.
-    pub fn resolve_call(self, name: &str, arity: usize) -> Result<ResolvedCall, String> {
+    pub(crate) fn resolve_call(
+        self,
+        name: &str,
+        arity: usize,
+    ) -> Result<ResolvedCall, CompileError> {
         let lower = name.to_ascii_lowercase();
+        let arity_err = |expected: usize| {
+            CompileError::new(
+                CompileErrorKind::Arity {
+                    expected: expected as u8,
+                    got: arity,
+                },
+                format!(
+                    "function '{lower}' takes {expected} argument{}, got {arity}",
+                    if expected == 1 { "" } else { "s" }
+                ),
+            )
+        };
 
         // Spatial neighborhood operators: TileF32-only, explicit diagnostic in PointF64.
-        if let Some((spatial, has_radius)) = match lower.as_str() {
-            "focal_max" => Some((ResolvedCall::FocalMax, true)),
-            "focal_min" => Some((ResolvedCall::FocalMin, true)),
-            "focal_mean" => Some((ResolvedCall::FocalMean, true)),
-            "focal_std" => Some((ResolvedCall::FocalStd, true)),
-            "dx" => Some((ResolvedCall::Dx, false)),
-            "dy" => Some((ResolvedCall::Dy, false)),
-            "grad" => Some((ResolvedCall::Grad, false)),
+        if let Some((spatial, canonical, expected)) = match lower.as_str() {
+            "focal_max" => Some((ResolvedCall::FocalMax, "focal_max", 2)),
+            "focal_min" => Some((ResolvedCall::FocalMin, "focal_min", 2)),
+            "focal_mean" => Some((ResolvedCall::FocalMean, "focal_mean", 2)),
+            "focal_std" => Some((ResolvedCall::FocalStd, "focal_std", 2)),
+            "dx" => Some((ResolvedCall::Dx, "dx", 1)),
+            "dy" => Some((ResolvedCall::Dy, "dy", 1)),
+            "grad" => Some((ResolvedCall::Grad, "grad", 1)),
             _ => None,
         } {
             return match self {
-                Self::PointF64 => Err(format!(
-                    "spatial operator '{name}' requires a 2D neighborhood and cannot be evaluated on point or profile queries"
+                Self::PointF64 => Err(CompileError::new(
+                    CompileErrorKind::SpatialNotAllowed { op: canonical },
+                    format!(
+                        "spatial operator '{name}' requires a 2D neighborhood and cannot be evaluated on point or profile queries"
+                    ),
                 )),
-                Self::TileF32 => {
-                    if has_radius && arity != 2 {
-                        Err(format!("'{lower}' requires 2 arguments (expr, radius)"))
-                    } else if !has_radius && arity != 1 {
-                        Err(format!("'{lower}' takes 1 argument (expr)"))
-                    } else {
-                        Ok(spatial)
-                    }
-                }
+                Self::TileF32 if arity != expected => Err(arity_err(expected)),
+                Self::TileF32 => Ok(spatial),
             };
-        }
-
-        if self == Self::PointF64 {
-            if arity > 17 {
-                return Err(format!("function '{name}' takes at most 17 arguments"));
-            }
-            if lower != "in" && arity > 3 {
-                return Err(format!("function '{name}' takes at most three arguments"));
-            }
         }
 
         // Variadic functions.
         match lower.as_str() {
             "in" => {
-                return if (2..=17).contains(&arity) {
-                    Ok(ResolvedCall::In((arity - 1) as u8))
-                } else {
-                    match self {
-                        Self::PointF64 => Err("function 'in' takes 2 to 17 arguments".into()),
-                        Self::TileF32 => {
-                            Err(format!("unknown function '{lower}' with {arity} args"))
-                        }
-                    }
+                const MAX_IN_ARGS: usize = MAX_EXPR_BANDS + 1;
+                let candidates = arity
+                    .checked_sub(1)
+                    .and_then(|n| u8::try_from(n).ok())
+                    .and_then(Arity::new);
+                return match candidates {
+                    Some(n) => Ok(ResolvedCall::In(n)),
+                    None => Err(CompileError::new(
+                        CompileErrorKind::Arity {
+                            expected: if arity < 2 { 2 } else { MAX_IN_ARGS as u8 },
+                            got: arity,
+                        },
+                        format!("function 'in' takes 2 to {MAX_IN_ARGS} arguments, got {arity}"),
+                    )),
                 };
             }
             "median" | "std" | "var" if self == Self::TileF32 => {
-                if (1..=MAX_EXPR_BANDS).contains(&arity) {
-                    let n = arity as u8;
-                    return Ok(match lower.as_str() {
+                return match u8::try_from(arity).ok().and_then(Arity::new) {
+                    Some(n) => Ok(match lower.as_str() {
                         "median" => ResolvedCall::Median(n),
                         "std" => ResolvedCall::Std(n),
                         _ => ResolvedCall::Var(n),
-                    });
-                }
-                return Err(format!("unknown function '{lower}' with {arity} args"));
+                    }),
+                    None => Err(CompileError::new(
+                        CompileErrorKind::Arity {
+                            expected: if arity == 0 { 1 } else { Arity::MAX },
+                            got: arity,
+                        },
+                        format!(
+                            "function '{lower}' takes 1 to {MAX_EXPR_BANDS} arguments, got {arity}"
+                        ),
+                    )),
+                };
             }
             _ => {}
         }
@@ -172,24 +196,18 @@ impl ExprDialect {
 
         match fixed {
             Some((call, expected)) if arity == expected => Ok(call),
-            Some((_, expected)) => match self {
-                Self::PointF64 => Err(format!(
-                    "function '{name}' takes {expected} argument{}",
-                    if expected == 1 { "" } else { "s" }
-                )),
-                Self::TileF32 => Err(format!("unknown function '{lower}' with {arity} args")),
-            },
-            None => match self {
-                Self::PointF64 => Err(format!("function '{name}' is not supported in expressions")),
-                Self::TileF32 => Err(format!("unknown function '{lower}' with {arity} args")),
-            },
+            Some((_, expected)) => Err(arity_err(expected)),
+            None => Err(CompileError::new(
+                CompileErrorKind::UnknownFunction,
+                format!("unknown function '{name}'"),
+            )),
         }
     }
 }
 
-/// Canonical resolved function identity shared by [`crate::vm`] and [`crate::point`].
+/// Canonical resolved function identity shared by [`crate::vm`] and [`crate::numexpr`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ResolvedCall {
+pub(crate) enum ResolvedCall {
     // --- Shared unary math ---
     /// Square root.
     Sqrt,
@@ -261,7 +279,7 @@ pub enum ResolvedCall {
     /// `bit(x, n)`: bit `n` of whole number `x` (`0` or `1`).
     Bit,
     /// `in(x, v1, ..., vN)`: payload is the candidate count `N` (`1..=16`).
-    In(u8),
+    In(Arity),
     // --- TileF32-only scalar & multi-band reductions ---
     /// Base-2 logarithm.
     Log2,
@@ -274,11 +292,11 @@ pub enum ResolvedCall {
     /// `clip(x, lo, hi)`: clamp `x` to `[lo, hi]`.
     Clip,
     /// Median of the payload count of operands.
-    Median(u8),
+    Median(Arity),
     /// Population standard deviation of the payload count of operands.
-    Std(u8),
+    Std(Arity),
     /// Population variance of the payload count of operands.
-    Var(u8),
+    Var(Arity),
     // --- TileF32-only spatial neighborhood operators ---
     /// Windowed `NaN`-ignoring maximum over a `(2r+1)²` neighborhood.
     FocalMax,
@@ -313,7 +331,7 @@ impl ResolvedCall {
     /// Whether this call yields a boolean (`0.0` / `1.0`) result given whether its arguments
     /// are boolean. Shared by both lowerers so unary `~` resolves identically to logical NOT
     /// versus bitwise integer NOT in `expr_vm` and `point_expr`.
-    pub const fn returns_bool(self, arg_bools: &[bool]) -> bool {
+    pub(crate) const fn returns_bool(self, arg_bools: &[bool]) -> bool {
         if let Some(b) = pilot_returns_bool(self, arg_bools) {
             return b;
         }
@@ -388,12 +406,12 @@ crate::ops::with_pilot_expr_ops!(define_pilot_ast_bindings);
 
 /// Dialect knobs for the canonical expression parser.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ParseOptions {
+pub(crate) struct ParseOptions {
     /// Accept `^` as an exponentiation alias for `**` (TiTiler tile formula compat).
-    pub allow_caret_pow: bool,
+    pub(crate) allow_caret_pow: bool,
     /// Maximum recursion depth for nested parentheses, unary ops, calls, and right-assoc powers.
     /// Values above [`MAX_AST_DEPTH`] are clamped to it.
-    pub max_depth: usize,
+    pub(crate) max_depth: usize,
 }
 
 impl Default for ParseOptions {
@@ -403,16 +421,16 @@ impl Default for ParseOptions {
 }
 
 impl ParseOptions {
-    /// Options for [`crate::vm::ExprProgram`] (tile rendering VM).
-    pub const fn expr_vm() -> Self {
+    /// Options for the tile rendering VM.
+    pub(crate) const fn expr_vm() -> Self {
         Self {
             allow_caret_pow: true,
             max_depth: MAX_PARSE_DEPTH,
         }
     }
 
-    /// Options for [`crate::point::Program`] (strict numexpr f64 evaluator).
-    pub const fn point_expr() -> Self {
+    /// Options for the strict numexpr f64 evaluator.
+    pub(crate) const fn point_expr() -> Self {
         Self {
             allow_caret_pow: false,
             max_depth: MAX_PARSE_DEPTH,
@@ -422,7 +440,7 @@ impl ParseOptions {
 
 /// Lexical token produced by [`tokenize`].
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Token<'a> {
+pub(crate) enum Token<'a> {
     /// Numeric literal.
     Num {
         /// Parsed value.
@@ -482,7 +500,7 @@ pub enum Token<'a> {
 
 /// Prefix unary operator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UnaryOp {
+pub(crate) enum UnaryOp {
     /// Arithmetic negation `-x`.
     Neg,
     /// `~x`: logical NOT on booleans, bitwise NOT on whole numbers.
@@ -491,7 +509,7 @@ pub enum UnaryOp {
 
 /// Binary arithmetic / bitwise operator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BinaryOp {
+pub(crate) enum BinaryOp {
     /// `+`
     Add,
     /// `-`
@@ -518,7 +536,7 @@ pub enum BinaryOp {
 
 /// Comparison operator; comparisons yield `1` (true) or `0` (false).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CmpOp {
+pub(crate) enum CmpOp {
     /// `<`
     Lt,
     /// `<=`
@@ -564,7 +582,7 @@ pub(crate) fn push_unique<T: PartialEq>(list: &mut Vec<T>, item: T) -> usize {
 ///
 /// Size and height are bounded by [`MAX_AST_NODES`] and [`MAX_AST_DEPTH`].
 #[derive(Debug, Clone, PartialEq)]
-pub enum Expr<'a> {
+pub(crate) enum Expr<'a> {
     /// Numeric literal.
     Num {
         /// Parsed value.
@@ -610,10 +628,20 @@ pub enum Expr<'a> {
     },
 }
 
+/// Byte span of `sub` within `src`, when `sub` is a sub-slice of `src`.
+pub(crate) fn subspan(src: &str, sub: &str) -> Option<Range<usize>> {
+    let start = (sub.as_ptr() as usize).checked_sub(src.as_ptr() as usize)?;
+    let end = start.checked_add(sub.len())?;
+    (end <= src.len()).then_some(start..end)
+}
+
+/// Tokens of an expression, each with its byte span.
+pub(crate) type Tokens<'a> = Vec<(Token<'a>, Range<usize>)>;
+
 /// Tokenize a single band-math expression (without `;` separators).
-pub fn tokenize(s: &str) -> Result<Vec<Token<'_>>, String> {
+pub(crate) fn tokenize(s: &str) -> Result<Tokens<'_>, CompileError> {
     let bytes = s.as_bytes();
-    let mut out = Vec::new();
+    let mut out: Tokens<'_> = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
         let c = bytes[i];
@@ -622,183 +650,143 @@ pub fn tokenize(s: &str) -> Result<Vec<Token<'_>>, String> {
             continue;
         }
         if out.len() >= MAX_EXPR_TOKENS {
-            return Err(format!("expression has more than {MAX_EXPR_TOKENS} tokens"));
+            return Err(
+                CompileError::limit(Limit::Tokens, out.len() + 1, MAX_EXPR_TOKENS)
+                    .with_span(Some(i..i + 1)),
+            );
         }
-        match c {
-            b'+' => {
-                out.push(Token::Plus);
-                i += 1;
-            }
-            b'-' => {
-                out.push(Token::Minus);
-                i += 1;
-            }
-            b'*' => {
-                if bytes.get(i + 1) == Some(&b'*') {
-                    out.push(Token::Pow);
-                    i += 2;
-                } else {
-                    out.push(Token::Star);
-                    i += 1;
-                }
-            }
-            b'/' => {
-                if bytes.get(i + 1) == Some(&b'/') {
-                    out.push(Token::SlashSlash);
-                    i += 2;
-                } else {
-                    out.push(Token::Slash);
-                    i += 1;
-                }
-            }
-            b'%' => {
-                out.push(Token::Percent);
-                i += 1;
-            }
-            b'&' => {
-                out.push(Token::Amp);
-                i += 1;
-            }
-            b'|' => {
-                out.push(Token::Pipe);
-                i += 1;
-            }
-            b'~' => {
-                out.push(Token::Tilde);
-                i += 1;
-            }
-            b'^' => {
-                out.push(Token::Caret);
-                i += 1;
-            }
-            b'(' => {
-                out.push(Token::LParen);
-                i += 1;
-            }
-            b')' => {
-                out.push(Token::RParen);
-                i += 1;
-            }
-            b',' => {
-                out.push(Token::Comma);
-                i += 1;
-            }
-            b'<' => {
-                if bytes.get(i + 1) == Some(&b'=') {
-                    out.push(Token::Le);
-                    i += 2;
-                } else if bytes.get(i + 1) == Some(&b'<') {
-                    out.push(Token::Shl);
-                    i += 2;
-                } else {
-                    out.push(Token::Lt);
-                    i += 1;
-                }
-            }
-            b'>' => {
-                if bytes.get(i + 1) == Some(&b'=') {
-                    out.push(Token::Ge);
-                    i += 2;
-                } else if bytes.get(i + 1) == Some(&b'>') {
-                    out.push(Token::Shr);
-                    i += 2;
-                } else {
-                    out.push(Token::Gt);
-                    i += 1;
-                }
-            }
-            b'=' => {
-                if bytes.get(i + 1) == Some(&b'=') {
-                    out.push(Token::EqEq);
-                    i += 2;
-                } else {
-                    return Err("expected '==' in expression".to_string());
-                }
-            }
-            b'!' => {
-                if bytes.get(i + 1) == Some(&b'=') {
-                    out.push(Token::BangEq);
-                    i += 2;
-                } else {
-                    return Err("expected '!=' in expression".to_string());
-                }
-            }
-            b'0'..=b'9' | b'.' => {
-                let start = i;
-                while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
-                    i += 1;
-                }
-                if bytes.get(i).is_some_and(|b| matches!(b, b'e' | b'E')) {
-                    let mark = i;
-                    i += 1;
-                    if bytes.get(i).is_some_and(|b| matches!(b, b'+' | b'-')) {
-                        i += 1;
-                    }
-                    if bytes.get(i).is_some_and(u8::is_ascii_digit) {
-                        while i < bytes.len() && bytes[i].is_ascii_digit() {
-                            i += 1;
-                        }
-                    } else {
-                        i = mark;
-                    }
-                }
-                let tok_str = &s[start..i];
-                let value = tok_str
-                    .parse::<f64>()
-                    .map_err(|_| format!("invalid number '{tok_str}'"))?;
-                let is_float = tok_str.bytes().any(|b| matches!(b, b'.' | b'e' | b'E'));
-                let int_val = if !is_float
-                    && !tok_str.is_empty()
-                    && tok_str.bytes().all(|b| b.is_ascii_digit())
-                {
-                    tok_str.parse::<u32>().ok()
-                } else {
-                    None
-                };
-                out.push(Token::Num {
-                    value,
-                    is_float,
-                    int_val,
-                });
-            }
-            b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
-                let start = i;
-                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                    i += 1;
-                }
-                out.push(Token::Ident(&s[start..i]));
-            }
-            other => {
-                let ch = s[i..].chars().next().unwrap_or(other as char);
-                return Err(format!("unexpected character '{ch}' in expression"));
-            }
-        }
+        let tok_start = i;
+        let tok = tokenize_one(s, bytes, &mut i)?;
+        out.push((tok, tok_start..i));
     }
     Ok(out)
 }
 
+/// Lex the token starting at `*i`, advancing `*i` past it.
+fn tokenize_one<'a>(s: &'a str, bytes: &[u8], i: &mut usize) -> Result<Token<'a>, CompileError> {
+    let start = *i;
+    let next = bytes.get(start + 1).copied();
+    let (tok, len) = match bytes[start] {
+        b'+' => (Token::Plus, 1),
+        b'-' => (Token::Minus, 1),
+        b'*' if next == Some(b'*') => (Token::Pow, 2),
+        b'*' => (Token::Star, 1),
+        b'/' if next == Some(b'/') => (Token::SlashSlash, 2),
+        b'/' => (Token::Slash, 1),
+        b'%' => (Token::Percent, 1),
+        b'&' => (Token::Amp, 1),
+        b'|' => (Token::Pipe, 1),
+        b'~' => (Token::Tilde, 1),
+        b'^' => (Token::Caret, 1),
+        b'(' => (Token::LParen, 1),
+        b')' => (Token::RParen, 1),
+        b',' => (Token::Comma, 1),
+        b'<' if next == Some(b'=') => (Token::Le, 2),
+        b'<' if next == Some(b'<') => (Token::Shl, 2),
+        b'<' => (Token::Lt, 1),
+        b'>' if next == Some(b'=') => (Token::Ge, 2),
+        b'>' if next == Some(b'>') => (Token::Shr, 2),
+        b'>' => (Token::Gt, 1),
+        b'=' if next == Some(b'=') => (Token::EqEq, 2),
+        b'!' if next == Some(b'=') => (Token::BangEq, 2),
+        b'=' | b'!' => {
+            let want = if bytes[start] == b'=' { "==" } else { "!=" };
+            return Err(
+                CompileError::syntax(format!("expected '{want}' in expression"))
+                    .with_span(Some(start..start + 1)),
+            );
+        }
+        b'0'..=b'9' | b'.' => {
+            let mut j = start;
+            while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b'.') {
+                j += 1;
+            }
+            if bytes.get(j).is_some_and(|b| matches!(b, b'e' | b'E')) {
+                let mark = j;
+                j += 1;
+                if bytes.get(j).is_some_and(|b| matches!(b, b'+' | b'-')) {
+                    j += 1;
+                }
+                if bytes.get(j).is_some_and(u8::is_ascii_digit) {
+                    while j < bytes.len() && bytes[j].is_ascii_digit() {
+                        j += 1;
+                    }
+                } else {
+                    j = mark;
+                }
+            }
+            let tok_str = &s[start..j];
+            let value = tok_str.parse::<f64>().map_err(|_| {
+                CompileError::syntax(format!("invalid number '{tok_str}'"))
+                    .with_span(Some(start..j))
+            })?;
+            let is_float = tok_str.bytes().any(|b| matches!(b, b'.' | b'e' | b'E'));
+            let int_val = if !is_float
+                && !tok_str.is_empty()
+                && tok_str.bytes().all(|b| b.is_ascii_digit())
+            {
+                tok_str.parse::<u32>().ok()
+            } else {
+                None
+            };
+            (
+                Token::Num {
+                    value,
+                    is_float,
+                    int_val,
+                },
+                j - start,
+            )
+        }
+        b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
+            let mut j = start;
+            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                j += 1;
+            }
+            (Token::Ident(&s[start..j]), j - start)
+        }
+        other => {
+            let ch = s[start..].chars().next().unwrap_or(other as char);
+            return Err(
+                CompileError::syntax(format!("unexpected character '{ch}' in expression"))
+                    .with_span(Some(start..start + ch.len_utf8())),
+            );
+        }
+    };
+    *i = start + len;
+    Ok(tok)
+}
+
 /// Parse a single band-math expression into the canonical [`Expr`] AST.
-pub fn parse_expr(input: &str, opts: ParseOptions) -> Result<Expr<'_>, String> {
+pub(crate) fn parse_expr(input: &str, opts: ParseOptions) -> Result<Expr<'_>, CompileError> {
     let tokens = tokenize(input)?;
     let mut parser = AstParser {
         tokens: &tokens,
+        src_len: input.len(),
         pos: 0,
         depth: 0,
         nodes: 0,
         opts,
     };
     let (expr, _) = parser.parse_comparison()?;
-    if parser.pos < parser.tokens.len() {
-        return Err(format!(
-            "unexpected trailing token at position {}",
-            parser.pos
-        ));
+    if let Some((tok, _)) = parser.tokens.get(parser.pos) {
+        return Err(parser.error_here(format!("unexpected {}", describe_token(tok))));
     }
     Ok(expr)
 }
 
+/// A token as a diagnostic names it.
+fn describe_token(tok: &Token<'_>) -> String {
+    match tok {
+        Token::Num { value, .. } => format!("number {value}"),
+        Token::Ident(name) => format!("identifier '{name}'"),
+        other => format!("token {other:?}"),
+    }
+}
+
 struct AstParser<'t, 'a> {
-    tokens: &'t [Token<'a>],
+    tokens: &'t [(Token<'a>, Range<usize>)],
+    src_len: usize,
     pos: usize,
     depth: usize,
     nodes: usize,
@@ -810,21 +798,42 @@ type Parsed<'a> = (Expr<'a>, usize);
 
 impl<'a> AstParser<'_, 'a> {
     fn peek(&self) -> Option<Token<'a>> {
-        self.tokens.get(self.pos).copied()
+        self.tokens.get(self.pos).map(|(t, _)| *t)
+    }
+
+    /// Span of the current token, or an empty span at the end of input.
+    fn span_here(&self) -> Range<usize> {
+        self.tokens
+            .get(self.pos)
+            .map_or(self.src_len..self.src_len, |(_, span)| span.clone())
+    }
+
+    /// Span of the previous token (the one just consumed).
+    fn span_prev(&self) -> Range<usize> {
+        self.pos
+            .checked_sub(1)
+            .and_then(|p| self.tokens.get(p))
+            .map_or(0..0, |(_, span)| span.clone())
+    }
+
+    fn error_here(&self, message: String) -> CompileError {
+        CompileError::syntax(message).with_span(Some(self.span_here()))
     }
 
     /// Account for one new AST node whose children have maximum height `child_height`,
     /// returning the new node's height or an error if a size/height limit is exceeded.
-    fn node(&mut self, child_height: usize) -> Result<usize, String> {
+    fn node(&mut self, child_height: usize) -> Result<usize, CompileError> {
         self.nodes += 1;
         if self.nodes > MAX_AST_NODES {
-            return Err(format!(
-                "expression has more than {MAX_AST_NODES} AST nodes"
-            ));
+            return Err(
+                CompileError::limit(Limit::AstNodes, self.nodes, MAX_AST_NODES)
+                    .with_span(Some(self.span_prev())),
+            );
         }
         let height = child_height + 1;
         if height > MAX_AST_DEPTH {
-            return Err(format!("expression tree is deeper than {MAX_AST_DEPTH}"));
+            return Err(CompileError::limit(Limit::AstDepth, height, MAX_AST_DEPTH)
+                .with_span(Some(self.span_prev())));
         }
         Ok(height)
     }
@@ -834,7 +843,7 @@ impl<'a> AstParser<'_, 'a> {
         op: BinaryOp,
         (lhs, lh): Parsed<'a>,
         (rhs, rh): Parsed<'a>,
-    ) -> Result<Parsed<'a>, String> {
+    ) -> Result<Parsed<'a>, CompileError> {
         let h = self.node(lh.max(rh))?;
         Ok((
             Expr::Binary {
@@ -847,7 +856,7 @@ impl<'a> AstParser<'_, 'a> {
     }
 
     /// One comparison at most (non-chaining, matching Python numexpr): `a < b < c` is rejected.
-    fn parse_comparison(&mut self) -> Result<Parsed<'a>, String> {
+    fn parse_comparison(&mut self) -> Result<Parsed<'a>, CompileError> {
         let lhs = self.parse_bitor()?;
         let op = match self.peek() {
             Some(Token::Lt) => CmpOp::Lt,
@@ -872,7 +881,7 @@ impl<'a> AstParser<'_, 'a> {
         ))
     }
 
-    fn parse_bitor(&mut self) -> Result<Parsed<'a>, String> {
+    fn parse_bitor(&mut self) -> Result<Parsed<'a>, CompileError> {
         let mut lhs = self.parse_bitand()?;
         while matches!(self.peek(), Some(Token::Pipe)) {
             self.pos += 1;
@@ -882,7 +891,7 @@ impl<'a> AstParser<'_, 'a> {
         Ok(lhs)
     }
 
-    fn parse_bitand(&mut self) -> Result<Parsed<'a>, String> {
+    fn parse_bitand(&mut self) -> Result<Parsed<'a>, CompileError> {
         let mut lhs = self.parse_shift()?;
         while matches!(self.peek(), Some(Token::Amp)) {
             self.pos += 1;
@@ -892,7 +901,7 @@ impl<'a> AstParser<'_, 'a> {
         Ok(lhs)
     }
 
-    fn parse_shift(&mut self) -> Result<Parsed<'a>, String> {
+    fn parse_shift(&mut self) -> Result<Parsed<'a>, CompileError> {
         let mut lhs = self.parse_add_sub()?;
         loop {
             let op = match self.peek() {
@@ -906,7 +915,7 @@ impl<'a> AstParser<'_, 'a> {
         }
     }
 
-    fn parse_add_sub(&mut self) -> Result<Parsed<'a>, String> {
+    fn parse_add_sub(&mut self) -> Result<Parsed<'a>, CompileError> {
         let mut lhs = self.parse_term()?;
         loop {
             let op = match self.peek() {
@@ -920,7 +929,7 @@ impl<'a> AstParser<'_, 'a> {
         }
     }
 
-    fn parse_term(&mut self) -> Result<Parsed<'a>, String> {
+    fn parse_term(&mut self) -> Result<Parsed<'a>, CompileError> {
         let mut lhs = self.parse_unary()?;
         loop {
             let op = match self.peek() {
@@ -938,14 +947,16 @@ impl<'a> AstParser<'_, 'a> {
 
     /// Standard math/Python precedence: `-x**2 == -(x**2)` and `2**-3 == 2**(-3)`.
     /// Every recursive path passes through here, so nesting depth is guarded once.
-    fn parse_unary(&mut self) -> Result<Parsed<'a>, String> {
+    fn parse_unary(&mut self) -> Result<Parsed<'a>, CompileError> {
         self.depth += 1;
         // Unary `+` and parentheses create no AST node, so node/height limits cannot bound this
         // recursion; clamp the caller-supplied limit to a hard ceiling.
         let limit = self.opts.max_depth.min(MAX_AST_DEPTH);
         if self.depth > limit {
+            let err = CompileError::limit(Limit::Nesting, self.depth, limit)
+                .with_span(Some(self.span_here()));
             self.depth -= 1;
-            return Err(format!("expression nests deeper than {limit}"));
+            return Err(err);
         }
         let res = match self.peek() {
             Some(Token::Minus) => {
@@ -966,7 +977,7 @@ impl<'a> AstParser<'_, 'a> {
         res
     }
 
-    fn unary(&mut self, op: UnaryOp, (expr, h): Parsed<'a>) -> Result<Parsed<'a>, String> {
+    fn unary(&mut self, op: UnaryOp, (expr, h): Parsed<'a>) -> Result<Parsed<'a>, CompileError> {
         let h = self.node(h)?;
         Ok((
             Expr::Unary {
@@ -977,7 +988,7 @@ impl<'a> AstParser<'_, 'a> {
         ))
     }
 
-    fn parse_power(&mut self) -> Result<Parsed<'a>, String> {
+    fn parse_power(&mut self) -> Result<Parsed<'a>, CompileError> {
         let base = self.parse_primary()?;
         let is_pow = match self.peek() {
             Some(Token::Pow) => true,
@@ -992,10 +1003,10 @@ impl<'a> AstParser<'_, 'a> {
         Ok(base)
     }
 
-    fn parse_primary(&mut self) -> Result<Parsed<'a>, String> {
+    fn parse_primary(&mut self) -> Result<Parsed<'a>, CompileError> {
         let tok = self
             .peek()
-            .ok_or_else(|| "unexpected end of expression".to_string())?;
+            .ok_or_else(|| self.error_here("unexpected end of expression".to_string()))?;
         match tok {
             Token::Num {
                 value,
@@ -1017,7 +1028,7 @@ impl<'a> AstParser<'_, 'a> {
                 self.pos += 1;
                 let inner = self.parse_comparison()?;
                 if !matches!(self.peek(), Some(Token::RParen)) {
-                    return Err("expected ')'".to_string());
+                    return Err(self.error_here("expected ')'".to_string()));
                 }
                 self.pos += 1;
                 Ok(inner)
@@ -1041,7 +1052,7 @@ impl<'a> AstParser<'_, 'a> {
                         }
                     }
                     if !matches!(self.peek(), Some(Token::RParen)) {
-                        return Err(format!("expected ')' after {name}(...)"));
+                        return Err(self.error_here(format!("expected ')' after {name}(...)")));
                     }
                     self.pos += 1;
                     let h = self.node(child_h)?;
@@ -1051,7 +1062,7 @@ impl<'a> AstParser<'_, 'a> {
                     Ok((Expr::Ident(name), h))
                 }
             }
-            other => Err(format!("unexpected token {other:?}")),
+            other => Err(self.error_here(format!("unexpected {}", describe_token(&other)))),
         }
     }
 }
