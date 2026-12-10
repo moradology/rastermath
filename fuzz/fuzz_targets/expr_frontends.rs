@@ -6,20 +6,21 @@
 //! Invariants:
 //! - no panic and no stack overflow;
 //! - every accepted AST respects `MAX_AST_NODES` / `MAX_AST_DEPTH` (measured iteratively);
-//! - every compiled program passes `ExprProgram::validate`, and point-wise bytecode
-//!   round-trips through `ExprProgram::try_from_pointwise_ops` with identical results;
+//! - every error is structured: a span, when present, lies within the source;
+//! - point-wise bytecode round-trips through `PointwiseProgram::from_ops` with identical
+//!   results, and spatial programs evaluate over a padded plane without error;
 //! - front ends agree on equivalent expressions: both dialects parse caret-free input to the
 //!   same AST, and on integer `+`/`-`/unary-minus expressions the `f32` VM and the `f64`
-//!   point evaluator return the same exact value.
+//!   numexpr evaluator return the same exact value.
 #![no_main]
 
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
-use rastermath::ExprProgram;
-use rastermath::ast::{
-    self, Expr, ExprDialect, MAX_AST_DEPTH, MAX_AST_NODES, ParseOptions, parse_expr,
+use rastermath::conformance::{MAX_AST_DEPTH, MAX_AST_NODES, parse_shape};
+use rastermath::{
+    CompileError, CompileOptions, ExprDialect, NumexprProgram, PointwiseProgram, Program,
+    RowScratch,
 };
-use rastermath::point::Program as PointProgram;
 
 #[derive(Arbitrary, Debug)]
 enum Input {
@@ -125,54 +126,45 @@ fn build(input: &Input) -> String {
     }
 }
 
-/// Node count and height of an AST, computed iteratively (no recursion on untrusted depth).
-fn measure(root: &Expr<'_>) -> (usize, usize) {
-    let mut nodes = 0usize;
-    let mut height = 0usize;
-    let mut stack = vec![(root, 1usize)];
-    while let Some((e, d)) = stack.pop() {
-        nodes += 1;
-        height = height.max(d);
-        match e {
-            Expr::Num { .. } | Expr::Ident(_) => {}
-            Expr::Unary { expr, .. } => stack.push((expr, d + 1)),
-            Expr::Binary { lhs, rhs, .. } | Expr::Cmp { lhs, rhs, .. } => {
-                stack.push((lhs, d + 1));
-                stack.push((rhs, d + 1));
-            }
-            Expr::Call { args, .. } => stack.extend(args.iter().map(|a| (a, d + 1))),
-        }
-    }
-    (nodes, height)
-}
-
 fn same_value(a: f32, b: f32) -> bool {
     (a.is_nan() && b.is_nan()) || a.to_bits() == b.to_bits()
 }
 
-fn check_program(prog: &ExprProgram, s: &str) {
-    prog.validate()
-        .unwrap_or_else(|e| panic!("compiled program fails validation for {s:?}: {e}"));
-    if prog.halo_pixels() == 0 && prog.stages.is_empty() {
-        let rebuilt =
-            ExprProgram::try_from_pointwise_ops(prog.ops.clone(), prog.used_bands.clone())
+fn check_error(err: &CompileError, s: &str) {
+    if let Some(span) = err.span() {
+        assert!(
+            span.start <= span.end && span.end <= s.len(),
+            "span {span:?} outside {} bytes for {s:?}: {err}",
+            s.len()
+        );
+    }
+}
+
+fn check_program(prog: &Program, s: &str) {
+    match prog {
+        Program::Pointwise(p) => {
+            let rebuilt = PointwiseProgram::from_ops(p.ops().to_vec(), p.bands().to_vec())
                 .unwrap_or_else(|e| panic!("point-wise bytecode rejected for {s:?}: {e}"));
-        assert_eq!(rebuilt.max_depth, prog.max_depth, "{s:?}");
-        let bands: Vec<f32> = (0..prog.used_bands.len()).map(|i| BANDS[i % 3]).collect();
-        assert!(same_value(prog.eval(&bands), rebuilt.eval(&bands)), "{s:?}");
-        let rows: Vec<[f32; 5]> = bands.iter().map(|&v| [v; 5]).collect();
-        let mut out = [0.0f32; 5];
-        rebuilt.eval_row(&rows, &mut out);
-    } else {
-        // Exercise the stage evaluator on a tiny padded plane.
-        let halo = prog.halo_pixels();
-        let (w, h) = (3 + 2 * halo, 2 + 2 * halo);
-        let planes: Vec<Vec<f32>> = (0..prog.used_bands.len())
-            .map(|i| (0..w * h).map(|p| BANDS[i % 3] + p as f32).collect())
-            .collect();
-        let refs: Vec<&[f32]> = planes.iter().map(Vec::as_slice).collect();
-        let mut out = vec![0.0f32; 6];
-        prog.eval_plane_with_halo(&refs, w, h, &mut out);
+            // Compare by Debug form: `PushConst(NaN)` is not `==` to itself.
+            assert_eq!(format!("{rebuilt:?}"), format!("{p:?}"), "{s:?}");
+            let bands: Vec<f32> = (0..p.bands().len()).map(|i| BANDS[i % 3]).collect();
+            assert!(same_value(p.eval(&bands), rebuilt.eval(&bands)), "{s:?}");
+            let rows: Vec<[f32; 5]> = bands.iter().map(|&v| [v; 5]).collect();
+            let mut out = [0.0f32; 5];
+            rebuilt.eval_row(&rows, &mut RowScratch::new(), &mut out);
+        }
+        Program::Spatial(_) => {
+            // Exercise the stage evaluator on a tiny padded plane.
+            let halo = prog.halo();
+            let (w, h) = (3 + 2 * halo, 2 + 2 * halo);
+            let planes: Vec<Vec<f32>> = (0..prog.bands().len())
+                .map(|i| (0..w * h).map(|p| BANDS[i % 3] + p as f32).collect())
+                .collect();
+            let refs: Vec<&[f32]> = planes.iter().map(Vec::as_slice).collect();
+            let mut out = vec![0.0f32; 6];
+            prog.eval_plane(&refs, w, h, &mut out)
+                .unwrap_or_else(|e| panic!("spatial eval failed for {s:?}: {e}"));
+        }
     }
 }
 
@@ -180,48 +172,62 @@ fuzz_target!(|input: Input| {
     let s = build(&input);
 
     // Canonical parser, both dialects.
-    let tile = parse_expr(&s, ExprDialect::TileF32.parse_options());
-    let point_opts = ParseOptions::point_expr();
-    let point = parse_expr(&s, point_opts);
-    for ast in [&tile, &point].into_iter().flatten() {
-        let (nodes, height) = measure(ast);
-        assert!(nodes <= MAX_AST_NODES, "{nodes} nodes accepted");
-        assert!(height <= MAX_AST_DEPTH, "height {height} accepted");
+    let tile = parse_shape(&s, ExprDialect::TileF32);
+    let point = parse_shape(&s, ExprDialect::PointF64);
+    for shape in [&tile, &point].into_iter().flatten() {
+        assert!(
+            shape.nodes <= MAX_AST_NODES,
+            "{} nodes accepted",
+            shape.nodes
+        );
+        assert!(
+            shape.height <= MAX_AST_DEPTH,
+            "height {} accepted",
+            shape.height
+        );
+    }
+    for err in [&tile, &point].into_iter().filter_map(|r| r.as_ref().err()) {
+        check_error(err, &s);
     }
     if !s.contains('^') {
         match (&tile, &point) {
-            (Ok(a), Ok(b)) => assert_eq!(a, b, "dialects disagree on {s:?}"),
+            (Ok(a), Ok(b)) => assert_eq!(a.tree, b.tree, "dialects disagree on {s:?}"),
             (Err(_), Err(_)) => {}
             _ => panic!("dialects disagree on acceptance of {s:?}: {tile:?} vs {point:?}"),
         }
     }
-    let _ = ast::tokenize(&s);
 
     // Tile VM compiler, default and raised limits.
-    let vm = ExprProgram::compile(&s);
-    if let Ok(prog) = &vm {
-        check_program(prog, &s);
+    let vm = Program::compile(&s);
+    match &vm {
+        Ok(prog) => check_program(prog, &s),
+        Err(e) => check_error(e, &s),
     }
-    if let Ok(prog) = ExprProgram::compile_with_limit(&s, 1 << 16) {
+    let raised = CompileOptions::new()
+        .max_ops(1 << 16)
+        .max_source_bytes(1 << 20);
+    if let Ok(prog) = Program::compile_with(&s, &raised) {
         check_program(&prog, &s);
     }
 
-    // f64 point evaluator.
-    let pt = PointProgram::parse(&s, 3);
-    if let Ok(pt) = &pt {
-        let bands: Vec<f64> = BANDS.iter().map(|&v| f64::from(v)).collect();
-        for part in 0..pt.len() {
-            let _ = pt.eval(part, &bands);
+    // f64 numexpr evaluator.
+    let pt = NumexprProgram::parse(&s, 3);
+    let bands: Vec<f64> = BANDS.iter().map(|&v| f64::from(v)).collect();
+    match &pt {
+        Ok(pt) => {
+            for output in pt.outputs() {
+                let _ = output.eval(&bands);
+            }
         }
+        Err(e) => check_error(e, &s),
     }
 
     // Exact agreement on integer linear expressions.
     if matches!(input, Input::Linear(_))
-        && let (Ok(vm), Ok(pt)) = (vm, pt)
+        && let (Ok(Program::Pointwise(vm)), Ok(pt)) = (vm, pt)
     {
-        let got_vm = vm.eval_by_band(&BANDS);
-        let bands: Vec<f64> = BANDS.iter().map(|&v| f64::from(v)).collect();
-        let got_pt = pt.eval(0, &bands);
-        assert_eq!(f64::from(got_vm), got_pt, "VM vs point disagree on {s:?}");
+        let got_vm = vm.eval_by_band_number(&BANDS);
+        let got_pt = pt.outputs().next().unwrap().eval(&bands);
+        assert_eq!(f64::from(got_vm), got_pt, "VM vs numexpr disagree on {s:?}");
     }
 });

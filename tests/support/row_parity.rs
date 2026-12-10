@@ -6,8 +6,8 @@
 //! bytes are little-endian `f32` bit patterns (NaN payloads, ±0, subnormals, ...) cycled to
 //! fill every band row.
 //!
-//! Invariant: for every pixel, the row evaluators (`eval_row`, `eval_row_with_scratch`) agree
-//! with the scalar evaluator (`eval`). Without explicit SIMD kernels the agreement must be
+//! Invariant: for every pixel, the row evaluator (`eval_row`, with a fresh and with a reused
+//! scratch) agrees with the scalar evaluator (`eval`). Without explicit SIMD kernels the agreement must be
 //! bit-exact (any NaN payload matches any NaN), with one documented exception: `arctan2` /
 //! `atan2` rows use the `fast_atan2_f32` polynomial while the scalar path uses libm. Those,
 //! and every result when `wasm32` `simd128` kernels are compiled in, may differ by the
@@ -16,7 +16,7 @@
 
 #![allow(dead_code)]
 
-use rastermath::ExprProgram;
+use rastermath::{PointwiseProgram, RowScratch};
 
 /// Row widths exercised: every width 1–9 plus the 16- and 64-wide chunk paths.
 pub(crate) const WIDTHS: &[usize] = &[1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 64];
@@ -69,7 +69,7 @@ const BASE_EXPRS: &[&str] = &[
 /// All expressions: [`BASE_EXPRS`] plus every declared pilot operation spelling.
 pub(crate) fn exprs() -> Vec<String> {
     let mut out: Vec<String> = BASE_EXPRS.iter().map(|s| s.to_string()).collect();
-    for op in rastermath::ops::PILOT_EXPR_CASES {
+    for op in rastermath::conformance::PILOT_EXPR_CASES {
         out.push(op.call(op.name));
         for alias in op.tile_aliases {
             out.push(op.call(alias));
@@ -125,7 +125,7 @@ pub(crate) fn check(data: &[u8], exprs: &[String]) {
         .iter()
         .map(|&c| f32::from_le_bytes(c))
         .collect();
-    let prog = ExprProgram::compile(expr).unwrap_or_else(|e| panic!("{expr}: {e}"));
+    let prog = PointwiseProgram::compile(expr).unwrap_or_else(|e| panic!("{expr}: {e}"));
     match width {
         1 => run::<1>(&prog, expr, &values),
         2 => run::<2>(&prog, expr, &values),
@@ -142,8 +142,8 @@ pub(crate) fn check(data: &[u8], exprs: &[String]) {
     }
 }
 
-fn run<const N: usize>(prog: &ExprProgram, expr: &str, values: &[f32]) {
-    let nb = prog.used_bands.len();
+fn run<const N: usize>(prog: &PointwiseProgram, expr: &str, values: &[f32]) {
+    let nb = prog.bands().len();
     let mut rows = vec![[0.0f32; N]; nb];
     if !values.is_empty() {
         for (i, v) in rows.iter_mut().flat_map(|r| r.iter_mut()).enumerate() {
@@ -151,9 +151,12 @@ fn run<const N: usize>(prog: &ExprProgram, expr: &str, values: &[f32]) {
         }
     }
     let mut row_out = [0.0f32; N];
-    prog.eval_row(&rows, &mut row_out);
+    prog.eval_row(&rows, &mut RowScratch::new(), &mut row_out);
+    // A scratch left dirty by an earlier row must not leak into the next.
+    let mut scratch = RowScratch::new();
     let mut scratch_out = [0.0f32; N];
-    prog.eval_row_with_scratch(&rows, &mut Vec::new(), &mut scratch_out);
+    prog.eval_row(&rows, &mut scratch, &mut scratch_out);
+    prog.eval_row(&rows, &mut scratch, &mut scratch_out);
     let approx = approximate(expr);
     let mut px_bands = vec![0.0f32; nb];
     for px in 0..N {
@@ -163,7 +166,7 @@ fn run<const N: usize>(prog: &ExprProgram, expr: &str, values: &[f32]) {
         let scalar = prog.eval(&px_bands);
         for (name, got) in [
             ("eval_row", row_out[px]),
-            ("eval_row_with_scratch", scratch_out[px]),
+            ("eval_row (reused scratch)", scratch_out[px]),
         ] {
             assert!(
                 parity_ok(scalar, got, approx),

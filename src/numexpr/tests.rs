@@ -1,11 +1,23 @@
 use super::*;
 
-fn run(expr: &str, values: &[Option<f64>]) -> Result<(Vec<Option<f64>>, Vec<String>), String> {
-    let names: Vec<String> = ["red_b1", "nir_b1", "blue_b1"]
-        .iter()
-        .map(|s| s.to_string())
+/// Evaluate every output over one pixel; a band with no value is `None`, and so is a
+/// non-finite result. Also returns each output's source.
+fn run(
+    expr: &str,
+    values: &[Option<f64>],
+) -> Result<(Vec<Option<f64>>, Vec<String>), CompileError> {
+    let program = NumexprProgram::parse(expr, values.len())?;
+    let bands: Vec<f64> = values.iter().map(|v| v.unwrap_or(f64::NAN)).collect();
+    let out = program
+        .outputs()
+        .map(|o| Some(o.eval(&bands)).filter(|v| v.is_finite()))
         .collect();
-    apply(expr, values, &names[..values.len().min(3)])
+    let sources = program.outputs().map(|o| o.source().to_string()).collect();
+    Ok((out, sources))
+}
+
+fn parse(expr: &str, bands: usize) -> NumexprProgram {
+    NumexprProgram::parse(expr, bands).unwrap()
 }
 
 #[test]
@@ -24,19 +36,19 @@ fn large_modulo_and_arithmetic_nan_comparisons() {
 fn band_math_matches_titiler() {
     // Values and descriptions titiler-pgstac returned for red=1060, nir=2386.
     let v = [Some(1060.0), Some(2386.0)];
-    let (out, names) = run("(b2-b1)/(b2+b1)", &v).unwrap();
+    let (out, sources) = run("(b2-b1)/(b2+b1)", &v).unwrap();
     assert_eq!(out, [Some(0.3847939640162507)]);
-    assert_eq!(names, ["(nir_b1-red_b1)/(nir_b1+red_b1)"]);
-    let (out, names) = run("b1+b2;b2-b1", &v).unwrap();
+    assert_eq!(sources, ["(b2-b1)/(b2+b1)"]);
+    let (out, sources) = run("b1+b2; b2-b1", &v).unwrap();
     assert_eq!(out, [Some(3446.0), Some(1326.0)]);
-    assert_eq!(names, ["red_b1+nir_b1", "nir_b1-red_b1"]);
+    assert_eq!(sources, ["b1+b2", "b2-b1"]);
     assert_eq!(run("b1*2", &v).unwrap().0, [Some(2120.0)]);
 }
 
 #[test]
 fn whole_numbers_as_numexpr_types_them() {
     // Read from numexpr itself, over uint16 bands.
-    let kind = |e: &str| Program::parse(e, 2).unwrap().kind();
+    let kind = |e: &str| parse(e, 2).kind();
     for e in [
         "b1*2",
         "b1+b2;b2-b1",
@@ -82,7 +94,10 @@ fn precedence_functions_and_numbers() {
     assert_eq!(one("(-b2) % b3"), 1.0);
     assert_eq!(one("b2 % (-b3)"), -1.0);
     // b10 is not b1 followed by a zero.
-    assert_eq!(run("b10", &v).unwrap_err(), "Invalid band/asset name 'b10'");
+    let err = run("b10", &v).unwrap_err();
+    assert_eq!(err.message(), "Invalid band/asset name 'b10'");
+    assert_eq!(*err.kind(), CompileErrorKind::UnknownIdentifier);
+    assert_eq!(err.span(), Some(0..3));
 }
 
 #[test]
@@ -114,21 +129,20 @@ fn numexpr_beyond_arithmetic() {
     assert!(run("b1>100|b2>5", &v).is_err());
     assert!(run("b1<b2<3", &v).is_err());
     assert_eq!(one("(b1>100)|(b2>5)"), 1.0);
-    assert!(
-        run("where(b1,b2)", &v)
-            .unwrap_err()
-            .contains("takes 3 arguments")
+    let err = run("where(b1,b2)", &v).unwrap_err();
+    assert_eq!(
+        *err.kind(),
+        CompileErrorKind::Arity {
+            expected: 3,
+            got: 2
+        }
     );
-    assert!(
-        run("minimum(b1)", &v)
-            .unwrap_err()
-            .contains("takes 2 arguments")
-    );
-    assert!(
-        run("f(b1,b2,b1,b2)", &v)
-            .unwrap_err()
-            .contains("at most three")
-    );
+    assert!(err.message().contains("takes 3 arguments"), "{err}");
+    assert_eq!(err.span(), Some(0..5));
+    let err = run("minimum(b1)", &v).unwrap_err();
+    assert!(err.message().contains("takes 2 arguments"), "{err}");
+    let err = run("f(b1,b2,b1,b2)", &v).unwrap_err();
+    assert_eq!(*err.kind(), CompileErrorKind::UnknownFunction);
     // Bit shifts over whole numbers (`<<` and `>>`), with precedence between `&` and `+`.
     assert_eq!(one("b1<<2"), f64::from(77 << 2));
     assert_eq!(one("b1>>2"), f64::from(77 >> 2));
@@ -148,16 +162,15 @@ fn numexpr_beyond_arithmetic() {
     // Negative / fractional shift count produces NaN -> 0.0 via nan_to_num when all bands are present.
     assert_eq!(one("b1<<(-1)"), 0.0);
     assert_eq!(one("b1<<1.5"), 0.0);
-    assert!(Program::parse("b1<<2", 2).unwrap().kind() == Kind::Whole);
-    assert_eq!(Program::parse("(b1>0)<<1", 2).unwrap().kind(), Kind::Whole);
-    assert!(!Program::parse("b1<<2", 2).unwrap().plain());
+    assert!(NumexprProgram::parse("b1<<2", 2).unwrap().kind() == Kind::Whole);
+    assert_eq!(
+        NumexprProgram::parse("(b1>0)<<1", 2).unwrap().kind(),
+        Kind::Whole
+    );
+    assert!(!NumexprProgram::parse("b1<<2", 2).unwrap().arithmetic_only());
     // Functional bitwise aliases, bit(x, k), and in(x, v1..v16) QA helpers.
     let qa = [Some(21824.0), Some(21832.0), Some(9.0)];
-    let one_qa = |e: &str| {
-        apply(e, &qa, &["qa".into(), "qa2".into(), "scl".into()])
-            .unwrap()
-            .0[0]
-    };
+    let one_qa = |e: &str| run(e, &qa).unwrap().0[0];
     assert_eq!(one_qa("bitand(b1, 24) == 0"), Some(1.0));
     assert_eq!(one_qa("bitand(b2, 24) == 0"), Some(0.0));
     assert_eq!(one_qa("bitor(8, 4)"), Some(12.0));
@@ -174,16 +187,22 @@ fn numexpr_beyond_arithmetic() {
         one_qa("in(b3, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15, 16, 17)"),
         Some(0.0)
     );
-    assert_eq!(Program::parse("bit(b1, 3)", 2).unwrap().kind(), Kind::Bool);
     assert_eq!(
-        Program::parse("in(b1, 3, 8, 9)", 2).unwrap().kind(),
+        NumexprProgram::parse("bit(b1, 3)", 2).unwrap().kind(),
         Kind::Bool
     );
     assert_eq!(
-        Program::parse("bitand(b1, 24)", 2).unwrap().kind(),
+        NumexprProgram::parse("in(b1, 3, 8, 9)", 2).unwrap().kind(),
+        Kind::Bool
+    );
+    assert_eq!(
+        NumexprProgram::parse("bitand(b1, 24)", 2).unwrap().kind(),
         Kind::Whole
     );
-    assert_eq!(Program::parse("bitnot(b1)", 2).unwrap().kind(), Kind::Whole);
+    assert_eq!(
+        NumexprProgram::parse("bitnot(b1)", 2).unwrap().kind(),
+        Kind::Whole
+    );
     // A band with no value is no value through all of it.
     assert_eq!(
         run("where(b1>0,1,0);~(b1>0)", &[None, Some(1.0)])
@@ -193,9 +212,9 @@ fn numexpr_beyond_arithmetic() {
     );
     // Who reads what: plain arithmetic, or more.
     assert!(
-        Program::parse("(b2-b1)/(b2+b1)*sqrt(b1)", 2)
+        NumexprProgram::parse("(b2-b1)/(b2+b1)*sqrt(b1)", 2)
             .unwrap()
-            .plain()
+            .arithmetic_only()
     );
     for e in [
         "b1>1",
@@ -206,9 +225,12 @@ fn numexpr_beyond_arithmetic() {
         "b1&b2",
         "minimum(b1,b2)",
     ] {
-        assert!(!Program::parse(e, 2).unwrap().plain(), "{e}");
+        assert!(
+            !NumexprProgram::parse(e, 2).unwrap().arithmetic_only(),
+            "{e}"
+        );
     }
-    assert_eq!(run("B1+b2", &v).unwrap().1, ["red_b1+nir_b1"]);
+    assert_eq!(run("B1+b2", &v).unwrap().1, ["B1+b2"]);
 }
 
 #[test]
@@ -232,15 +254,39 @@ fn empty_bands_and_bad_input() {
         run("b1/b2;b3/b3", &[None, Some(0.0), Some(0.0)]).unwrap().0,
         [None, Some(0.0)]
     );
-    assert_eq!(
-        run("nir-red", &[Some(1.0)]).unwrap_err(),
-        "Invalid band/asset name 'nir'"
-    );
+    let err = run("nir-red", &[Some(1.0)]).unwrap_err();
+    assert_eq!(err.message(), "Invalid band/asset name 'nir'");
+    assert_eq!(err.span(), Some(0..3));
+    // Spans point into the whole expression, past earlier parts.
+    let err = run("b1; b1 + red", &[Some(1.0)]).unwrap_err();
+    assert_eq!(err.span(), Some(9..12));
+    let err = run("b1; (b1", &[Some(1.0)]).unwrap_err();
+    assert_eq!(*err.kind(), CompileErrorKind::Syntax);
+    assert_eq!(err.span(), Some(7..7));
     assert!(run("b1 +", &[Some(1.0)]).is_err());
     assert!(run("(b1", &[Some(1.0)]).is_err());
     assert!(run("b1 b1", &[Some(1.0)]).is_err());
     assert!(run("where(b1)", &[Some(1.0)]).is_err());
-    assert!(run(";", &[Some(1.0)]).is_err());
+    assert_eq!(
+        *run(";", &[Some(1.0)]).unwrap_err().kind(),
+        CompileErrorKind::Syntax
+    );
+    let many = ["b1"; MAX_RESULTS + 1].join(";");
+    assert!(matches!(
+        run(&many, &[Some(1.0)]).unwrap_err().kind(),
+        CompileErrorKind::LimitExceeded {
+            what: Limit::Results,
+            ..
+        }
+    ));
+    let long = "b1+".repeat(MAX_EXPRESSION_BYTES / 3) + "b1";
+    assert!(matches!(
+        run(&long, &[Some(1.0)]).unwrap_err().kind(),
+        CompileErrorKind::LimitExceeded {
+            what: Limit::SourceBytes,
+            ..
+        }
+    ));
 }
 
 #[test]
@@ -290,15 +336,15 @@ fn logical_not_over_predicates_and_boolean_where() {
     assert_eq!(one_missing("~isinf(b1)"), Some(1.0));
 
     // Non-finite (+/-inf) band evaluated directly via Program::eval.
-    let prog = Program::parse(
+    let prog = parse(
         "~isfinite(b1);~isnan(b1);~isinf(b1);where(~isfinite(b1),0,b1)",
         1,
-    )
-    .unwrap();
-    assert_eq!(prog.eval(0, &[f64::INFINITY]), 1.0);
-    assert_eq!(prog.eval(1, &[f64::INFINITY]), 1.0);
-    assert_eq!(prog.eval(2, &[f64::INFINITY]), 0.0);
-    assert_eq!(prog.eval(3, &[f64::NEG_INFINITY]), 0.0);
+    );
+    let out: Vec<Output<'_>> = prog.outputs().collect();
+    assert_eq!(out[0].eval(&[f64::INFINITY]), 1.0);
+    assert_eq!(out[1].eval(&[f64::INFINITY]), 1.0);
+    assert_eq!(out[2].eval(&[f64::INFINITY]), 0.0);
+    assert_eq!(out[3].eval(&[f64::NEG_INFINITY]), 0.0);
 
     // Predicates and boolean `where` have Kind::Bool.
     for e in [
@@ -311,26 +357,27 @@ fn logical_not_over_predicates_and_boolean_where() {
         "where(b1>0,isfinite(b1),isnan(b2))",
         "~where(b1>0,isfinite(b1),isnan(b2))",
     ] {
-        assert_eq!(Program::parse(e, 2).unwrap().kind(), Kind::Bool, "{e}");
+        assert_eq!(
+            NumexprProgram::parse(e, 2).unwrap().kind(),
+            Kind::Bool,
+            "{e}"
+        );
     }
 }
 
 #[test]
-fn case_insensitive_functions_preserve_sources_and_describe() {
+fn case_insensitive_functions_preserve_sources() {
     let v = [Some(16.0), Some(81.0)];
-    let (out, names) = run("sQrT(B1);MINIMUM(b1, b2);WhErE(B1 < B2, B1, B2)", &v).unwrap();
+    let (out, sources) = run("sQrT(B1);MINIMUM(b1, b2);WhErE(B1 < B2, B1, B2)", &v).unwrap();
     assert_eq!(out, [Some(4.0), Some(16.0), Some(16.0)]);
     assert_eq!(
-        names,
-        [
-            "sQrT(red_b1)",
-            "MINIMUM(red_b1, nir_b1)",
-            "WhErE(red_b1 < nir_b1, red_b1, nir_b1)",
-        ]
+        sources,
+        ["sQrT(B1)", "MINIMUM(b1, b2)", "WhErE(B1 < B2, B1, B2)"]
     );
 
-    let prog = Program::parse("sQrT(B1);MINIMUM(b1, b2)", 2).unwrap();
-    let srcs: Vec<&str> = prog.sources().collect();
+    let prog = parse("sQrT(B1);MINIMUM(b1, b2)", 2);
+    assert_eq!(prog.outputs().len(), 2);
+    let srcs: Vec<&str> = prog.outputs().map(|o| o.source()).collect();
     assert_eq!(srcs, ["sQrT(B1)", "MINIMUM(b1, b2)"]);
     assert_eq!(prog.kind(), Kind::Double);
 
@@ -339,17 +386,21 @@ fn case_insensitive_functions_preserve_sources_and_describe() {
         run("~ISNAN(B1);ISFINITE(b1)", &v).unwrap().0,
         [Some(1.0), Some(1.0)]
     );
-    assert_eq!(Program::parse("~ISNAN(B1)", 2).unwrap().kind(), Kind::Bool);
+    assert_eq!(
+        NumexprProgram::parse("~ISNAN(B1)", 2).unwrap().kind(),
+        Kind::Bool
+    );
 
     // Mixed-case spatial operators are still rejected with the spatial diagnostic.
-    assert!(
-        run("FOCAL_MAX(b1, 2)", &v)
-            .unwrap_err()
-            .contains("spatial operator")
+    let err = run("FOCAL_MAX(b1, 2)", &v).unwrap_err();
+    assert_eq!(
+        *err.kind(),
+        CompileErrorKind::SpatialNotAllowed { op: "focal_max" }
     );
-    assert!(
-        run("Grad(B1)", &v)
-            .unwrap_err()
-            .contains("spatial operator")
+    assert_eq!(err.span(), Some(0..9));
+    assert!(err.message().contains("spatial operator"), "{err}");
+    assert_eq!(
+        *run("Grad(B1)", &v).unwrap_err().kind(),
+        CompileErrorKind::SpatialNotAllowed { op: "grad" }
     );
 }

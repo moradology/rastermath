@@ -26,6 +26,10 @@ conformance = []
 
 [dependencies]
 
+[dev-dependencies]
+# The integration tests replay the declared cross-backend cases (`conformance` feature).
+rastermath = { path = ".", features = ["conformance"] }
+
 [lints.rust]
 missing_docs = "warn"
 missing_debug_implementations = "warn"

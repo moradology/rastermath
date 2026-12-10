@@ -2,37 +2,51 @@
 
 **A band-math expression compiler and chunk-vectorized bytecode VM over `&[f32]` raster planes, with a shared wire-opcode table for GPU shaders.** Written in Rust with zero dependencies. Extracted from [cogzilla](https://github.com/moradology/cogzilla).
 
-Not yet published to crates.io; expect API cleanup before a first release.
+Not yet published to crates.io. The 0.1 API is in place: opaque validated programs, typed errors with spans, and a frozen wire-opcode table.
 
 ## What it does
 
-- **Parser & AST (`ast`)**: parses TiTiler / `numexpr`-style band-math expressions (`(b2 - b1) / (b2 + b1)`, `where(...)`, `in(...)`, math functions, comparisons, bitwise ops).
-- **Bytecode VM (`vm`)**: evaluates compiled `ExprProgram`s per pixel, per row, or across a padded plane (`eval_plane_with_halo`). `NaN` is nodata and propagates through arithmetic; near-zero division yields `NaN`.
-- **Focal ops (`focal`)**: `focal_max`, `focal_min`, `focal_mean`, `focal_std`, `dx`, `dy`, and `grad` (3×3 Sobel) with `O(1)` per-pixel sliding windows. Focal programs report `ExprProgram::halo_pixels` so callers know how much border padding to supply.
-- **Point evaluator (`point`)**: `f64` evaluator (`point::Program`) supporting `;`-separated multi-part expressions.
-- **GPU wire IR (`vm::ir`)**: `Op::wire_opcode()` assigns stable, append-only `u32` opcodes for GPU-supported instructions (`GPU_MAX_BANDS = 8`, `GPU_MAX_OPS = 256`), and `WGSL_SWITCH_CASES` emits the matching WGSL dispatch table.
+- **Compiler (`Program`)**: parses TiTiler / `numexpr`-style band-math expressions (`(b2 - b1) / (b2 + b1)`, `where(...)`, `in(...)`, math functions, comparisons, bitwise ops) into a validated `Program`: either a `PointwiseProgram` or, when focal or gradient operators appear, a `SpatialProgram`. Limits are exact (`CompileOptions`) and failures are a `CompileError` with a `CompileErrorKind` and a byte span.
+- **Bytecode VM**: evaluates a `PointwiseProgram` per pixel (`eval`, `eval_by_band_number`), per row (`eval_row` with a reusable `RowScratch`), or any `Program` over a padded plane (`eval_plane`, which checks every size and returns `EvalError` rather than panicking). `NaN` is nodata and propagates through arithmetic; near-zero division yields `NaN`. `Program::nan_strict` tells you whether nodata can be pre-masked.
+- **Spatial ops (`SpatialOp`)**: windows (`focal_max`, `focal_min`, `focal_mean`, `focal_std`; `WindowStat` over a `Radius` of 1–32) and 3×3 Sobel gradients (`dx`, `dy`, `grad`), with `O(1)` per-pixel sliding windows. `Program::halo` says how much border padding to supply.
+- **numexpr evaluator (`NumexprProgram`)**: a strict `f64` evaluator for `;`-separated multi-output expressions, with numexpr's result typing (`numexpr::Kind`).
+- **GPU wire IR (`wire`)**: `Op::wire_opcode()` assigns stable `u32` opcodes for GPU-supported instructions (`wire::GPU_MAX_BANDS = 8`, `wire::GPU_MAX_OPS = 256`), `wire::OPCODES` lists them, and `wire::WGSL_SWITCH_CASES` emits the matching WGSL dispatch table. `PointwiseProgram::check_gpu` says whether a program fits.
 
 ## Example
 
 ```rust
-use rastermath::ExprProgram;
+use rastermath::{Program, PointwiseProgram};
 
-let prog = ExprProgram::compile("(b2 - b1) / (b2 + b1)").unwrap();
+let ndvi = PointwiseProgram::compile("(b2 - b1) / (b2 + b1)").unwrap();
+assert!((ndvi.eval_by_band_number(&[0.1, 0.5]) - 2.0 / 3.0).abs() < 1e-6);
 
-let ndvi = prog.eval_by_band(&[0.1, 0.5]);
-assert!((ndvi - 2.0 / 3.0).abs() < 1e-6);
-
+// Planes go in `bands()` slot order (here b2, then b1).
 let red = [0.1f32, 0.2, f32::NAN, 0.4];
 let nir = [0.5f32, 0.6, 0.7, 0.8];
-let planes: Vec<&[f32]> = prog
-    .used_bands
+let planes: Vec<&[f32]> = ndvi
+    .bands()
     .iter()
-    .map(|&b| if b == 1 { &red[..] } else { &nir[..] })
+    .map(|b| if b.number() == 1 { &red[..] } else { &nir[..] })
     .collect();
 let mut out = [0.0f32; 4];
-prog.eval_plane_with_halo(&planes, 2, 2, &mut out);
+ndvi.eval_plane(&planes, 2, 2, &mut out).unwrap();
 assert!(out[2].is_nan());
+
+// Spatial programs need a border of `halo()` pixels on every side.
+let smooth = Program::compile("focal_mean(b1, 1)").unwrap();
+assert_eq!(smooth.halo(), 1);
+let padded = [1.0f32; 16]; // 4x4 in, 2x2 out
+smooth.eval_plane(&[&padded], 4, 4, &mut out).unwrap();
+assert_eq!(out, [1.0; 4]);
+
+// Errors are structured and point into the source.
+let err = Program::compile("b1 + nir").unwrap_err();
+assert_eq!(err.span(), Some(5..8));
 ```
+
+## Wire-opcode stability
+
+Wire opcodes are **frozen across all 0.x releases**: a `(name, opcode)` pair is never changed, reused or removed, and new opcodes are only appended, with a bump of `wire::VERSION` so a GPU backend can refuse a table newer than it knows. `tests/wire_golden.rs` pins every pair against a checked-in list.
 
 ## What this is not
 
@@ -43,18 +57,19 @@ Not a general-purpose scripting language or scalar expression evaluator (use `ev
 - **x86_64 / aarch64:** there are no hand-written AVX2 or NEON intrinsics. The row evaluator works on fixed-width `[f32; N]` chunks that LLVM auto-vectorizes. There is **no runtime feature detection**: by default x86_64 builds target SSE2, and you get AVX2 only by compiling for it (`RUSTFLAGS="-C target-cpu=native"` or `-C target-feature=+avx2,+fma`). NEON is part of the aarch64 baseline, so it is used by default there.
 - **wasm32:** explicit `simd128` kernels (log, exp, trig, `atan2`, `pow`, …) are compiled only when the target feature is enabled at build time: `RUSTFLAGS="-C target-feature=+simd128"`. Without it, the scalar fallbacks are used.
 - **`force-scalar` feature:** disables every explicit SIMD kernel so the portable scalar paths can be tested (and run under Miri).
+- **`conformance` feature:** exposes `rastermath::conformance` (the declared cross-backend cases and parser probes) for differential tests and the fuzz targets. It is not part of the evaluation API.
 
 CI runs the test suite on `x86_64` and `aarch64` (`ubuntu-24.04-arm`), under Miri with `force-scalar`, and on `wasm32-wasip1` under `wasmtime` both with and without `simd128`. It also checks the MSRV (1.88) and `wasm32-unknown-unknown`.
 
 ## Robustness
 
-Parsing is bounded: at most `ast::MAX_EXPR_TOKENS` tokens, `ast::MAX_AST_NODES` nodes, and a tree height of `ast::MAX_AST_DEPTH`, so oversized or degenerate input (for example, a million-term `a+a+…` chain) returns an error instead of overflowing the stack. Bytecode built outside the compiler should go through `ExprProgram::try_from_pointwise_ops` or `ExprProgram::validate`. `focal::try_eval_spatial_op` checks dimensions with checked arithmetic.
+Parsing is bounded in tokens, tree nodes and tree height, so oversized or degenerate input (for example, a million-term `a+a+…` chain) returns `CompileErrorKind::LimitExceeded` instead of overflowing the stack. Programs have private fields and are validated once on construction; hand-built bytecode enters only through `PointwiseProgram::from_ops`, which rejects stack underflow and overflow, dangling band slots and duplicate bands. Operand counts and `%` divisors are typed (`wire::Arity`, `wire::Pow2`), so an `Op` cannot carry a nonsense immediate. `Program::eval_plane` and `SpatialOp::eval` check dimensions with checked arithmetic.
 
 ## Fuzzing
 
 `fuzz/` is a [`cargo-fuzz`](https://github.com/rust-fuzz/cargo-fuzz) crate with two targets:
 
-- `expr_frontends`: arbitrary strings, long flat chains and deep nesting through the parser (both dialects), the VM compiler and the point evaluator. It checks that nothing panics or overflows the stack, that node and depth limits hold, that compiled bytecode validates, and that the front ends agree on equivalent expressions.
+- `expr_frontends`: arbitrary strings, long flat chains and deep nesting through the parser (both dialects), the VM compiler and the numexpr evaluator. It checks that nothing panics or overflows the stack, that node and depth limits hold, that error spans lie within the source, that point-wise bytecode round-trips through `PointwiseProgram::from_ops`, and that the front ends agree on equivalent expressions.
 - `row_parity`: the scalar evaluator against `eval_row` at widths 1–9 (plus 16 and 64) over arbitrary `f32` bit patterns. Results must match bit-for-bit, except where a documented tolerance applies (`atan2` and wasm `simd128` kernels).
 
 ```sh

@@ -1,6 +1,6 @@
 use super::{PILOT_EXPR_CASES, PilotCase};
-use crate::point::Program;
-use crate::vm::ExprProgram;
+use crate::numexpr::NumexprProgram;
+use crate::vm::{PointwiseProgram, RowScratch};
 
 /// Tile tolerance: the fast row `atan2` kernels are a few ulps from libm.
 const TILE_REL: f64 = 4e-6;
@@ -26,11 +26,12 @@ fn expr_pilot_declared_cases() {
             op.name
         );
         let expr = op.call(op.name);
-        let point = Program::parse(&expr, op.arity);
+        let point = NumexprProgram::parse(&expr, op.arity);
         assert_eq!(point.is_ok(), op.supports_point, "point dialect: {expr}");
         if let Ok(point) = point {
+            let output = point.outputs().next().unwrap();
             for case in op.cases {
-                let got = point.eval(0, case.args);
+                let got = output.eval(case.args);
                 assert!(
                     PilotCase::matches(got, case.point, 1e-15),
                     "point {expr} {:?}: {got} != {}",
@@ -43,11 +44,11 @@ fn expr_pilot_declared_cases() {
             let expr = op.call(spelling);
             if spelling != op.name {
                 assert!(
-                    Program::parse(&expr, op.arity).is_err(),
+                    NumexprProgram::parse(&expr, op.arity).is_err(),
                     "tile-only alias: {expr}"
                 );
             }
-            let prog = ExprProgram::compile(&expr).unwrap();
+            let prog = PointwiseProgram::compile(&expr).unwrap();
             let check = |got: f32, case: &PilotCase, path: &str| {
                 assert!(
                     PilotCase::matches(got.into(), case.tile.into(), TILE_REL),
@@ -57,21 +58,21 @@ fn expr_pilot_declared_cases() {
                 );
             };
             let slot_args = |case: &PilotCase| -> Vec<f32> {
-                prog.used_bands
+                prog.bands()
                     .iter()
-                    .map(|&b| case.args[usize::from(b) - 1] as f32)
+                    .map(|b| case.args[b.index0()] as f32)
                     .collect()
             };
             for case in op.cases {
                 check(prog.eval(&slot_args(case)), case, "scalar");
                 let rows: Vec<[f32; 5]> = slot_args(case).into_iter().map(|v| [v; 5]).collect();
                 let mut out = [0.0f32; 5];
-                prog.eval_row(&rows, &mut out);
+                prog.eval_row(&rows, &mut RowScratch::new(), &mut out);
                 for got in out {
                     check(got, case, "row");
                 }
             }
-            let mut rows = vec![[0.0f32; ALL]; prog.used_bands.len()];
+            let mut rows = vec![[0.0f32; ALL]; prog.bands().len()];
             for lane in 0..ALL {
                 for (slot, v) in slot_args(&op.cases[lane % op.cases.len()])
                     .into_iter()
@@ -81,7 +82,7 @@ fn expr_pilot_declared_cases() {
                 }
             }
             let mut out = [0.0f32; ALL];
-            prog.eval_row(&rows, &mut out);
+            prog.eval_row(&rows, &mut RowScratch::new(), &mut out);
             for (lane, got) in out.into_iter().enumerate() {
                 check(got, &op.cases[lane % op.cases.len()], "interleaved row");
             }

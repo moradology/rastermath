@@ -1,15 +1,40 @@
 use super::*;
 
+/// A window statistic at any radius (including `0` and past `Radius::MAX`), through the
+/// unchecked kernel.
+fn focal(
+    stat: WindowStat,
+    src: &[f32],
+    out_w: usize,
+    out_h: usize,
+    radius: usize,
+    out: &mut [f32],
+) {
+    window(stat, radius, src, out_w, out_h, out);
+}
+
+/// A gradient through the checked public entry point.
+fn sobel(g: Gradient, src: &[f32], out_w: usize, out_h: usize, out: &mut [f32]) {
+    SpatialOp::Gradient(g).eval(src, out_w, out_h, out).unwrap();
+}
+
+fn win(stat: WindowStat, r: u8) -> SpatialOp {
+    SpatialOp::Window {
+        stat,
+        radius: Radius::new(r).unwrap(),
+    }
+}
+
 #[test]
 fn sobel_differences_opposing_large_taps_before_adding() {
     let h = 2.0_f32.powi(54);
     for (op, patch) in [
-        (SpatialOp::Dx, [h, 0.0, h, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]),
-        (SpatialOp::Dy, [h, 0.0, 0.0, 0.0, 0.0, 0.0, h, 1.0, 0.0]),
-        (SpatialOp::Grad, [h, 0.0, h, 0.0, 0.0, 1.0, h, 0.0, h]),
+        (Gradient::Dx, [h, 0.0, h, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]),
+        (Gradient::Dy, [h, 0.0, 0.0, 0.0, 0.0, 0.0, h, 1.0, 0.0]),
+        (Gradient::Magnitude, [h, 0.0, h, 0.0, 0.0, 1.0, h, 0.0, h]),
     ] {
         let mut out = [0.0];
-        eval_spatial_op(op, &patch, 1, 1, 1, &mut out);
+        sobel(op, &patch, 1, 1, &mut out);
         assert_eq!(out, [0.25]);
     }
 }
@@ -21,7 +46,7 @@ fn focal_scratch_releases_oversized_buffers_after_wide_eval_1686() {
     let radius = 32;
     let src = vec![1.0f32; (out_w + 2 * radius) * (out_h + 2 * radius)];
     let mut out = vec![0.0f32; out_w * out_h];
-    eval_spatial_op(SpatialOp::FocalStd, &src, out_w, out_h, radius, &mut out);
+    focal(WindowStat::Std, &src, out_w, out_h, radius, &mut out);
     let retained_after_wide = FOCAL_SCRATCH.with(|cell| cell.borrow().retained_bytes());
     assert!(
         retained_after_wide <= MAX_FOCAL_SCRATCH_BYTES,
@@ -34,14 +59,7 @@ fn focal_scratch_releases_oversized_buffers_after_wide_eval_1686() {
     let tile_h = 64;
     let tile_src = vec![2.0f32; (tile_w + 2) * (tile_h + 2)];
     let mut tile_out = vec![0.0f32; tile_w * tile_h];
-    eval_spatial_op(
-        SpatialOp::FocalStd,
-        &tile_src,
-        tile_w,
-        tile_h,
-        1,
-        &mut tile_out,
-    );
+    focal(WindowStat::Std, &tile_src, tile_w, tile_h, 1, &mut tile_out);
     let retained_after_tile = FOCAL_SCRATCH.with(|cell| cell.borrow().retained_bytes());
     assert!(retained_after_tile > 0 && retained_after_tile <= MAX_FOCAL_SCRATCH_BYTES);
 }
@@ -66,7 +84,7 @@ impl Rng {
 }
 
 fn naive_focal_2d(
-    op: SpatialOp,
+    op: WindowStat,
     src: &[f32],
     out_w: usize,
     out_h: usize,
@@ -85,21 +103,21 @@ fn naive_focal_2d(
                 }
             }
             out[py * out_w + px] = match op {
-                SpatialOp::FocalMax => {
+                WindowStat::Max => {
                     let mut acc = f32::NAN;
                     for v in vals {
                         acc = acc.max(v);
                     }
                     acc
                 }
-                SpatialOp::FocalMin => {
+                WindowStat::Min => {
                     let mut acc = f32::NAN;
                     for v in vals {
                         acc = acc.min(v);
                     }
                     acc
                 }
-                SpatialOp::FocalMean => {
+                WindowStat::Mean => {
                     let mut sum = 0.0f64;
                     let mut cnt = 0u32;
                     for v in vals {
@@ -114,7 +132,7 @@ fn naive_focal_2d(
                         (sum / cnt as f64) as f32
                     }
                 }
-                SpatialOp::FocalStd => {
+                WindowStat::Std => {
                     let finite: Vec<f64> = vals
                         .into_iter()
                         .filter(|v| v.is_finite())
@@ -137,7 +155,6 @@ fn naive_focal_2d(
                         var.sqrt() as f32
                     }
                 }
-                _ => unreachable!(),
             };
         }
     }
@@ -162,32 +179,45 @@ fn assert_planes_close(got: &[f32], want: &[f32], tol: f32, ctx: &str) {
 }
 
 #[test]
-fn spatial_op_names_are_canonical() {
-    assert_eq!(SpatialOp::FocalMax.name(), "focal_max");
-    assert_eq!(SpatialOp::FocalMin.name(), "focal_min");
-    assert_eq!(SpatialOp::FocalMean.name(), "focal_mean");
-    assert_eq!(SpatialOp::FocalStd.name(), "focal_std");
-    assert_eq!(SpatialOp::Dx.name(), "dx");
-    assert_eq!(SpatialOp::Dy.name(), "dy");
-    assert_eq!(SpatialOp::Grad.name(), "grad");
+fn spatial_op_names_and_halos_are_canonical() {
+    assert_eq!(win(WindowStat::Max, 3).name(), "focal_max");
+    assert_eq!(win(WindowStat::Min, 3).name(), "focal_min");
+    assert_eq!(win(WindowStat::Mean, 3).name(), "focal_mean");
+    assert_eq!(win(WindowStat::Std, 3).name(), "focal_std");
+    assert_eq!(SpatialOp::Gradient(Gradient::Dx).name(), "dx");
+    assert_eq!(SpatialOp::Gradient(Gradient::Dy).name(), "dy");
+    assert_eq!(SpatialOp::Gradient(Gradient::Magnitude).name(), "grad");
+    assert_eq!(win(WindowStat::Std, 3).halo(), 3);
+    assert_eq!(SpatialOp::Gradient(Gradient::Dx).halo(), 1);
+}
+
+#[test]
+fn radius_is_one_through_thirty_two() {
+    assert!(Radius::new(0).is_none());
+    assert_eq!(Radius::new(1).map(Radius::get), Some(1));
+    assert_eq!(Radius::new(32).map(Radius::get), Some(32));
+    assert!(Radius::new(33).is_none());
+}
+
+fn all_ops() -> [SpatialOp; 7] {
+    [
+        win(WindowStat::Max, 1),
+        win(WindowStat::Min, 2),
+        win(WindowStat::Mean, 1),
+        win(WindowStat::Std, 3),
+        SpatialOp::Gradient(Gradient::Dx),
+        SpatialOp::Gradient(Gradient::Dy),
+        SpatialOp::Gradient(Gradient::Magnitude),
+    ]
 }
 
 #[test]
 fn zero_output_dimensions_are_noop_for_all_ops() {
-    let all_ops = [
-        SpatialOp::FocalMax,
-        SpatialOp::FocalMin,
-        SpatialOp::FocalMean,
-        SpatialOp::FocalStd,
-        SpatialOp::Dx,
-        SpatialOp::Dy,
-        SpatialOp::Grad,
-    ];
-    for op in all_ops {
+    for op in all_ops() {
         let mut empty: [f32; 0] = [];
-        eval_spatial_op(op, &[], 0, 0, 1, &mut empty);
-        eval_spatial_op(op, &[], 0, 5, 1, &mut empty);
-        eval_spatial_op(op, &[], 5, 0, 1, &mut empty);
+        op.eval(&[], 0, 0, &mut empty).unwrap();
+        op.eval(&[], 0, 5, &mut empty).unwrap();
+        op.eval(&[], 5, 0, &mut empty).unwrap();
     }
 }
 
@@ -195,10 +225,10 @@ fn zero_output_dimensions_are_noop_for_all_ops() {
 fn gil_werman_matches_naive_across_radii_and_block_boundaries() {
     let mut rng = Rng(0xC062_111A);
     let ops = [
-        SpatialOp::FocalMax,
-        SpatialOp::FocalMin,
-        SpatialOp::FocalMean,
-        SpatialOp::FocalStd,
+        WindowStat::Max,
+        WindowStat::Min,
+        WindowStat::Mean,
+        WindowStat::Std,
     ];
     // Exercise out_w / out_h smaller than, equal to, and spanning multiple k = 2*r + 1 blocks.
     let cases: &[(usize, usize, usize)] = &[
@@ -226,12 +256,11 @@ fn gil_werman_matches_naive_across_radii_and_block_boundaries() {
 
         for &op in &ops {
             let mut got = vec![f32::NAN; out_w * out_h];
-            eval_spatial_op(op, &src, out_w, out_h, radius, &mut got);
+            focal(op, &src, out_w, out_h, radius, &mut got);
             let want = naive_focal_2d(op, &src, out_w, out_h, radius);
             let tol = match op {
-                SpatialOp::FocalMax | SpatialOp::FocalMin => 0.0,
-                SpatialOp::FocalMean | SpatialOp::FocalStd => 1e-4,
-                _ => unreachable!(),
+                WindowStat::Max | WindowStat::Min => 0.0,
+                WindowStat::Mean | WindowStat::Std => 1e-4,
             };
             assert_planes_close(
                 &got,
@@ -276,16 +305,16 @@ fn focal_nan_and_non_finite_handling_matches_naive() {
     src[8 * rw + 10] = 7.25;
 
     for op in [
-        SpatialOp::FocalMax,
-        SpatialOp::FocalMin,
-        SpatialOp::FocalMean,
-        SpatialOp::FocalStd,
+        WindowStat::Max,
+        WindowStat::Min,
+        WindowStat::Mean,
+        WindowStat::Std,
     ] {
         let mut got = vec![0.0f32; out_w * out_h];
-        eval_spatial_op(op, &src, out_w, out_h, radius, &mut got);
+        focal(op, &src, out_w, out_h, radius, &mut got);
         let want = naive_focal_2d(op, &src, out_w, out_h, radius);
         let tol = match op {
-            SpatialOp::FocalMax | SpatialOp::FocalMin => 0.0,
+            WindowStat::Max | WindowStat::Min => 0.0,
             _ => 1e-4,
         };
         assert_planes_close(&got, &want, tol, &format!("nan_nonfinite {:?}", op));
@@ -298,7 +327,7 @@ fn focal_nan_and_non_finite_handling_matches_naive() {
         // Center of single-finite window: max/min/mean == 7.25, std == 0.0.
         let single = got[6 * out_w + 8];
         match op {
-            SpatialOp::FocalStd => assert_eq!(single, 0.0),
+            WindowStat::Std => assert_eq!(single, 0.0),
             _ => assert_eq!(single, 7.25),
         }
     }
@@ -314,7 +343,7 @@ fn focal_std_avoids_catastrophic_cancellation_on_large_offsets() {
     for &val in &[10_000.0f32, 1_000_000.0, -50_000.0] {
         let src = vec![val; rw * rh];
         let mut out = vec![f32::NAN; out_w * out_h];
-        eval_spatial_op(SpatialOp::FocalStd, &src, out_w, out_h, radius, &mut out);
+        focal(WindowStat::Std, &src, out_w, out_h, radius, &mut out);
         for (i, &v) in out.iter().enumerate() {
             assert_eq!(v, 0.0, "constant {val} at idx {i} should yield exact 0.0");
         }
@@ -328,8 +357,8 @@ fn focal_std_avoids_catastrophic_cancellation_on_large_offsets() {
         }
     }
     let mut got = vec![0.0f32; out_w * out_h];
-    eval_spatial_op(SpatialOp::FocalStd, &src, out_w, out_h, radius, &mut got);
-    let want = naive_focal_2d(SpatialOp::FocalStd, &src, out_w, out_h, radius);
+    focal(WindowStat::Std, &src, out_w, out_h, radius, &mut got);
+    let want = naive_focal_2d(WindowStat::Std, &src, out_w, out_h, radius);
     assert_planes_close(&got, &want, 1e-5, "high_offset_std");
 }
 
@@ -349,9 +378,9 @@ fn sobel_dx_dy_grad_exact_on_linear_ramp() {
     let mut dx = vec![0.0f32; out_w * out_h];
     let mut dy = vec![0.0f32; out_w * out_h];
     let mut grad = vec![0.0f32; out_w * out_h];
-    eval_spatial_op(SpatialOp::Dx, &src, out_w, out_h, 1, &mut dx);
-    eval_spatial_op(SpatialOp::Dy, &src, out_w, out_h, 1, &mut dy);
-    eval_spatial_op(SpatialOp::Grad, &src, out_w, out_h, 1, &mut grad);
+    sobel(Gradient::Dx, &src, out_w, out_h, &mut dx);
+    sobel(Gradient::Dy, &src, out_w, out_h, &mut dy);
+    sobel(Gradient::Magnitude, &src, out_w, out_h, &mut grad);
 
     let expected_grad = ((a as f64).hypot(b as f64)) as f32;
     for i in 0..out_w * out_h {
@@ -384,9 +413,9 @@ fn sobel_nan_propagation_respects_stencil_weights() {
         let mut dx = [0.0f32];
         let mut dy = [0.0f32];
         let mut grad = [0.0f32];
-        eval_spatial_op(SpatialOp::Dx, &src, 1, 1, 1, &mut dx);
-        eval_spatial_op(SpatialOp::Dy, &src, 1, 1, 1, &mut dy);
-        eval_spatial_op(SpatialOp::Grad, &src, 1, 1, 1, &mut grad);
+        sobel(Gradient::Dx, &src, 1, 1, &mut dx);
+        sobel(Gradient::Dy, &src, 1, 1, &mut dy);
+        sobel(Gradient::Magnitude, &src, 1, 1, &mut grad);
 
         // Center (pos 4) is checked explicitly for all three ops.
         // Dx ignores N (pos 1) and S (pos 7); Dy ignores W (pos 3) and E (pos 5).
@@ -417,20 +446,16 @@ fn focal_scratch_reuse_across_varying_sizes_has_no_stale_state() {
         let rw = out_w + 2 * radius;
         let rh = out_h + 2 * radius;
         let src = vec![val; rw * rh];
-        for op in [
-            SpatialOp::FocalMax,
-            SpatialOp::FocalMin,
-            SpatialOp::FocalMean,
-        ] {
+        for op in [WindowStat::Max, WindowStat::Min, WindowStat::Mean] {
             let mut out = vec![f32::NAN; out_w * out_h];
-            eval_spatial_op(op, &src, out_w, out_h, radius, &mut out);
+            focal(op, &src, out_w, out_h, radius, &mut out);
             assert!(
                 out.iter().all(|&v| v == val),
                 "{op:?} stale scratch for {out_w}x{out_h}"
             );
         }
         let mut out = vec![f32::NAN; out_w * out_h];
-        eval_spatial_op(SpatialOp::FocalStd, &src, out_w, out_h, radius, &mut out);
+        focal(WindowStat::Std, &src, out_w, out_h, radius, &mut out);
         assert!(
             out.iter().all(|&v| v == 0.0),
             "FocalStd stale scratch for {out_w}x{out_h}"
@@ -439,68 +464,43 @@ fn focal_scratch_reuse_across_varying_sizes_has_no_stale_state() {
 }
 
 #[test]
-fn gradient_with_non_unit_radius_is_a_runtime_error() {
-    let src = [0.0f32; 25];
-    let mut out = [0.0f32; 1];
-    for op in [SpatialOp::Dx, SpatialOp::Dy, SpatialOp::Grad] {
-        for radius in [0, 2] {
-            let err = try_eval_spatial_op(op, &src, 1, 1, radius, &mut out).unwrap_err();
-            assert!(err.contains("radius 1"), "{err}");
-        }
-        try_eval_spatial_op(op, &src[..9], 1, 1, 1, &mut out).unwrap();
-    }
-}
-
-#[test]
-#[should_panic(expected = "requires radius 1")]
-fn eval_spatial_op_panics_on_gradient_radius_in_release_too() {
-    let src = [0.0f32; 25];
-    let mut out = [0.0f32; 1];
-    eval_spatial_op(SpatialOp::Grad, &src, 1, 1, 2, &mut out);
-}
-
-#[test]
 fn overflowing_dimensions_are_rejected() {
     let mut out = [0.0f32; 4];
-    for op in [SpatialOp::FocalMax, SpatialOp::FocalMean, SpatialOp::Dx] {
-        for (w, h, r) in [
-            (usize::MAX, 1, 1),
-            (1, usize::MAX, 1),
-            (usize::MAX / 2, 3, 1),
-            (1 << (usize::BITS / 2), 1 << (usize::BITS / 2), 1),
+    for op in all_ops() {
+        for (w, h) in [
+            (usize::MAX, 1),
+            (1, usize::MAX),
+            (usize::MAX / 2, 3),
+            (1 << (usize::BITS / 2), 1 << (usize::BITS / 2)),
         ] {
-            let err = try_eval_spatial_op(op, &[], w, h, r, &mut out).unwrap_err();
-            assert!(err.contains("overflow"), "{op:?} {w}x{h}: {err}");
+            let err = op.eval(&[], w, h, &mut out).unwrap_err();
+            assert_eq!(err, EvalError::DimensionOverflow, "{op:?} {w}x{h}");
         }
     }
-    let err =
-        try_eval_spatial_op(SpatialOp::FocalMax, &[], 1, 1, usize::MAX, &mut out).unwrap_err();
-    assert!(err.contains("overflow"), "{err}");
 }
 
 #[test]
 fn short_buffers_are_rejected() {
+    let op = win(WindowStat::Max, 1);
     let src = [1.0f32; 15];
     let mut out = [0.0f32; 4];
     // 2x2 output with radius 1 needs a 4x4 = 16 sample input.
-    let err = try_eval_spatial_op(SpatialOp::FocalMax, &src, 2, 2, 1, &mut out).unwrap_err();
-    assert!(err.contains("input"), "{err}");
+    let err = op.eval(&src, 2, 2, &mut out).unwrap_err();
+    assert_eq!(
+        err,
+        EvalError::BufferLen {
+            needed: 16,
+            got: 15
+        }
+    );
     let src = [1.0f32; 16];
-    let err = try_eval_spatial_op(SpatialOp::FocalMax, &src, 2, 2, 1, &mut out[..3]).unwrap_err();
-    assert!(err.contains("output"), "{err}");
-    try_eval_spatial_op(SpatialOp::FocalMax, &src, 2, 2, 1, &mut out).unwrap();
+    let err = op.eval(&src, 2, 2, &mut out[..3]).unwrap_err();
+    assert_eq!(err, EvalError::BufferLen { needed: 4, got: 3 });
+    op.eval(&src, 2, 2, &mut out).unwrap();
     assert_eq!(out, [1.0; 4]);
-}
-
-#[cfg(target_pointer_width = "64")]
-#[test]
-fn mean_std_reject_windows_whose_sample_count_overflows_u32() {
-    let mut out = [0.0f32; 1];
-    for op in [SpatialOp::FocalMean, SpatialOp::FocalStd] {
-        let err = try_eval_spatial_op(op, &[], 1, 1, 32_768, &mut out).unwrap_err();
-        assert!(err.contains("32-bit count"), "{err}");
-        // Radius 32767 passes this check and falls through to the input-length check.
-        let err = try_eval_spatial_op(op, &[], 1, 1, 32_767, &mut out).unwrap_err();
-        assert!(err.contains("input has"), "{err}");
-    }
+    // Gradients always need a one-pixel border.
+    let err = SpatialOp::Gradient(Gradient::Dx)
+        .eval(&[0.0; 8], 1, 1, &mut out)
+        .unwrap_err();
+    assert_eq!(err, EvalError::BufferLen { needed: 9, got: 8 });
 }

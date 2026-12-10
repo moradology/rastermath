@@ -1,100 +1,122 @@
 use super::*;
+use crate::wire::Arity;
+
+fn band_numbers(bands: &[Band]) -> Vec<u16> {
+    bands.iter().map(|b| b.number()).collect()
+}
+
+fn mk_bands(numbers: &[u16]) -> Vec<Band> {
+    numbers.iter().map(|&n| Band::new(n).unwrap()).collect()
+}
+
+fn spatial(src: &str) -> SpatialProgram {
+    match Program::compile(src).unwrap() {
+        Program::Spatial(s) => s,
+        Program::Pointwise(_) => panic!("{src} compiled point-wise"),
+    }
+}
+
+fn has_where(prog: &Program) -> bool {
+    prog.any_op(|op| *op == Op::Where)
+}
 
 #[test]
 fn exp_and_pow_rows_preserve_finite_exponent_extremes() {
     let mut out = [0.0; 4];
     let x = [88.5_f32, -90.0, 0.0, 1.0];
-    ExprProgram::compile("exp(b1)")
+    PointwiseProgram::compile("exp(b1)")
         .unwrap()
-        .eval_row(&[x], &mut out);
+        .eval_row(&[x], &mut RowScratch::new(), &mut out);
     assert_eq!(out, x.map(f32::exp));
     let y = [127.5_f32, -127.0, 0.0, 1.0];
-    ExprProgram::compile("b1^b2")
-        .unwrap()
-        .eval_row(&[[2.0; 4], y], &mut out);
+    PointwiseProgram::compile("b1^b2").unwrap().eval_row(
+        &[[2.0; 4], y],
+        &mut RowScratch::new(),
+        &mut out,
+    );
     assert_eq!(out, y.map(|v| 2.0_f32.powf(v)));
 }
 
 #[test]
 fn wide_scalar_preserves_all_uint32_bits() {
-    let low_bit = ExprProgram::compile("bit(b1,0)").unwrap();
+    let low_bit = PointwiseProgram::compile("bit(b1,0)").unwrap();
     assert_eq!(low_bit.eval_f64(&[f64::from(u32::MAX)]), 1.0);
     assert!(low_bit.eval_f64(&[f64::from(u32::MAX) + 1.0]).is_nan());
-    let bitand_low = ExprProgram::compile("bitand(b1,1)").unwrap();
+    let bitand_low = PointwiseProgram::compile("bitand(b1,1)").unwrap();
     assert_eq!(bitand_low.eval_f64(&[f64::from(u32::MAX)]), 1.0);
 }
 
 #[test]
 fn integer_powers_preserve_subnormals_and_negative_zero() {
     let large = 2.0_f32.powi(65);
-    let inv_square = ExprProgram::compile("b1^(-2)").unwrap();
+    let inv_square = PointwiseProgram::compile("b1^(-2)").unwrap();
     assert_eq!(inv_square.eval(&[large]), f32::from_bits(1 << 19)); // 2^-130
-    let angle = ExprProgram::compile("atan2(b1^3,-1)").unwrap();
+    let angle = PointwiseProgram::compile("atan2(b1^3,-1)").unwrap();
     assert_eq!(eval_pow_f32(-0.0, 3.0).to_bits(), (-0.0_f32).to_bits());
     assert!((angle.eval(&[-0.0]) + std::f32::consts::PI).abs() < 3e-7);
 }
 
 #[test]
 fn median_midpoint_handles_large_bands_in_scalar_and_row() {
-    let median = ExprProgram::compile("median(b1,b2)").unwrap();
+    let median = PointwiseProgram::compile("median(b1,b2)").unwrap();
     assert_eq!(median.eval(&[2e38; 2]), 2e38);
     let mut out = [0.0; 4];
-    median.eval_row(&[[2e38; 4]; 2], &mut out);
+    median.eval_row(&[[2e38; 4]; 2], &mut RowScratch::new(), &mut out);
     assert_eq!(out, [2e38; 4]);
 }
 
 #[test]
 fn compiles_and_evaluates_titiler_expressions() {
-    let prog = ExprProgram::compile("(b4 - b3) / (b4 + b3)").unwrap();
-    assert_eq!(prog.used_bands, vec![4, 3]);
+    let prog = PointwiseProgram::compile("(b4 - b3) / (b4 + b3)").unwrap();
+    assert_eq!(band_numbers(prog.bands()), [4, 3]);
     let v = prog.eval(&[0.6, 0.2]);
     assert!((v - 0.5).abs() < 1e-6);
 
-    let evi = ExprProgram::compile("2.5 * (b4 - b3) / (b4 + 6 * b3 - 7.5 * b1 + 1)").unwrap();
-    assert_eq!(evi.used_bands, vec![4, 3, 1]);
+    let evi = PointwiseProgram::compile("2.5 * (b4 - b3) / (b4 + 6 * b3 - 7.5 * b1 + 1)").unwrap();
+    assert_eq!(band_numbers(evi.bands()), [4, 3, 1]);
     let ev = evi.eval(&[0.5, 0.1, 0.05]);
     let expected = 2.5 * (0.5 - 0.1) / (0.5 + 0.6 - 0.375 + 1.0);
     assert!((ev - expected).abs() < 1e-5);
 
-    let db = ExprProgram::compile("10 * log10(b1)").unwrap();
+    let db = PointwiseProgram::compile("10 * log10(b1)").unwrap();
     assert!((db.eval(&[0.01]) - (-20.0)).abs() < 1e-4);
 }
 
 #[test]
 fn expr_vm_safety_precedence_and_nan_propagation() {
     // -b1^2 must be -(b1^2) = -9, not (-3)^2 = +9; 2^-3 must be 0.125
-    let p = ExprProgram::compile("-b1^2").unwrap();
+    let p = PointwiseProgram::compile("-b1^2").unwrap();
     assert!((p.eval(&[3.0]) - (-9.0)).abs() < 1e-6);
-    let p2 = ExprProgram::compile("2^-3").unwrap();
+    let p2 = PointwiseProgram::compile("2^-3").unwrap();
     assert!((p2.eval(&[]) - 0.125).abs() < 1e-6);
 
     // clip with inverted bounds (lo > hi) must not panic
-    let pc = ExprProgram::compile("clip(b1, 10, 5)").unwrap();
+    let pc = PointwiseProgram::compile("clip(b1, 10, 5)").unwrap();
     assert!((pc.eval(&[7.0]) - 7.0).abs() < 1e-6);
     assert!((pc.eval(&[2.0]) - 5.0).abs() < 1e-6);
 
     // Comparisons, where(cond, a, b), ceil/floor/round (scalar & row parity)
-    let pw = ExprProgram::compile("where(b1 > 0.2, ceil(b1 * 10), floor(b2))").unwrap();
+    let pw = PointwiseProgram::compile("where(b1 > 0.2, ceil(b1 * 10), floor(b2))").unwrap();
     assert!((pw.eval(&[0.25, 3.9]) - 3.0).abs() < 1e-6);
     assert!((pw.eval(&[0.1, 3.9]) - 3.0).abs() < 1e-6);
     assert!((pw.eval(&[0.1, 4.9]) - 4.0).abs() < 1e-6);
     let row_b1 = [0.25f32, 0.1, 0.5, f32::NAN];
     let row_b2 = [3.9f32, 4.9, 1.2, 2.0];
     let mut out = [0.0f32; 4];
-    let mut scratch = Vec::new();
-    pw.eval_row_with_scratch(&[row_b1, row_b2], &mut scratch, &mut out);
+    let mut scratch = RowScratch::new();
+    pw.eval_row(&[row_b1, row_b2], &mut scratch, &mut out);
     assert!((out[0] - 3.0).abs() < 1e-6);
     assert!((out[1] - 4.0).abs() < 1e-6);
     assert!((out[2] - 5.0).abs() < 1e-6);
     assert!(out[3].is_nan());
 
-    let pr = ExprProgram::compile("where(b1 == 2, round(b2), b1 != 3)").unwrap();
+    let pr = PointwiseProgram::compile("where(b1 == 2, round(b2), b1 != 3)").unwrap();
     assert!((pr.eval(&[2.0, 2.6]) - 3.0).abs() < 1e-6);
     assert!((pr.eval(&[3.0, 2.6]) - 0.0).abs() < 1e-6);
     assert!((pr.eval(&[4.0, 2.6]) - 1.0).abs() < 1e-6);
 
     // min/max/pow must propagate NaN instead of swallowing it
-    let pm = ExprProgram::compile("min(b1 / (b1 - b1), 5.0)").unwrap();
+    let pm = PointwiseProgram::compile("min(b1 / (b1 - b1), 5.0)").unwrap();
     assert!(pm.eval(&[1.0]).is_nan());
 
     // >16 distinct bands must be rejected at compile time
@@ -102,11 +124,11 @@ fn expr_vm_safety_precedence_and_nan_propagation() {
         .map(|i| format!("b{i}"))
         .collect::<Vec<_>>()
         .join("+");
-    assert!(ExprProgram::compile(&many_bands).is_err());
+    assert!(PointwiseProgram::compile(&many_bands).is_err());
 
     // Deep nesting must be rejected cleanly instead of overflowing stack / VM
     let deep = format!("{}1{}", "(".repeat(100), ")".repeat(100));
-    assert!(ExprProgram::compile(&deep).is_err());
+    assert!(PointwiseProgram::compile(&deep).is_err());
 }
 
 #[test]
@@ -117,11 +139,14 @@ fn an_op_is_eight_bytes() {
 
 #[test]
 fn remainder_by_a_power_of_two_is_the_floored_remainder() {
-    let fast = ExprProgram::compile("b1 % 256").unwrap();
-    assert_eq!(fast.ops.last(), Some(&Op::ModPow2(256.0)));
-    let general = ExprProgram::compile("b1 % (b2 + 256)").unwrap();
+    let fast = PointwiseProgram::compile("b1 % 256").unwrap();
     assert_eq!(
-        ExprProgram::compile("b1 % 7").unwrap().ops.last(),
+        fast.ops().last(),
+        Some(&Op::ModPow2(Pow2::new(256.0).unwrap()))
+    );
+    let general = PointwiseProgram::compile("b1 % (b2 + 256)").unwrap();
+    assert_eq!(
+        PointwiseProgram::compile("b1 % 7").unwrap().ops().last(),
         Some(&Op::Mod)
     );
     let values = [
@@ -139,7 +164,7 @@ fn remainder_by_a_power_of_two_is_the_floored_remainder() {
         -0.5,
     ];
     let mut row = [0.0f32; 12];
-    fast.eval_row::<12>(&[values], &mut row);
+    fast.eval_row::<12>(&[values], &mut RowScratch::new(), &mut row);
     for (i, v) in values.into_iter().enumerate() {
         let want = general.eval(&[v, 0.0]);
         assert_eq!(fast.eval(&[v]), want, "{v} % 256");
@@ -148,7 +173,7 @@ fn remainder_by_a_power_of_two_is_the_floored_remainder() {
     assert!(fast.eval(&[f32::NAN]).is_nan());
     assert!(fast.eval(&[f32::INFINITY]).is_nan());
     assert_eq!(
-        ExprProgram::compile("b1 % 0.25").unwrap().eval(&[1.3]),
+        PointwiseProgram::compile("b1 % 0.25").unwrap().eval(&[1.3]),
         1.3 - 1.25
     );
 }
@@ -175,21 +200,21 @@ fn eval_row_matches_scalar_eval_across_all_ops() {
         "where((b1 > 0.5) & (b2 < 1.0), 1, ~(b3 == 0) | 0)",
     ];
     // Verify exact 4-band median (differs from mean!) and 1-band std NaN masking
-    let med4 = ExprProgram::compile("median(b1, b2, b3, b4)").unwrap();
+    let med4 = PointwiseProgram::compile("median(b1, b2, b3, b4)").unwrap();
     assert!((med4.eval(&[1.0, 2.0, 3.0, 100.0]) - 2.5).abs() < 1e-6);
     assert!(med4.eval(&[1.0, f32::NAN, 3.0, 4.0]).is_nan());
-    let std1 = ExprProgram::compile("std(b1)").unwrap();
+    let std1 = PointwiseProgram::compile("std(b1)").unwrap();
     assert_eq!(std1.eval(&[42.0]), 0.0);
     assert!(std1.eval(&[f32::NAN]).is_nan());
     // Audit #68 #1: population variance/stdev (ddof=0) matching numpy.var / numpy.std
-    let var2 = ExprProgram::compile("var(b1, b2)").unwrap();
-    let std2 = ExprProgram::compile("std(b1, b2)").unwrap();
+    let var2 = PointwiseProgram::compile("var(b1, b2)").unwrap();
+    let std2 = PointwiseProgram::compile("std(b1, b2)").unwrap();
     assert!((var2.eval(&[10.0, 20.0]) - 25.0).abs() < 1e-6);
     assert!((std2.eval(&[10.0, 20.0]) - 5.0).abs() < 1e-6);
     let mut r_out = [0.0f32; 4];
-    var2.eval_row::<4>(&[[10.0; 4], [20.0; 4]], &mut r_out);
+    var2.eval_row::<4>(&[[10.0; 4], [20.0; 4]], &mut RowScratch::new(), &mut r_out);
     assert!((r_out[0] - 25.0).abs() < 1e-6);
-    std2.eval_row::<4>(&[[10.0; 4], [20.0; 4]], &mut r_out);
+    std2.eval_row::<4>(&[[10.0; 4], [20.0; 4]], &mut RowScratch::new(), &mut r_out);
     assert!((r_out[0] - 5.0).abs() < 1e-6);
     let mut rows = [[0.0f32; 256]; 3];
     for i in 0..256 {
@@ -210,10 +235,10 @@ fn eval_row_matches_scalar_eval_across_all_ops() {
         rows[2][i] = (i as f32) * 0.002 + 0.01;
     }
     for expr in exprs {
-        let prog = ExprProgram::compile(expr).unwrap();
-        let nb = prog.used_bands.len();
+        let prog = PointwiseProgram::compile(expr).unwrap();
+        let nb = prog.bands().len();
         let mut out = [0.0f32; 256];
-        prog.eval_row::<256>(&rows[..nb], &mut out);
+        prog.eval_row::<256>(&rows[..nb], &mut RowScratch::new(), &mut out);
         for i in 0..256 {
             let mut vals = [0.0f32; 3];
             for b in 0..nb {
@@ -273,7 +298,7 @@ fn wire_opcode_table_matches_every_op_variant() {
         ("Floor", Op::Floor),
         ("Round", Op::Round),
         ("Mod", Op::Mod),
-        ("ModPow2", Op::ModPow2(4.0)),
+        ("ModPow2", Op::ModPow2(Pow2::new(4.0).unwrap())),
         ("BitAnd", Op::BitAnd),
         ("BitOr", Op::BitOr),
         ("BitNot", Op::BitNot),
@@ -293,16 +318,20 @@ fn wire_opcode_table_matches_every_op_variant() {
         ("Shl", Op::Shl),
         ("Shr", Op::Shr),
         ("Bit", Op::Bit),
-        ("In", Op::In(2)),
+        ("In", Op::In(Arity::new(2).unwrap())),
     ];
-    assert_eq!(all_gpu_ops.len(), Op::GPU_WIRE_OPCODES.len());
-    for ((name, op), &(table_name, table_id)) in all_gpu_ops.iter().zip(Op::GPU_WIRE_OPCODES.iter())
+    assert_eq!(all_gpu_ops.len(), crate::wire::OPCODES.len());
+    for ((name, op), &(table_name, table_id)) in all_gpu_ops.iter().zip(crate::wire::OPCODES.iter())
     {
         assert_eq!(*name, table_name);
         assert_eq!(op.wire_opcode(), Some(table_id), "mismatch for {name}");
         assert!(op.gpu_supported(), "{name} should be gpu_supported");
     }
-    for cpu_only in [Op::Median(3), Op::Std(3), Op::Var(3)] {
+    for cpu_only in [
+        Op::Median(Arity::new(3).unwrap()),
+        Op::Std(Arity::new(3).unwrap()),
+        Op::Var(Arity::new(3).unwrap()),
+    ] {
         assert_eq!(cpu_only.wire_opcode(), None);
         assert!(!cpu_only.gpu_supported());
     }
@@ -311,64 +340,81 @@ fn wire_opcode_table_matches_every_op_variant() {
 #[test]
 fn bitwise_shifts_qa_bit_and_in_parity_and_edge_cases() {
     // Caret stays exponentiation so existing TiTiler formulas don't silently break.
-    assert_eq!(ExprProgram::compile("2^3").unwrap().eval(&[]), 8.0);
+    assert_eq!(PointwiseProgram::compile("2^3").unwrap().eval(&[]), 8.0);
     // Precedence matches Python/numexpr: shifts > bitand > bitor > comparisons, '+' > '<<'.
-    assert_eq!(ExprProgram::compile("1 << 2 + 1").unwrap().eval(&[]), 8.0);
     assert_eq!(
-        ExprProgram::compile("b1 & 8 == 0")
+        PointwiseProgram::compile("1 << 2 + 1").unwrap().eval(&[]),
+        8.0
+    );
+    assert_eq!(
+        PointwiseProgram::compile("b1 & 8 == 0")
             .unwrap()
             .eval(&[21824.0]),
         1.0
     );
     assert_eq!(
-        ExprProgram::compile("b1 & 8 == 0")
+        PointwiseProgram::compile("b1 & 8 == 0")
             .unwrap()
             .eval(&[21832.0]),
         0.0
     );
     assert_eq!(
-        ExprProgram::compile("(b1 >> 8) & 3 == 1")
+        PointwiseProgram::compile("(b1 >> 8) & 3 == 1")
             .unwrap()
             .eval(&[16384.0 + 256.0]),
         1.0
     );
     assert_eq!(
-        ExprProgram::compile("b1 >> 8 & 3 == 1")
+        PointwiseProgram::compile("b1 >> 8 & 3 == 1")
             .unwrap()
             .eval(&[21824.0]),
         1.0
     );
 
     // `~` splits logically vs two's complement at compile time; `bit`/`in` behave as booleans.
-    assert_eq!(ExprProgram::compile("~b1").unwrap().eval(&[8.0]), -9.0);
-    assert_eq!(ExprProgram::compile("~b1 & 24").unwrap().eval(&[8.0]), 16.0);
-    assert_eq!(ExprProgram::compile("~(b1 > 0)").unwrap().eval(&[8.0]), 0.0);
-    assert_eq!(ExprProgram::compile("~(b1 > 0)").unwrap().eval(&[0.0]), 1.0);
+    assert_eq!(PointwiseProgram::compile("~b1").unwrap().eval(&[8.0]), -9.0);
     assert_eq!(
-        ExprProgram::compile("~~(b1 > 0)").unwrap().eval(&[8.0]),
+        PointwiseProgram::compile("~b1 & 24").unwrap().eval(&[8.0]),
+        16.0
+    );
+    assert_eq!(
+        PointwiseProgram::compile("~(b1 > 0)").unwrap().eval(&[8.0]),
+        0.0
+    );
+    assert_eq!(
+        PointwiseProgram::compile("~(b1 > 0)").unwrap().eval(&[0.0]),
         1.0
     );
-    assert_eq!(ExprProgram::compile("bitnot(8)").unwrap().eval(&[]), -9.0);
     assert_eq!(
-        ExprProgram::compile("~bit(b1, 3)")
+        PointwiseProgram::compile("~~(b1 > 0)")
+            .unwrap()
+            .eval(&[8.0]),
+        1.0
+    );
+    assert_eq!(
+        PointwiseProgram::compile("bitnot(8)").unwrap().eval(&[]),
+        -9.0
+    );
+    assert_eq!(
+        PointwiseProgram::compile("~bit(b1, 3)")
             .unwrap()
             .eval(&[21824.0]),
         1.0
     );
     assert_eq!(
-        ExprProgram::compile("~bit(b1, 3)")
+        PointwiseProgram::compile("~bit(b1, 3)")
             .unwrap()
             .eval(&[21832.0]),
         0.0
     );
     assert_eq!(
-        ExprProgram::compile("~in(b1, 3, 8, 9, 10)")
+        PointwiseProgram::compile("~in(b1, 3, 8, 9, 10)")
             .unwrap()
             .eval(&[4.0]),
         1.0
     );
     assert_eq!(
-        ExprProgram::compile("~in(b1, 3, 8, 9, 10)")
+        PointwiseProgram::compile("~in(b1, 3, 8, 9, 10)")
             .unwrap()
             .eval(&[9.0]),
         0.0
@@ -376,105 +422,118 @@ fn bitwise_shifts_qa_bit_and_in_parity_and_edge_cases() {
 
     // Functional aliases (URL `&`-safe equivalents) match operators identically.
     assert_eq!(
-        ExprProgram::compile("bitand(b1, 24) == 0")
+        PointwiseProgram::compile("bitand(b1, 24) == 0")
             .unwrap()
             .eval(&[21824.0]),
         1.0
     );
     assert_eq!(
-        ExprProgram::compile("xor(b1, b2)")
+        PointwiseProgram::compile("xor(b1, b2)")
             .unwrap()
             .eval(&[0b1010 as f32, 0b1100 as f32]),
         0b0110 as f32
     );
     assert_eq!(
-        ExprProgram::compile("bitxor(b1, b2)")
+        PointwiseProgram::compile("bitxor(b1, b2)")
             .unwrap()
             .eval(&[0b1010 as f32, 0b1100 as f32]),
         0b0110 as f32
     );
     assert_eq!(
-        ExprProgram::compile("bitor(b1, 4)").unwrap().eval(&[8.0]),
+        PointwiseProgram::compile("bitor(b1, 4)")
+            .unwrap()
+            .eval(&[8.0]),
         12.0
     );
-    assert_eq!(ExprProgram::compile("shl(3, 4)").unwrap().eval(&[]), 48.0);
-    assert_eq!(ExprProgram::compile("shr(48, 4)").unwrap().eval(&[]), 3.0);
+    assert_eq!(
+        PointwiseProgram::compile("shl(3, 4)").unwrap().eval(&[]),
+        48.0
+    );
+    assert_eq!(
+        PointwiseProgram::compile("shr(48, 4)").unwrap().eval(&[]),
+        3.0
+    );
 
     // 16-candidate `in` pushes stack depth to 17 (handled cleanly by stack<=32 tier).
     let p_in16 =
-        ExprProgram::compile("in(b1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16)")
+        PointwiseProgram::compile("in(b1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16)")
             .unwrap();
     assert_eq!(p_in16.eval(&[16.0]), 1.0);
     assert_eq!(p_in16.eval(&[0.0]), 0.0);
     assert!(p_in16.eval(&[f32::NAN]).is_nan());
     // 17 candidates (18 total args) rejected cleanly.
     assert!(
-        ExprProgram::compile("in(b1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17)")
-            .is_err()
+        PointwiseProgram::compile(
+            "in(b1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17)"
+        )
+        .is_err()
     );
 
     // Edge cases: NaN, +/-Inf, negative/fractional shift, out-of-range float->int.
     assert!(
-        ExprProgram::compile("b1 & 8")
+        PointwiseProgram::compile("b1 & 8")
             .unwrap()
             .eval(&[f32::INFINITY])
             .is_nan()
     );
     assert!(
-        ExprProgram::compile("b1 & 8")
+        PointwiseProgram::compile("b1 & 8")
             .unwrap()
             .eval(&[f32::NEG_INFINITY])
             .is_nan()
     );
     assert!(
-        ExprProgram::compile("bit(b1, 3)")
+        PointwiseProgram::compile("bit(b1, 3)")
             .unwrap()
             .eval(&[f32::NAN])
             .is_nan()
     );
     assert!(
-        ExprProgram::compile("bit(b1, -1)")
+        PointwiseProgram::compile("bit(b1, -1)")
             .unwrap()
             .eval(&[8.0])
             .is_nan()
     );
     assert!(
-        ExprProgram::compile("bit(b1, 32)")
+        PointwiseProgram::compile("bit(b1, 32)")
             .unwrap()
             .eval(&[8.0])
             .is_nan()
     );
     assert!(
-        ExprProgram::compile("bit(b1, 1.5)")
+        PointwiseProgram::compile("bit(b1, 1.5)")
             .unwrap()
             .eval(&[8.0])
             .is_nan()
     );
     assert!(
-        ExprProgram::compile("b1 << -1")
+        PointwiseProgram::compile("b1 << -1")
             .unwrap()
             .eval(&[8.0])
             .is_nan()
     );
     assert!(
-        ExprProgram::compile("b1 >> 1.5")
+        PointwiseProgram::compile("b1 >> 1.5")
             .unwrap()
             .eval(&[8.0])
             .is_nan()
     );
-    assert_eq!(ExprProgram::compile("b1 << 32").unwrap().eval(&[8.0]), 0.0);
     assert_eq!(
-        ExprProgram::compile("b1 >> 32").unwrap().eval(&[-8.0]),
+        PointwiseProgram::compile("b1 << 32").unwrap().eval(&[8.0]),
+        0.0
+    );
+    assert_eq!(
+        PointwiseProgram::compile("b1 >> 32").unwrap().eval(&[-8.0]),
         -1.0
     );
     assert_eq!(
-        ExprProgram::compile("b1 & 4294967040")
+        PointwiseProgram::compile("b1 & 4294967040")
             .unwrap()
             .eval(&[4294967040.0]),
         4294967040.0
     );
     assert!(
-        ExprProgram::compile("b1 & 1")
+        PointwiseProgram::compile("b1 & 1")
             .unwrap()
             .eval(&[1e20])
             .is_nan()
@@ -517,12 +576,12 @@ fn bitwise_shifts_qa_bit_and_in_parity_and_edge_cases() {
         r2[i] = 0.25 + (i as f32) * 0.01;
     }
     let rows = [r0, r1, r2];
-    let mut scratch = Vec::new();
+    let mut scratch = RowScratch::new();
     for expr in parity_exprs {
-        let prog = ExprProgram::compile(expr).unwrap();
-        let nb = prog.used_bands.len();
+        let prog = PointwiseProgram::compile(expr).unwrap();
+        let nb = prog.bands().len();
         let mut out = [0.0f32; 32];
-        prog.eval_row_with_scratch(&rows[..nb], &mut scratch, &mut out);
+        prog.eval_row(&rows[..nb], &mut scratch, &mut out);
         for i in 0..32 {
             let mut vals = [0.0f32; 3];
             for b in 0..nb {
@@ -541,37 +600,44 @@ fn bitwise_shifts_qa_bit_and_in_parity_and_edge_cases() {
 #[test]
 fn focal_and_gradient_compile_validation_and_halo_bounds() {
     // Point-wise expressions stay at halo 0 and zero stages.
-    let pw = ExprProgram::compile("(b1 - b2) / (b1 + b2)").unwrap();
-    assert_eq!(pw.halo_pixels(), 0);
-    assert!(pw.stages.is_empty());
-    assert!(!pw.contains_where());
+    let pw = Program::compile("(b1 - b2) / (b1 + b2)").unwrap();
+    assert_eq!(pw.halo(), 0);
+    assert!(matches!(pw, Program::Pointwise(_)));
+    assert!(!has_where(&pw));
 
     // Single-stage halo and `contains_where` across stages.
-    let cloud = ExprProgram::compile("where(focal_max(in(b2, 3, 8, 9), 4), nan, b1)").unwrap();
-    assert_eq!(cloud.halo_pixels(), 4);
+    let cloud = spatial("where(focal_max(in(b2, 3, 8, 9), 4), nan, b1)");
+    assert_eq!(cloud.halo(), 4);
     assert_eq!(cloud.stages.len(), 1);
     assert_eq!(cloud.stages[0].out_halo, 0);
-    assert!(cloud.contains_where());
-    assert_eq!(cloud.used_bands, vec![2, 1]);
+    assert!(has_where(&Program::Spatial(cloud.clone())));
+    assert_eq!(band_numbers(cloud.bands()), [2, 1]);
+    assert_eq!(
+        cloud.spatial_ops().collect::<Vec<_>>(),
+        [SpatialOp::Window {
+            stat: WindowStat::Max,
+            radius: Radius::new(4).unwrap()
+        }]
+    );
 
-    let inner_where = ExprProgram::compile("focal_max(where(b1 > 0, b1, 0), 2)").unwrap();
-    assert_eq!(inner_where.halo_pixels(), 2);
-    assert!(inner_where.contains_where());
+    let inner_where = Program::compile("focal_max(where(b1 > 0, b1, 0), 2)").unwrap();
+    assert_eq!(inner_where.halo(), 2);
+    assert!(has_where(&inner_where));
 
     // Nested morphological closing/opening accumulates halo additively.
-    let closing = ExprProgram::compile("focal_min(focal_max(b1 > 0.5, 3), 3)").unwrap();
-    assert_eq!(closing.halo_pixels(), 6);
+    let closing = spatial("focal_min(focal_max(b1 > 0.5, 3), 3)");
+    assert_eq!(closing.halo(), 6);
     assert_eq!(closing.stages.len(), 2);
     assert_eq!(closing.stages[0].out_halo, 3);
     assert_eq!(closing.stages[1].out_halo, 0);
 
     // Parallel branches take max, not sum.
-    let par = ExprProgram::compile("focal_max(b1, 20) + focal_min(b2, 20)").unwrap();
-    assert_eq!(par.halo_pixels(), 20);
+    let par = Program::compile("focal_max(b1, 20) + focal_min(b2, 20)").unwrap();
+    assert_eq!(par.halo(), 20);
 
     // Combined parallel + downstream Sobel gradient (r=1).
-    let grad_par = ExprProgram::compile("grad(focal_max(b1, 4) + focal_min(b2, 2))").unwrap();
-    assert_eq!(grad_par.halo_pixels(), 5);
+    let grad_par = spatial("grad(focal_max(b1, 4) + focal_min(b2, 2))");
+    assert_eq!(grad_par.halo(), 5);
     assert_eq!(grad_par.stages[0].out_halo, 1);
     assert_eq!(grad_par.stages[1].out_halo, 1);
     assert_eq!(grad_par.stages[2].out_halo, 0);
@@ -597,7 +663,7 @@ fn focal_and_gradient_compile_validation_and_halo_bounds() {
         "grad(focal_max(b1, 32))",
     ] {
         assert!(
-            ExprProgram::compile(bad).is_err(),
+            Program::compile(bad).is_err(),
             "expected compile error for invalid expr: {bad}"
         );
     }
@@ -667,8 +733,8 @@ fn focal_ops_match_brute_force_reference_and_constant_10k_std_is_zero() {
         ("focal_mean(b1, 3)", "mean"),
         ("focal_std(b1, 3)", "std"),
     ] {
-        let prog = ExprProgram::compile(expr).unwrap();
-        prog.eval_plane_with_halo(&[&b1], fw, fh, &mut got);
+        let prog = Program::compile(expr).unwrap();
+        prog.eval_plane(&[&b1], fw, fh, &mut got).unwrap();
         for y in 0..out_h {
             for x in 0..out_w {
                 let g = got[y * out_w + x];
@@ -689,17 +755,21 @@ fn focal_ops_match_brute_force_reference_and_constant_10k_std_is_zero() {
     let (fw5, fh5, _, _) = make_grid(5);
     let mut const_plane = vec![10_000.0f32; fw5 * fh5];
     const_plane[12 * fw5 + 14] = f32::NAN; // even with a NaN hole
-    let prog_std = ExprProgram::compile("focal_std(b1, 5)").unwrap();
-    prog_std.eval_plane_with_halo(&[&const_plane], fw5, fh5, &mut got);
+    let prog_std = Program::compile("focal_std(b1, 5)").unwrap();
+    prog_std
+        .eval_plane(&[&const_plane], fw5, fh5, &mut got)
+        .unwrap();
     for (i, &v) in got.iter().enumerate() {
         assert_eq!(v, 0.0, "constant 10_000.0 focal_std at {i} was {v}");
     }
 
     // 3. Sentinel-2 cloud-mask dilation: `where(focal_max(in(b2, 3, 8, 9), 4), nan, b1)`.
     let (fw4, fh4, b1_4, b2_4) = make_grid(4);
-    let prog_cloud = ExprProgram::compile("where(focal_max(in(b2, 3, 8, 9), 4), nan, b1)").unwrap();
-    // `used_bands` is `[2, 1]`
-    prog_cloud.eval_plane_with_halo(&[&b2_4, &b1_4], fw4, fh4, &mut got);
+    let prog_cloud = Program::compile("where(focal_max(in(b2, 3, 8, 9), 4), nan, b1)").unwrap();
+    // `bands()` is `[b2, b1]`
+    prog_cloud
+        .eval_plane(&[&b2_4, &b1_4], fw4, fh4, &mut got)
+        .unwrap();
     for y in 0..out_h {
         for x in 0..out_w {
             let fx = x + 4;
@@ -724,8 +794,8 @@ fn focal_ops_match_brute_force_reference_and_constant_10k_std_is_zero() {
     for v in &mut b1_6 {
         *v = if v.is_nan() { 0.0 } else { *v };
     }
-    let prog_close = ExprProgram::compile("focal_min(focal_max(b1, 3), 3)").unwrap();
-    prog_close.eval_plane_with_halo(&[&b1_6], fw6, fh6, &mut got);
+    let prog_close = Program::compile("focal_min(focal_max(b1, 3), 3)").unwrap();
+    prog_close.eval_plane(&[&b1_6], fw6, fh6, &mut got).unwrap();
     // Compare against explicit two-pass brute force.
     let mid_w = out_w + 6;
     let mid_h = out_h + 6;
@@ -762,15 +832,15 @@ fn focal_ops_match_brute_force_reference_and_constant_10k_std_is_zero() {
         }
     }
     ramp[5 * fw1 + 5] = f32::NAN;
-    let p_dx = ExprProgram::compile("dx(b1)").unwrap();
-    let p_dy = ExprProgram::compile("dy(b1)").unwrap();
-    let p_grad = ExprProgram::compile("grad(b1)").unwrap();
+    let p_dx = Program::compile("dx(b1)").unwrap();
+    let p_dy = Program::compile("dy(b1)").unwrap();
+    let p_grad = Program::compile("grad(b1)").unwrap();
     let mut g_dx = vec![0.0f32; out_w * out_h];
     let mut g_dy = vec![0.0f32; out_w * out_h];
     let mut g_gr = vec![0.0f32; out_w * out_h];
-    p_dx.eval_plane_with_halo(&[&ramp], fw1, fh1, &mut g_dx);
-    p_dy.eval_plane_with_halo(&[&ramp], fw1, fh1, &mut g_dy);
-    p_grad.eval_plane_with_halo(&[&ramp], fw1, fh1, &mut g_gr);
+    p_dx.eval_plane(&[&ramp], fw1, fh1, &mut g_dx).unwrap();
+    p_dy.eval_plane(&[&ramp], fw1, fh1, &mut g_dy).unwrap();
+    p_grad.eval_plane(&[&ramp], fw1, fh1, &mut g_gr).unwrap();
     for y in 0..out_h {
         for x in 0..out_w {
             let fx = x + 1;
@@ -790,7 +860,7 @@ fn focal_ops_match_brute_force_reference_and_constant_10k_std_is_zero() {
 
 #[test]
 fn round_uses_ties_to_even_scalar_and_row() {
-    let prog = ExprProgram::compile("round(b1)").unwrap();
+    let prog = PointwiseProgram::compile("round(b1)").unwrap();
     let cases: [(f32, f32); 5] = [
         (-2.5, -2.0),
         (-1.5, -2.0),
@@ -808,16 +878,16 @@ fn round_uses_ties_to_even_scalar_and_row() {
 
     let row_in = [-2.5f32, -1.5, 0.5, 1.5, 2.5];
     let mut row_out = [0.0f32; 5];
-    prog.eval_row(&[row_in], &mut row_out);
+    prog.eval_row(&[row_in], &mut RowScratch::new(), &mut row_out);
     assert_eq!(row_out, [-2.0, -2.0, 0.0, 2.0, 2.0]);
 }
 
 #[test]
 fn eval_by_band_uses_1based_band_numbers_not_slot_order() {
-    let prog = ExprProgram::compile("(b2-b1)/(b2+b1)").unwrap();
-    assert_eq!(prog.used_bands, vec![2, 1]);
+    let prog = PointwiseProgram::compile("(b2-b1)/(b2+b1)").unwrap();
+    assert_eq!(band_numbers(prog.bands()), [2, 1]);
     // `eval_by_band(&[b1, b2])` computes (30 - 10) / (30 + 10) == +0.5 (not -0.5!).
-    let val = prog.eval_by_band(&[10.0, 30.0]);
+    let val = prog.eval_by_band_number(&[10.0, 30.0]);
     assert!((val - 0.5).abs() < 1e-6, "expected +0.5, got {val}");
 
     // Contrast with slot-ordered `eval(&[b2, b1])`:
@@ -825,9 +895,9 @@ fn eval_by_band_uses_1based_band_numbers_not_slot_order() {
     assert!((slot_val - 0.5).abs() < 1e-6);
 
     // Missing band evaluates to NaN without panicking.
-    let p4 = ExprProgram::compile("b4 - b1").unwrap();
-    assert!(p4.eval_by_band(&[1.0, 2.0]).is_nan());
-    assert!((p4.eval_by_band(&[1.0, 2.0, 3.0, 10.0]) - 9.0).abs() < 1e-6);
+    let p4 = PointwiseProgram::compile("b4 - b1").unwrap();
+    assert!(p4.eval_by_band_number(&[1.0, 2.0]).is_nan());
+    assert!((p4.eval_by_band_number(&[1.0, 2.0, 3.0, 10.0]) - 9.0).abs() < 1e-6);
 }
 
 #[test]
@@ -881,8 +951,8 @@ fn fast_atan_and_atan2_match_ieee_within_half_microradian_1324() {
 
 #[test]
 fn stage_scratch_is_bounded_after_oversized_focal_eval_1629() {
-    let prog = ExprProgram::compile("focal_mean(b1, 3)").unwrap();
-    let halo = prog.halo_pixels();
+    let prog = Program::compile("focal_mean(b1, 3)").unwrap();
+    let halo = prog.halo();
     // 1200 x 1200 interior -> a single f32 stage plane is ~5.76 MiB (> 4 MiB budget).
     let out_w = 1200usize;
     let out_h = 1200usize;
@@ -890,7 +960,8 @@ fn stage_scratch_is_bounded_after_oversized_focal_eval_1629() {
     let full_h = out_h + 2 * halo;
     let band = vec![1.0f32; full_w * full_h];
     let mut out = vec![0.0f32; out_w * out_h];
-    prog.eval_plane_with_halo(&[band.as_slice()], full_w, full_h, &mut out);
+    prog.eval_plane(&[band.as_slice()], full_w, full_h, &mut out)
+        .unwrap();
     assert_eq!(out[out_w + 1], 1.0);
     let retained = STAGE_SCRATCH.with(|cell| cell.borrow().retained_bytes());
     assert!(
@@ -901,7 +972,7 @@ fn stage_scratch_is_bounded_after_oversized_focal_eval_1629() {
 
 #[test]
 fn functional_bit_ops_propagate_returns_bool_for_unary_not() {
-    use crate::point::Program as PointProgram;
+    use crate::numexpr::NumexprProgram as PointProgram;
 
     // Boolean operands: `~` must lower to logical NOT (`Op::BitNot`) and match `point_expr`.
     let logical_cases: &[(&str, [f32; 2], f32)] = &[
@@ -918,9 +989,9 @@ fn functional_bit_ops_propagate_returns_bool_for_unary_not() {
     ];
 
     for &(expr, bands, expected) in logical_cases {
-        let vm = ExprProgram::compile(expr).unwrap();
+        let vm = PointwiseProgram::compile(expr).unwrap();
         assert_eq!(
-            vm.ops.last(),
+            vm.ops().last(),
             Some(&Op::BitNot),
             "expected Op::BitNot for boolean `{expr}`, got {:?}",
             vm.ops
@@ -932,7 +1003,11 @@ fn functional_bit_ops_propagate_returns_bool_for_unary_not() {
         );
 
         let pt = PointProgram::parse(expr, 2).unwrap();
-        let pt_val = pt.eval(0, &[f64::from(bands[0]), f64::from(bands[1])]);
+        let pt_val = pt
+            .outputs()
+            .next()
+            .unwrap()
+            .eval(&[f64::from(bands[0]), f64::from(bands[1])]);
         assert_eq!(
             f64::from(vm_val),
             pt_val,
@@ -943,18 +1018,18 @@ fn functional_bit_ops_propagate_returns_bool_for_unary_not() {
     // Operator vs function-call equivalence.
     for bands in [[0.0f32, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]] {
         assert_eq!(
-            ExprProgram::compile("~bitand(b1 > 0, b2 > 0)")
+            PointwiseProgram::compile("~bitand(b1 > 0, b2 > 0)")
                 .unwrap()
                 .eval(&bands),
-            ExprProgram::compile("~((b1 > 0) & (b2 > 0))")
+            PointwiseProgram::compile("~((b1 > 0) & (b2 > 0))")
                 .unwrap()
                 .eval(&bands)
         );
         assert_eq!(
-            ExprProgram::compile("~bitor(b1 > 0, b2 > 0)")
+            PointwiseProgram::compile("~bitor(b1 > 0, b2 > 0)")
                 .unwrap()
                 .eval(&bands),
-            ExprProgram::compile("~((b1 > 0) | (b2 > 0))")
+            PointwiseProgram::compile("~((b1 > 0) | (b2 > 0))")
                 .unwrap()
                 .eval(&bands)
         );
@@ -971,9 +1046,9 @@ fn functional_bit_ops_propagate_returns_bool_for_unary_not() {
     ];
 
     for &(expr, bands, expected) in bitwise_cases {
-        let vm = ExprProgram::compile(expr).unwrap();
+        let vm = PointwiseProgram::compile(expr).unwrap();
         assert_eq!(
-            vm.ops.last(),
+            vm.ops().last(),
             Some(&Op::BitNotInt),
             "expected Op::BitNotInt for non-boolean `{expr}`, got {:?}",
             vm.ops
@@ -985,7 +1060,11 @@ fn functional_bit_ops_propagate_returns_bool_for_unary_not() {
         );
 
         let pt = PointProgram::parse(expr, 2).unwrap();
-        let pt_val = pt.eval(0, &[f64::from(bands[0]), f64::from(bands[1])]);
+        let pt_val = pt
+            .outputs()
+            .next()
+            .unwrap()
+            .eval(&[f64::from(bands[0]), f64::from(bands[1])]);
         assert_eq!(
             f64::from(vm_val),
             pt_val,
@@ -998,9 +1077,9 @@ fn functional_bit_ops_propagate_returns_bool_for_unary_not() {
 fn tiny_pow2_mod_does_not_bypass_div_epsilon_guard() {
     // 2^-40 = 9.094947e-13 is a positive normal power of two, but < DIV_EPSILON (1e-12).
     // Lowering must NOT emit Op::ModPow2 (which skips the `< 1e-12` guard).
-    let prog = ExprProgram::compile("b1 % 9.094947e-13").unwrap();
+    let prog = PointwiseProgram::compile("b1 % 9.094947e-13").unwrap();
     assert_eq!(
-        prog.ops.last(),
+        prog.ops().last(),
         Some(&Op::Mod),
         "tiny pow2 divisor < 1e-12 must lower to Op::Mod, got {:?}",
         prog.ops
@@ -1008,7 +1087,7 @@ fn tiny_pow2_mod_does_not_bypass_div_epsilon_guard() {
     assert!(prog.eval(&[1.5]).is_nan());
     let mut out = [0.0f32; 4];
     let b1 = [0.0f32, 1.5, -3.25, 42.0];
-    prog.eval_row(&[b1], &mut out);
+    prog.eval_row(&[b1], &mut RowScratch::new(), &mut out);
     assert!(
         out.iter().all(|v| v.is_nan()),
         "expected all NaN, got {out:?}"
@@ -1017,7 +1096,7 @@ fn tiny_pow2_mod_does_not_bypass_div_epsilon_guard() {
     // Constant `% c` must agree bit-for-bit with dynamic `b1 % b2` on both scalar and row
     // paths, including fractional powers of two (`0.25` via `ModPow2`, `2^-39` via `Mod`),
     // exact multiples (`-4 % 4` must agree on `+0.0` sign bit), and extreme floats up to `±3e32`.
-    let dyn_prog = ExprProgram::compile("b1 % b2").unwrap();
+    let dyn_prog = PointwiseProgram::compile("b1 % b2").unwrap();
     let samples = [
         0.0f32,
         -0.0,
@@ -1040,9 +1119,9 @@ fn tiny_pow2_mod_does_not_bypass_div_epsilon_guard() {
         ("b1 % 1.8189894e-12", 1.8189894e-12f32, false),
         ("b1 % 9.094947e-13", 9.094947e-13f32, false),
     ] {
-        let cp = ExprProgram::compile(expr).unwrap();
+        let cp = PointwiseProgram::compile(expr).unwrap();
         assert_eq!(
-            matches!(cp.ops.last(), Some(Op::ModPow2(_))),
+            matches!(cp.ops().last(), Some(Op::ModPow2(_))),
             expect_pow2,
             "{expr}: ops={:?}",
             cp.ops
@@ -1050,8 +1129,8 @@ fn tiny_pow2_mod_does_not_bypass_div_epsilon_guard() {
         let mut row_const = [0.0f32; 13];
         let mut row_dyn = [0.0f32; 13];
         let c_row = [c; 13];
-        cp.eval_row::<13>(&[samples], &mut row_const);
-        dyn_prog.eval_row::<13>(&[samples, c_row], &mut row_dyn);
+        cp.eval_row::<13>(&[samples], &mut RowScratch::new(), &mut row_const);
+        dyn_prog.eval_row::<13>(&[samples, c_row], &mut RowScratch::new(), &mut row_dyn);
         for (i, &a) in samples.iter().enumerate() {
             let sc = cp.eval(&[a]);
             let sd = dyn_prog.eval(&[a, c]);
@@ -1088,69 +1167,67 @@ fn tiny_pow2_mod_does_not_bypass_div_epsilon_guard() {
 }
 
 #[test]
-fn expr_capabilities_contract_and_modpow2_overflow_parity() {
+fn backend_contract_and_modpow2_overflow_parity() {
     // Explicit capability table invariants across CPU-f32, CPU-f64, and GPU-WGSL.
     const {
-        assert!(ExprCapabilities::CPU_F32.spatial_ops);
-        assert!(!ExprCapabilities::CPU_F64.spatial_ops);
-        assert!(!ExprCapabilities::GPU_WGSL.spatial_ops);
+        assert!(Backend::CpuF32.spatial_ops());
+        assert!(!Backend::CpuF64.spatial_ops());
+        assert!(!Backend::GpuWgsl.spatial_ops());
     }
-    for (caps, max_bands, max_ops) in [
+    for (backend, max_bands, max_ops) in [
         (
-            ExprCapabilities::CPU_F32,
+            Backend::CpuF32,
             MAX_EXPR_BANDS,
-            OpBudget::Default(ExprProgram::MAX_OPS),
+            OpBudget::Default(CompileOptions::DEFAULT_MAX_OPS),
         ),
-        (
-            ExprCapabilities::GPU_WGSL,
-            GPU_MAX_BANDS,
-            OpBudget::Hard(GPU_MAX_OPS),
-        ),
+        (Backend::GpuWgsl, GPU_MAX_BANDS, OpBudget::Hard(GPU_MAX_OPS)),
     ] {
-        assert_eq!(caps.dialect, ExprDialect::TileF32);
-        assert_eq!(caps.precision, ExprPrecision::F32);
+        assert_eq!(backend.dialect(), ExprDialect::TileF32);
+        assert_eq!(backend.precision(), Precision::F32);
         assert_eq!(
-            caps.arithmetic,
-            ExprArithmetic::Tile {
+            backend.arithmetic(),
+            Arithmetic::Tile {
                 div_epsilon: DIV_EPSILON
             }
         );
-        assert_eq!(caps.bitwise_width, 32);
-        assert_eq!(caps.max_bands, Some(max_bands));
-        assert_eq!(caps.max_ops, max_ops);
-        assert!(caps.caret_pow());
-        assert!(caps.nan_literal());
+        assert_eq!(backend.bitwise_width(), 32);
+        assert_eq!(backend.max_bands(), Some(max_bands));
+        assert_eq!(backend.max_ops(), max_ops);
+        assert!(backend.caret_pow());
+        assert!(backend.nan_literal());
     }
 
-    assert_eq!(ExprCapabilities::CPU_F64.dialect, ExprDialect::PointF64);
-    assert_eq!(ExprCapabilities::CPU_F64.precision, ExprPrecision::F64);
-    assert_eq!(
-        ExprCapabilities::CPU_F64.arithmetic,
-        ExprArithmetic::PointIeeeNanToNum
-    );
-    assert_eq!(ExprCapabilities::CPU_F64.bitwise_width, 64);
-    assert_eq!(ExprCapabilities::CPU_F64.max_bands, None);
-    assert_eq!(ExprCapabilities::CPU_F64.max_ops, OpBudget::NoBytecode);
-    assert!(!ExprCapabilities::CPU_F64.caret_pow());
-    assert!(!ExprCapabilities::CPU_F64.nan_literal());
+    let cpu64 = Backend::CpuF64;
+    assert_eq!(cpu64.dialect(), ExprDialect::PointF64);
+    assert_eq!(cpu64.precision(), Precision::F64);
+    assert_eq!(cpu64.arithmetic(), Arithmetic::IeeeNanToNum);
+    assert_eq!(cpu64.bitwise_width(), 64);
+    assert_eq!(cpu64.max_bands(), None);
+    assert_eq!(cpu64.max_ops(), OpBudget::NoBytecode);
+    assert!(!cpu64.caret_pow());
+    assert!(!cpu64.nan_literal());
 
     // `gpu_supports_call` matches `Op::gpu_supported()` without a duplicate allowlist.
-    assert!(gpu_supports_call(ResolvedCall::In(3)));
+    let three = Arity::new(3).unwrap();
+    assert!(gpu_supports_call(ResolvedCall::In(three)));
     assert!(gpu_supports_call(ResolvedCall::Sqrt));
     assert!(gpu_supports_call(ResolvedCall::Where));
     assert!(!gpu_supports_call(ResolvedCall::IsFinite));
     assert!(!gpu_supports_call(ResolvedCall::IsNan));
     assert!(!gpu_supports_call(ResolvedCall::IsInf));
-    assert!(!gpu_supports_call(ResolvedCall::Median(3)));
+    assert!(!gpu_supports_call(ResolvedCall::Median(three)));
     assert!(!gpu_supports_call(ResolvedCall::Dx));
     assert!(!gpu_supports_call(ResolvedCall::FocalMean));
     assert!(!gpu_supports_call(ResolvedCall::Fmod));
 
     // ModPow2 overflow parity: `±f32::MAX % 0.5` must return `+0.0` (matching dynamic `Mod`),
     // while non-finite inputs return `NaN` in both scalar and row VM.
-    let fast = ExprProgram::compile("b1 % 0.5").unwrap();
-    assert_eq!(fast.ops.last(), Some(&Op::ModPow2(0.5)));
-    let dyn_mod = ExprProgram::compile("b1 % b2").unwrap();
+    let fast = PointwiseProgram::compile("b1 % 0.5").unwrap();
+    assert_eq!(
+        fast.ops().last(),
+        Some(&Op::ModPow2(Pow2::new(0.5).unwrap()))
+    );
+    let dyn_mod = PointwiseProgram::compile("b1 % b2").unwrap();
     let row_in = [
         f32::MAX,
         -f32::MAX,
@@ -1164,8 +1241,8 @@ fn expr_capabilities_contract_and_modpow2_overflow_parity() {
     let row_c = [0.5f32; 8];
     let mut fast_row = [0.0f32; 8];
     let mut dyn_row = [0.0f32; 8];
-    fast.eval_row::<8>(&[row_in], &mut fast_row);
-    dyn_mod.eval_row::<8>(&[row_in, row_c], &mut dyn_row);
+    fast.eval_row::<8>(&[row_in], &mut RowScratch::new(), &mut fast_row);
+    dyn_mod.eval_row::<8>(&[row_in, row_c], &mut RowScratch::new(), &mut dyn_row);
     for i in 0..2 {
         let fs = fast.eval(&[row_in[i]]);
         let ds = dyn_mod.eval(&[row_in[i], 0.5]);
@@ -1200,33 +1277,36 @@ fn expr_capabilities_contract_and_modpow2_overflow_parity() {
     // (`-2^-100 % 2^90`) where `a / c` underflows to `-0.0` must return `a + c == 2^90`.
     let c_big = 2.0f32.powi(90);
     let a_tiny_neg = -(2.0f32.powi(-100));
-    let fast_big = ExprProgram::compile(&format!("b1 % {c_big:e}")).unwrap();
-    assert_eq!(fast_big.ops.last(), Some(&Op::ModPow2(c_big)));
+    let fast_big = PointwiseProgram::compile(&format!("b1 % {c_big:e}")).unwrap();
+    assert_eq!(
+        fast_big.ops().last(),
+        Some(&Op::ModPow2(Pow2::new(c_big).unwrap()))
+    );
     let want_big = dyn_mod.eval(&[a_tiny_neg, c_big]);
     assert_eq!(fast_big.eval(&[a_tiny_neg]).to_bits(), want_big.to_bits());
     let mut big_row = [0.0f32; 4];
-    fast_big.eval_row::<4>(&[[a_tiny_neg; 4]], &mut big_row);
+    fast_big.eval_row::<4>(&[[a_tiny_neg; 4]], &mut RowScratch::new(), &mut big_row);
     assert_eq!(big_row[0].to_bits(), want_big.to_bits());
 
     // Row VM division fast paths (band/band, computed numerator, literal denominator)
     // must all enforce the strict `< DIV_EPSILON` guard.
     let eps_below = f32::from_bits(DIV_EPSILON.to_bits() - 1);
-    let p_bb = ExprProgram::compile("b1 / b2").unwrap();
-    let p_comp = ExprProgram::compile("(b1 + 1) / b2").unwrap();
-    let p_lit_nan = ExprProgram::compile(&format!("b1 / {eps_below:e}")).unwrap();
-    let p_lit_ok = ExprProgram::compile("b1 / 1e-12").unwrap();
+    let p_bb = PointwiseProgram::compile("b1 / b2").unwrap();
+    let p_comp = PointwiseProgram::compile("(b1 + 1) / b2").unwrap();
+    let p_lit_nan = PointwiseProgram::compile(&format!("b1 / {eps_below:e}")).unwrap();
+    let p_lit_ok = PointwiseProgram::compile("b1 / 1e-12").unwrap();
     let b1 = [1.0f32; 4];
     let b2 = [eps_below, -eps_below, DIV_EPSILON, -DIV_EPSILON];
     for prog in [&p_bb, &p_comp] {
         let mut out = [0.0f32; 4];
-        prog.eval_row::<4>(&[b1, b2], &mut out);
+        prog.eval_row::<4>(&[b1, b2], &mut RowScratch::new(), &mut out);
         assert!(out[0].is_nan() && out[1].is_nan());
         assert!(out[2].is_finite() && out[3].is_finite());
     }
     let mut out_nan = [0.0f32; 4];
     let mut out_ok = [0.0f32; 4];
-    p_lit_nan.eval_row::<4>(&[b1], &mut out_nan);
-    p_lit_ok.eval_row::<4>(&[b1], &mut out_ok);
+    p_lit_nan.eval_row::<4>(&[b1], &mut RowScratch::new(), &mut out_nan);
+    p_lit_ok.eval_row::<4>(&[b1], &mut RowScratch::new(), &mut out_ok);
     assert!(out_nan.iter().all(|v| v.is_nan()));
     assert!(out_ok.iter().all(|v| v.is_finite()));
 }
@@ -1422,9 +1502,9 @@ fn transcendental_rows_match_scalar_and_edge_cases_1324() {
     for expr in [
         "tan(b1)", "asin(b1)", "acos(b1)", "atan(b1)", "sinh(b1)", "cosh(b1)", "tanh(b1)",
     ] {
-        let prog = ExprProgram::compile(expr).unwrap();
+        let prog = PointwiseProgram::compile(expr).unwrap();
         let mut row_out = [0.0f32; 17];
-        prog.eval_row::<17>(&[inputs], &mut row_out);
+        prog.eval_row::<17>(&[inputs], &mut RowScratch::new(), &mut row_out);
         for (i, &x) in inputs.iter().enumerate() {
             let scalar = prog.eval(&[x]);
             let row = row_out[i];
@@ -1444,78 +1524,53 @@ fn transcendental_rows_match_scalar_and_edge_cases_1324() {
     }
 }
 
+fn bytecode_err(ops: Vec<Op>, band_numbers: &[u16]) -> CompileError {
+    PointwiseProgram::from_ops(ops, mk_bands(band_numbers)).unwrap_err()
+}
+
 #[test]
-fn try_from_pointwise_ops_rejects_stack_underflow() {
+fn from_ops_rejects_stack_underflow() {
+    let two = Arity::new(2).unwrap();
     for ops in [
         vec![Op::Add],
         vec![Op::LoadBand(0), Op::Add],
         vec![Op::Neg],
         vec![Op::LoadBand(0), Op::LoadBand(0), Op::Where],
-        vec![Op::LoadBand(0), Op::LoadBand(0), Op::In(2)],
-        vec![Op::LoadBand(0), Op::Median(2)],
+        vec![Op::LoadBand(0), Op::LoadBand(0), Op::In(two)],
+        vec![Op::LoadBand(0), Op::Median(two)],
         vec![Op::LoadBand(0), Op::Arctan2],
     ] {
-        let err = ExprProgram::try_from_pointwise_ops(ops.clone(), vec![1]).unwrap_err();
-        assert!(err.contains("underflow"), "{ops:?}: {err}");
+        let err = bytecode_err(ops.clone(), &[1]);
+        assert_eq!(*err.kind(), CompileErrorKind::InvalidBytecode, "{ops:?}");
+        assert!(err.message().contains("underflow"), "{ops:?}: {err}");
     }
 }
 
 #[test]
-fn try_from_pointwise_ops_rejects_stack_overflow() {
+fn from_ops_rejects_stack_overflow_and_computes_depth() {
     let mut ops = vec![Op::PushConst(1.0); MAX_VM_STACK + 1];
     ops.extend(std::iter::repeat_n(Op::Add, MAX_VM_STACK));
-    let err = ExprProgram::try_from_pointwise_ops(ops, vec![]).unwrap_err();
-    assert!(err.contains("exceeds limit"), "{err}");
+    let err = bytecode_err(ops, &[]);
+    assert_eq!(
+        *err.kind(),
+        CompileErrorKind::LimitExceeded {
+            what: Limit::StackDepth,
+            got: MAX_VM_STACK + 1,
+            max: MAX_VM_STACK
+        }
+    );
 
     // Exactly MAX_VM_STACK deep is fine.
     let mut ops = vec![Op::PushConst(1.0); MAX_VM_STACK];
     ops.extend(std::iter::repeat_n(Op::Add, MAX_VM_STACK - 1));
-    let prog = ExprProgram::try_from_pointwise_ops(ops, vec![]).unwrap();
-    assert_eq!(prog.max_depth as usize, MAX_VM_STACK);
+    let prog = PointwiseProgram::from_ops(ops, vec![]).unwrap();
+    assert_eq!(usize::from(prog.depth), MAX_VM_STACK);
     assert_eq!(prog.eval(&[]), MAX_VM_STACK as f32);
-}
+    let mut out = [0.0f32; 3];
+    prog.eval_row::<3>(&[], &mut RowScratch::new(), &mut out);
+    assert_eq!(out, [MAX_VM_STACK as f32; 3]);
 
-#[test]
-fn try_from_pointwise_ops_rejects_bad_band_and_stage_refs() {
-    let err = ExprProgram::try_from_pointwise_ops(vec![Op::LoadBand(1)], vec![1]).unwrap_err();
-    assert!(err.contains("LoadBand(1) out of range"), "{err}");
-    let err = ExprProgram::try_from_pointwise_ops(vec![Op::LoadBand(0)], vec![]).unwrap_err();
-    assert!(err.contains("out of range"), "{err}");
-    let err = ExprProgram::try_from_pointwise_ops(vec![Op::LoadStage(0)], vec![1]).unwrap_err();
-    assert!(err.contains("LoadStage(0) out of range"), "{err}");
-    let too_many: Vec<u16> = (1..=MAX_EXPR_BANDS as u16 + 1).collect();
-    assert!(ExprProgram::try_from_pointwise_ops(vec![Op::LoadBand(0)], too_many).is_err());
-}
-
-#[test]
-fn try_from_pointwise_ops_rejects_bad_final_depth_and_immediates() {
-    for (ops, needle) in [
-        (vec![], "exactly one"),
-        (vec![Op::PushConst(1.0), Op::PushConst(2.0)], "exactly one"),
-        (vec![Op::LoadBand(0), Op::In(0)], "In(0)"),
-        (vec![Op::LoadBand(0), Op::Median(0)], "Median(0)"),
-        (
-            vec![Op::LoadBand(0); 1]
-                .into_iter()
-                .chain([Op::Var(MAX_EXPR_BANDS as u8 + 1)])
-                .collect(),
-            "Var",
-        ),
-    ] {
-        let err = ExprProgram::try_from_pointwise_ops(ops.clone(), vec![1]).unwrap_err();
-        assert!(err.contains(needle), "{ops:?}: {err}");
-    }
-}
-
-#[test]
-#[should_panic(expected = "invalid bytecode")]
-fn from_pointwise_ops_panics_instead_of_reaching_the_evaluator() {
-    let _ = ExprProgram::from_pointwise_ops(vec![Op::LoadBand(0), Op::Add], vec![1], 8);
-}
-
-#[test]
-fn from_pointwise_ops_raises_an_underestimated_depth_hint() {
-    // (b1 + b2) * (b1 - b2) peaks at depth 3; a stale hint of 1 must not shrink the stack.
+    // (b1 + b2) * (b1 - b2) peaks at depth 3, computed rather than taken from the caller.
     let ops = vec![
         Op::LoadBand(0),
         Op::LoadBand(1),
@@ -1525,64 +1580,48 @@ fn from_pointwise_ops_raises_an_underestimated_depth_hint() {
         Op::Sub,
         Op::Mul,
     ];
-    let prog = ExprProgram::from_pointwise_ops(ops.clone(), vec![1, 2], 1);
-    assert_eq!(prog.max_depth, 3);
+    let prog = PointwiseProgram::from_ops(ops, mk_bands(&[1, 2])).unwrap();
+    assert_eq!(prog.depth, 3);
     let mut out = [0.0f32; 4];
-    prog.eval_row(&[[3.0; 4], [1.0; 4]], &mut out);
+    prog.eval_row(&[[3.0; 4], [1.0; 4]], &mut RowScratch::new(), &mut out);
     assert_eq!(out, [8.0; 4]);
-    // Larger hints are still honoured (cogzilla passes 8 / 16 for presets).
-    let prog = ExprProgram::from_pointwise_ops(ops, vec![1, 2], 16);
-    assert_eq!(prog.max_depth, 16);
-    prog.validate().unwrap();
 }
 
 #[test]
-fn compiled_programs_always_validate() {
-    for expr in [
-        "(b2 - b1) / (b2 + b1)",
-        "where(b1 > 0, in(b2, 1, 2, 3), median(b1, b2, b3))",
-        "focal_max(b1, 2) + grad(focal_mean(b2 * 2, 3))",
-        "where(focal_max(in(b2, 3, 8, 9), 4), nan, b1)",
-        "dx(dy(b1)) - focal_std(b1, 1)",
-    ] {
-        let prog = ExprProgram::compile(expr).unwrap();
-        prog.validate().unwrap_or_else(|e| panic!("{expr}: {e}"));
+fn from_ops_rejects_bad_band_and_stage_refs() {
+    let err = bytecode_err(vec![Op::LoadBand(1)], &[1]);
+    assert!(err.message().contains("LoadBand(1) out of range"), "{err}");
+    let err = bytecode_err(vec![Op::LoadBand(0)], &[]);
+    assert!(err.message().contains("out of range"), "{err}");
+    let err = bytecode_err(vec![Op::LoadStage(0)], &[1]);
+    assert_eq!(*err.kind(), CompileErrorKind::InvalidBytecode);
+    assert!(err.message().contains("LoadStage"), "{err}");
+    let err = bytecode_err(vec![Op::LoadBand(0)], &[2, 2]);
+    assert_eq!(*err.kind(), CompileErrorKind::InvalidBytecode);
+    assert!(err.message().contains("b2 is listed twice"), "{err}");
+    let too_many: Vec<u16> = (1..=MAX_EXPR_BANDS as u16 + 1).collect();
+    assert!(matches!(
+        bytecode_err(vec![Op::LoadBand(0)], &too_many).kind(),
+        CompileErrorKind::LimitExceeded {
+            what: Limit::Bands,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn from_ops_rejects_bad_final_depth() {
+    for ops in [vec![], vec![Op::PushConst(1.0), Op::PushConst(2.0)]] {
+        let err = bytecode_err(ops.clone(), &[1]);
+        assert!(err.message().contains("exactly one"), "{ops:?}: {err}");
     }
 }
 
 #[test]
-fn validate_rejects_hand_assembled_bad_programs() {
-    let good = ExprProgram::compile("focal_max(b1, 2) + b1").unwrap();
-    good.validate().unwrap();
-
-    let mut bad = good.clone();
-    bad.max_depth = 0;
-    assert!(bad.validate().unwrap_err().contains("max_depth"));
-
-    let mut bad = good.clone();
-    bad.stages[0].radius = 0;
-    assert!(bad.validate().unwrap_err().contains("radius"));
-
-    let mut bad = good.clone();
-    bad.halo_px = 1;
-    assert!(bad.validate().unwrap_err().contains("halo"));
-
-    let mut bad = good.clone();
-    bad.stages[0].input_ops = vec![Op::LoadStage(0)];
-    assert!(
-        bad.validate()
-            .unwrap_err()
-            .contains("LoadStage(0) out of range")
-    );
-
-    let mut bad = ExprProgram::compile("grad(b1)").unwrap();
-    bad.stages[0].radius = 2;
-    bad.halo_px = 2;
-    assert!(bad.validate().unwrap_err().contains("radius"));
-}
-
-#[test]
-fn try_from_pointwise_ops_rejects_non_pow2_mod_immediates() {
+fn immediates_are_validated_by_their_types() {
+    assert!(Arity::new(0).is_none());
+    assert!(Arity::new(Arity::MAX + 1).is_none());
+    assert_eq!(Arity::new(Arity::MAX).map(Arity::get), Some(16));
     for c in [
         41.0_f32,
         0.0,
@@ -1592,120 +1631,351 @@ fn try_from_pointwise_ops_rejects_non_pow2_mod_immediates() {
         1e-9,
         3.0,
         2.0e30,
+        2.0f32.powi(-21),
     ] {
-        let ops = vec![Op::LoadBand(0), Op::ModPow2(c)];
-        let err = ExprProgram::try_from_pointwise_ops(ops, vec![1]).unwrap_err();
-        assert!(err.contains("ModPow2"), "{c}: {err}");
+        assert!(Pow2::new(c).is_none(), "{c}");
     }
-    let ops = vec![Op::LoadBand(0), Op::ModPow2(8.0)];
-    assert!(ExprProgram::try_from_pointwise_ops(ops, vec![1]).is_ok());
+    for c in [8.0_f32, 0.5, 2.0f32.powi(-20), 2.0f32.powi(99)] {
+        assert_eq!(Pow2::new(c).map(Pow2::get), Some(c));
+    }
+    let ops = vec![Op::LoadBand(0), Op::ModPow2(Pow2::new(8.0).unwrap())];
+    let prog = PointwiseProgram::from_ops(ops, mk_bands(&[1])).unwrap();
+    assert_eq!(prog.eval(&[19.0]), 3.0);
+}
+
+/// Re-derive every invariant the constructors establish.
+fn check_invariants(prog: &Program) {
+    match prog {
+        Program::Pointwise(p) => {
+            assert_eq!(validate_ops(&p.ops, p.bands.len(), 0).unwrap(), p.depth);
+        }
+        Program::Spatial(s) => {
+            assert!(!s.stages.is_empty());
+            assert_eq!(
+                validate_ops(&s.ops, s.bands.len(), s.stages.len()).unwrap(),
+                s.depth
+            );
+            let mut halo = 0;
+            for (i, st) in s.stages.iter().enumerate() {
+                assert_eq!(
+                    validate_ops(&st.input_ops, s.bands.len(), i).unwrap(),
+                    st.input_depth
+                );
+                let in_halo = usize::from(st.out_halo) + st.op.halo();
+                halo = halo.max(in_halo);
+                for op in &st.input_ops {
+                    if let Op::LoadStage(dep) = op {
+                        assert!(usize::from(s.stages[usize::from(*dep)].out_halo) >= in_halo);
+                    }
+                }
+            }
+            assert_eq!(s.halo(), halo);
+            assert!((1..=Program::MAX_HALO).contains(&halo));
+        }
+    }
+    let bands = prog.bands();
+    for (i, b) in bands.iter().enumerate() {
+        assert!(!bands[..i].contains(b));
+    }
 }
 
 #[test]
-fn eval_ops_rect_scalar_tail_yields_nan_for_insufficient_stage_halo() {
-    // Stage plane has out_halo 0 < req_halo 1, so its row slice is the empty sentinel.
-    // The 64-px chunk loop yields NaN; the scalar tail (width 70 = 64 + 6) must too.
-    let ops = [Op::LoadStage(0)];
-    let stages = [ExprStage {
-        op: SpatialOp::Dx,
-        input_ops: vec![Op::LoadBand(0)],
-        input_max_depth: 1,
-        radius: 1,
-        out_halo: 0,
-    }];
-    let (rw, rh, full_w, full_h) = (70usize, 1usize, 72usize, 3usize);
-    let band = vec![1.0f32; full_w * full_h];
-    let band_planes: [&[f32]; 1] = [&band];
-    let stage_planes = [vec![0.0f32; 70]];
-    let ctx = EvalRectCtx {
-        band_planes: &band_planes,
-        full_w,
-        _full_h: full_h,
-        total_halo: 1,
-        stage_planes: &stage_planes,
-        stages: &stages,
-    };
-    let mut row_stack = Vec::new();
-    let mut row_out = [0.0f32; 64];
-    let mut out = vec![0.0f32; rw * rh];
-    eval_ops_rect(
-        &ops,
-        1,
-        &ctx,
-        EvalRectRegion { rw, rh, req_halo: 1 },
-        EvalRectScratch {
-            row_stack: &mut row_stack,
-            row_out: &mut row_out,
-        },
-        &mut out,
-    );
-    assert!(out.iter().all(|v| v.is_nan()));
+fn compiled_programs_satisfy_their_invariants() {
+    for expr in [
+        "(b2 - b1) / (b2 + b1)",
+        "where(b1 > 0, in(b2, 1, 2, 3), median(b1, b2, b3))",
+        "focal_max(b1, 2) + grad(focal_mean(b2 * 2, 3))",
+        "where(focal_max(in(b2, 3, 8, 9), 4), nan, b1)",
+        "dx(dy(b1)) - focal_std(b1, 1)",
+        "focal_max(b1, 1) + focal_max(focal_max(b2, 1) * 2, 5)",
+    ] {
+        check_invariants(&Program::compile(expr).unwrap());
+    }
+}
+
+/// Copy the `w x h` window at `(x0, y0)` out of a `full_w`-wide plane.
+fn crop(plane: &[f32], full_w: usize, x0: usize, y0: usize, w: usize, h: usize) -> Vec<f32> {
+    (0..h)
+        .flat_map(|y| plane[(y0 + y) * full_w + x0..][..w].iter().copied())
+        .collect()
 }
 
 #[test]
-fn observes_nan_includes_nan_ignoring_focal_ops() {
+fn unread_stages_with_less_halo_do_not_disturb_the_scalar_tail() {
+    // Audit repro: evaluating stage 2's input (halo 5) walks every earlier stage, including
+    // stage 0 (`focal_max(b1, 1)`, out_halo 0) which it never reads. The input rectangle is
+    // 80 px wide (one 64-px chunk plus a 16-px scalar tail).
+    let expr = "focal_max(b1, 1) + focal_max(focal_max(b2, 1) * 2, 5)";
+    let prog = spatial(expr);
+    assert_eq!(prog.halo(), 6);
+    assert_eq!(prog.stages[0].out_halo, 0);
+    let (out_w, out_h, halo) = (70usize, 3usize, 6usize);
+    let (fw, fh) = (out_w + 2 * halo, out_h + 2 * halo);
+    let b1: Vec<f32> = (0..fw * fh).map(|i| ((i * 37) % 101) as f32).collect();
+    let b2: Vec<f32> = (0..fw * fh).map(|i| ((i * 53) % 97) as f32).collect();
+    let mut got = vec![0.0f32; out_w * out_h];
+    Program::Spatial(prog)
+        .eval_plane(&[&b1, &b2], fw, fh, &mut got)
+        .unwrap();
+
+    let lhs = Program::compile("focal_max(b1, 1)").unwrap();
+    let rhs = Program::compile("focal_max(focal_max(b1, 1) * 2, 5)").unwrap();
+    let mut want_l = vec![0.0f32; out_w * out_h];
+    let mut want_r = vec![0.0f32; out_w * out_h];
+    let b1_crop = crop(&b1, fw, 5, 5, out_w + 2, out_h + 2);
+    lhs.eval_plane(&[&b1_crop], out_w + 2, out_h + 2, &mut want_l)
+        .unwrap();
+    rhs.eval_plane(&[&b2], fw, fh, &mut want_r).unwrap();
+    for i in 0..out_w * out_h {
+        assert_eq!(got[i], want_l[i] + want_r[i], "pixel {i}");
+    }
+}
+
+#[test]
+fn nan_strict_excludes_nan_observing_ops_and_windows() {
     for expr in [
         "focal_max(b1, 1)",
         "focal_min(b1, 1)",
         "focal_mean(b1, 1)",
         "focal_std(b1, 1)",
+        "grad(focal_mean(b1, 1))",
+        "where(b1 > 0, b1, 0)",
+        "isnan(b1)",
+        "isfinite(b1) + 1",
+        "isinf(b1)",
+        "in(b1, b2, 3)",
+        "grad(where(b1 > 0, b1, 0))",
     ] {
-        assert!(ExprProgram::compile(expr).unwrap().observes_nan(), "{expr}");
+        assert!(!Program::compile(expr).unwrap().nan_strict(), "{expr}");
     }
-    assert!(!ExprProgram::compile("b1 + 1").unwrap().observes_nan());
-    assert!(!ExprProgram::compile("grad(b1)").unwrap().observes_nan());
+    for expr in [
+        "b1 + 1",
+        "grad(b1)",
+        "dx(b1) * dy(b2)",
+        "median(b1, b2) % 4",
+    ] {
+        assert!(Program::compile(expr).unwrap().nan_strict(), "{expr}");
+    }
+    // `in` really does see past a NaN candidate.
+    let p = PointwiseProgram::compile("in(b1, b2, 3)").unwrap();
+    assert_eq!(p.eval(&[3.0, f32::NAN]), 1.0);
 }
 
 #[test]
-fn validate_rejects_depth_band_and_halo_gaps() {
-    let good = ExprProgram::compile("focal_max(b1, 2) + b1").unwrap();
-
-    let mut bad = good.clone();
-    bad.max_depth = MAX_VM_STACK as u8 + 1;
-    assert!(bad.validate().unwrap_err().contains("exceeds limit"));
-
-    let mut bad = good.clone();
-    bad.stages[0].input_max_depth = MAX_VM_STACK as u8 + 1;
-    assert!(bad.validate().unwrap_err().contains("input_max_depth"));
-
-    let mut bad = ExprProgram::compile("b1 + b2").unwrap();
-    bad.used_bands = vec![0, 2];
-    assert!(bad.validate().unwrap_err().contains("band 0"));
-
-    let mut bad = ExprProgram::compile("b1 + b2").unwrap();
-    bad.used_bands = vec![2, 2];
-    assert!(bad.validate().unwrap_err().contains("more than once"));
-
-    let mut bad = ExprProgram::compile("b1 + 1").unwrap();
-    bad.halo_px = 1;
-    assert!(bad.validate().unwrap_err().contains("spatial stage"));
-}
-
-#[test]
-fn compile_with_limit_respects_small_budgets() {
-    assert!(ExprProgram::compile_with_limit("b1", 0).is_err());
+fn compile_options_are_exact() {
+    let ops = |n| CompileOptions::new().max_ops(n);
+    let limit = |src: &str, opts: &CompileOptions| match Program::compile_with(src, opts)
+        .unwrap_err()
+        .kind()
+    {
+        CompileErrorKind::LimitExceeded { what, got, max } => (*what, *got, *max),
+        other => panic!("{src}: {other:?}"),
+    };
+    assert_eq!(limit("b1", &ops(0)), (Limit::Ops, 1, 0));
     // `b1 + b2` lowers to 3 ops.
-    assert!(ExprProgram::compile_with_limit("b1 + b2", 3).is_ok());
-    let err = ExprProgram::compile_with_limit("b1 + b2", 2).unwrap_err();
-    assert!(err.contains("max 2"), "{err}");
-    // The expression-length cap scales with the caller's budget, not the default one.
-    let long = ["b1"; 10].join("+");
-    assert!(ExprProgram::compile_with_limit(&long, 1).is_err());
+    assert!(Program::compile_with("b1 + b2", &ops(3)).is_ok());
+    assert_eq!(limit("b1 + b2", &ops(2)), (Limit::Ops, 3, 2));
+    // Below the default is enforced, not raised; above it is honoured.
+    let long = ["b1"; 200].join("+");
+    assert_eq!(limit(&long, &ops(256)), (Limit::Ops, 399, 256));
+    assert!(Program::compile_with(&long, &ops(399)).is_ok());
+    // The source limit is independent of the op limit.
+    let src_limit = CompileOptions::new().max_source_bytes(4);
+    assert_eq!(limit("b1 + b2", &src_limit), (Limit::SourceBytes, 7, 4));
+    assert!(Program::compile_with("b1+1", &src_limit).is_ok());
+    let wide = format!("b1{}", " ".repeat(CompileOptions::DEFAULT_MAX_SOURCE_BYTES));
+    assert_eq!(
+        limit(&wide, &CompileOptions::default()).0,
+        Limit::SourceBytes
+    );
 }
 
 #[test]
-fn scalar_eval_guards_against_oversized_max_depth() {
-    let mut prog = ExprProgram::compile("b1 + 1").unwrap();
-    assert_eq!(prog.eval(&[1.0]), 2.0);
-    prog.max_depth = MAX_VM_STACK as u8 + 1;
-    assert!(prog.eval(&[1.0]).is_nan());
-    assert!(prog.eval_by_band(&[1.0]).is_nan());
-    assert!(prog.eval_f64(&[1.0]).is_nan());
+fn compile_errors_carry_kinds_and_spans() {
+    let err = |src: &str| Program::compile(src).unwrap_err();
+    let e = err("b1 + nope");
+    assert_eq!(*e.kind(), CompileErrorKind::UnknownIdentifier);
+    assert_eq!(e.span(), Some(5..9));
+    let e = err("b0 * 2");
+    assert_eq!(*e.kind(), CompileErrorKind::UnknownIdentifier);
+    assert_eq!(e.span(), Some(0..2));
+    let e = err("b1 + frob(b2)");
+    assert_eq!(*e.kind(), CompileErrorKind::UnknownFunction);
+    assert_eq!(e.span(), Some(5..9));
+    let e = err("sqrt(b1, b2)");
+    assert_eq!(
+        *e.kind(),
+        CompileErrorKind::Arity {
+            expected: 1,
+            got: 2
+        }
+    );
+    assert_eq!(e.span(), Some(0..4));
+    let e = err("median()");
+    assert_eq!(
+        *e.kind(),
+        CompileErrorKind::Arity {
+            expected: 1,
+            got: 0
+        }
+    );
+    let e = err("focal_max(b1, b2)");
+    assert_eq!(*e.kind(), CompileErrorKind::InvalidArgument);
+    assert_eq!(e.span(), Some(0..9));
+    let e = err("focal_max(b1, 33)");
+    assert_eq!(*e.kind(), CompileErrorKind::InvalidArgument);
+    let e = err("focal_min(focal_max(b1, 20), 15)");
+    assert!(matches!(
+        e.kind(),
+        CompileErrorKind::LimitExceeded {
+            what: Limit::Halo,
+            got: 35,
+            max: 32
+        }
+    ));
+    let many_bands = (1..=17)
+        .map(|i| format!("b{i}"))
+        .collect::<Vec<_>>()
+        .join("+");
+    let e = err(&many_bands);
+    assert!(matches!(
+        e.kind(),
+        CompileErrorKind::LimitExceeded {
+            what: Limit::Bands,
+            got: 17,
+            max: 16
+        }
+    ));
+    assert_eq!(e.span(), Some(many_bands.len() - 3..many_bands.len()));
+    let e = err("b1 +");
+    assert_eq!(*e.kind(), CompileErrorKind::Syntax);
+    assert_eq!(e.span(), Some(4..4));
+    assert!(e.to_string().contains("(at bytes 4..4)"), "{e}");
+}
+
+#[test]
+fn spatial_programs_are_not_pointwise() {
+    let e = PointwiseProgram::compile("b1 + grad(b2)").unwrap_err();
+    assert_eq!(
+        *e.kind(),
+        CompileErrorKind::SpatialNotAllowed { op: "grad" }
+    );
+    assert_eq!(e.span(), Some(5..9));
+    let e = Program::compile("focal_std(b1, 2) - b1")
+        .unwrap()
+        .into_pointwise()
+        .unwrap_err();
+    assert_eq!(
+        *e.kind(),
+        CompileErrorKind::SpatialNotAllowed { op: "focal_std" }
+    );
+    let p = Program::compile("b1 * 2")
+        .unwrap()
+        .into_pointwise()
+        .unwrap();
+    assert_eq!(p.eval(&[2.0]), 4.0);
+}
+
+#[test]
+fn eval_plane_checks_sizes_before_touching_data() {
+    let pw = Program::compile("b1 + b2").unwrap();
+    let plane = [1.0f32; 4];
+    let mut out = [0.0f32; 4];
+    assert_eq!(
+        pw.eval_plane(&[&plane], 2, 2, &mut out),
+        Err(EvalError::BandCount {
+            expected: 2,
+            got: 1
+        })
+    );
+    assert_eq!(
+        pw.eval_plane(&[&plane, &plane[..3]], 2, 2, &mut out),
+        Err(EvalError::BufferLen { needed: 4, got: 3 })
+    );
+    assert_eq!(
+        pw.eval_plane(&[&plane, &plane], 2, 2, &mut out[..3]),
+        Err(EvalError::BufferLen { needed: 4, got: 3 })
+    );
+    pw.eval_plane(&[&plane, &plane], 2, 2, &mut out).unwrap();
+    assert_eq!(out, [2.0; 4]);
+
+    let sp = Program::compile("focal_mean(b1, 2)").unwrap();
+    assert_eq!(
+        sp.eval_plane(&[&plane], 3, 5, &mut out),
+        Err(EvalError::PlaneTooSmall {
+            width: 3,
+            height: 5,
+            halo: 2
+        })
+    );
+    // Exactly twice the halo: an empty output, nothing to do.
+    sp.eval_plane(&[&[]], 4, 4, &mut []).unwrap();
+    assert_eq!(
+        sp.eval_plane(&[&[]], usize::MAX, 5, &mut out),
+        Err(EvalError::DimensionOverflow)
+    );
+}
+
+#[test]
+#[should_panic(expected = "one value per band slot")]
+fn eval_asserts_one_value_per_slot() {
+    PointwiseProgram::compile("b1 + b2").unwrap().eval(&[1.0]);
+}
+
+#[test]
+#[should_panic(expected = "one row per band slot")]
+fn eval_row_asserts_one_row_per_slot() {
+    let mut out = [0.0f32; 4];
+    PointwiseProgram::compile("b1 + b2").unwrap().eval_row(
+        &[[1.0; 4]],
+        &mut RowScratch::new(),
+        &mut out,
+    );
+}
+
+#[test]
+fn eval_by_band_number_treats_absent_bands_as_nodata() {
+    let prog = PointwiseProgram::compile("b3 - b1").unwrap();
+    assert_eq!(prog.eval_by_band_number(&[1.0, 2.0, 5.0]), 4.0);
+    assert!(prog.eval_by_band_number(&[1.0, 2.0]).is_nan());
+}
+
+#[test]
+fn check_gpu_reports_why() {
+    PointwiseProgram::compile("(b2 - b1) / (b2 + b1)")
+        .unwrap()
+        .check_gpu()
+        .unwrap();
+    assert_eq!(
+        PointwiseProgram::compile("isnan(b1)").unwrap().check_gpu(),
+        Err(GpuUnsupported::Op(Op::IsNan))
+    );
+    let nine = (1..=9)
+        .map(|i| format!("b{i}"))
+        .collect::<Vec<_>>()
+        .join("+");
+    assert_eq!(
+        PointwiseProgram::compile(&nine).unwrap().check_gpu(),
+        Err(GpuUnsupported::TooManyBands { got: 9, max: 8 })
+    );
+    let long = ["b1"; 200].join("+");
+    let opts = CompileOptions::new().max_ops(1024);
+    let prog = Program::compile_with(&long, &opts)
+        .unwrap()
+        .into_pointwise()
+        .unwrap();
+    assert_eq!(
+        prog.check_gpu(),
+        Err(GpuUnsupported::TooManyOps { got: 399, max: 256 })
+    );
 }
 
 #[test]
 fn bitor_compiles_through_resolved_call_and_evaluates() {
-    let prog = ExprProgram::compile("b1 | b2").unwrap();
-    assert_eq!(prog.ops.last(), pointwise_op(ResolvedCall::BitOr).as_ref());
+    let prog = PointwiseProgram::compile("b1 | b2").unwrap();
+    assert_eq!(
+        prog.ops().last(),
+        pointwise_op(ResolvedCall::BitOr).as_ref()
+    );
     assert_eq!(prog.eval(&[12.0, 10.0]), 14.0);
 }

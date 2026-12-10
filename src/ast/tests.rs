@@ -1,18 +1,33 @@
-use super::{MAX_AST_DEPTH, MAX_AST_NODES, MAX_EXPR_TOKENS, ParseOptions, parse_expr, tokenize};
-use crate::point::Program as PointProgram;
-use crate::vm::ExprProgram;
+use super::{
+    MAX_AST_DEPTH, MAX_AST_NODES, MAX_EXPR_TOKENS, ParseOptions, parse_expr, subspan, tokenize,
+};
+use crate::error::{CompileErrorKind, Limit};
+use crate::numexpr::NumexprProgram as PointProgram;
+use crate::vm::{CompileOptions, PointwiseProgram, Program};
+
+/// The first output of a numexpr program over `bands`.
+fn first(pt: &PointProgram, bands: &[f64]) -> f64 {
+    pt.outputs().next().unwrap().eval(bands)
+}
+
+fn limit_of(kind: &CompileErrorKind) -> Option<Limit> {
+    match kind {
+        CompileErrorKind::LimitExceeded { what, .. } => Some(*what),
+        _ => None,
+    }
+}
 
 fn eval_both(expr: &str, bands_f64: &[f64]) -> (f32, f64) {
-    let vm = ExprProgram::compile(expr)
+    let vm = PointwiseProgram::compile(expr)
         .unwrap_or_else(|e| panic!("expr_vm failed to compile `{expr}`: {e}"));
     let pt = PointProgram::parse(expr, bands_f64.len())
         .unwrap_or_else(|e| panic!("point_expr failed to parse `{expr}`: {e}"));
     let vm_bands: Vec<f32> = vm
-        .used_bands
+        .bands()
         .iter()
-        .map(|&b| bands_f64[(b - 1) as usize] as f32)
+        .map(|b| bands_f64[b.index0()] as f32)
         .collect();
-    (vm.eval(&vm_bands), pt.eval(0, bands_f64))
+    (vm.eval(&vm_bands), first(&pt, bands_f64))
 }
 
 #[test]
@@ -222,7 +237,7 @@ fn expr_vm_and_point_expr_documented_divergences_and_shared_rejections() {
     ];
     for bad in rejected {
         assert!(
-            ExprProgram::compile(bad).is_err(),
+            Program::compile(bad).is_err(),
             "expr_vm should reject `{bad}`"
         );
         assert!(
@@ -256,7 +271,7 @@ fn expr_dialect_corpus_signed_zero_tiny_mod_case_and_shift_width() {
 
     // 2. Tiny power-of-two `%` divisor (`2^-40 = 9.094947e-13 < 1e-12`):
     // TileF32 (`expr_vm`) must apply the `< 1e-12` divisor guard and return NaN.
-    let vm_tiny = ExprProgram::compile("b1 % 9.094947e-13").unwrap();
+    let vm_tiny = PointwiseProgram::compile("b1 % 9.094947e-13").unwrap();
     assert!(vm_tiny.eval(&[1.5]).is_nan());
 
     // 3. `1 << 32` dialect expectation:
@@ -301,7 +316,7 @@ fn expr_dialect_corpus_signed_zero_tiny_mod_case_and_shift_width() {
 
     // 7. PointF64 result policy on infinite band input (non-NaN triggers nan_to_num).
     let pt_inf = PointProgram::parse("b1 + 1", 1).unwrap();
-    assert_eq!(pt_inf.eval(0, &[f64::INFINITY]), f64::MAX);
+    assert_eq!(first(&pt_inf, &[f64::INFINITY]), f64::MAX);
 }
 
 /// Run `f` on a thread with a deliberately small stack so a recursion regression overflows.
@@ -326,8 +341,14 @@ fn million_term_flat_chain_errors_without_stack_overflow() {
     on_small_stack(|| {
         let expr = vec!["b1"; 1_000_000].join("+");
         let err = parse_expr(&expr, ParseOptions::expr_vm()).unwrap_err();
-        assert!(err.contains("tokens") || err.contains("deeper"), "{err}");
-        assert!(crate::vm::ExprProgram::compile_with_limit(&expr, usize::MAX).is_err());
+        assert!(
+            matches!(limit_of(err.kind()), Some(Limit::Tokens | Limit::AstDepth)),
+            "{err}"
+        );
+        let unbounded = CompileOptions::new()
+            .max_ops(usize::MAX)
+            .max_source_bytes(usize::MAX);
+        assert!(Program::compile_with(&expr, &unbounded).is_err());
         assert!(PointProgram::parse(&expr, 1).is_err());
     });
 }
@@ -338,7 +359,7 @@ fn flat_chain_beyond_tree_depth_limit_errors() {
         // Fits within the token budget but exceeds MAX_AST_DEPTH.
         let expr = vec!["b1"; MAX_AST_DEPTH + 1].join("-");
         let err = parse_expr(&expr, ParseOptions::expr_vm()).unwrap_err();
-        assert!(err.contains("deeper than"), "{err}");
+        assert_eq!(limit_of(err.kind()), Some(Limit::AstDepth), "{err}");
         // Just under the limit still parses (and drops) fine on a small stack.
         let ok = vec!["b1"; MAX_AST_DEPTH / 2].join("-");
         parse_expr(&ok, ParseOptions::expr_vm()).unwrap();
@@ -349,14 +370,14 @@ fn flat_chain_beyond_tree_depth_limit_errors() {
 fn wide_call_beyond_node_limit_errors() {
     let expr = format!("f({})", vec!["1"; MAX_AST_NODES + 1].join(","));
     let err = parse_expr(&expr, ParseOptions::expr_vm()).unwrap_err();
-    assert!(err.contains("AST nodes"), "{err}");
+    assert_eq!(limit_of(err.kind()), Some(Limit::AstNodes), "{err}");
 }
 
 #[test]
 fn tokenizer_rejects_oversized_input() {
     let expr = "( ".repeat(MAX_EXPR_TOKENS + 1);
     let err = tokenize(&expr).unwrap_err();
-    assert!(err.contains("tokens"), "{err}");
+    assert_eq!(limit_of(err.kind()), Some(Limit::Tokens), "{err}");
 }
 
 #[test]
@@ -367,5 +388,39 @@ fn raised_max_depth_is_clamped_for_unary_plus_chains() {
     };
     let src = format!("{}1", "+".repeat(100_000));
     let err = parse_expr(&src, opts).unwrap_err();
-    assert!(err.contains("nests deeper"), "{err}");
+    assert_eq!(limit_of(err.kind()), Some(Limit::Nesting), "{err}");
+}
+
+#[test]
+fn tokens_carry_byte_spans() {
+    let toks = tokenize("b1 ** 2.5e1 // x").unwrap();
+    let spans: Vec<_> = toks.iter().map(|(_, span)| span.clone()).collect();
+    assert_eq!(spans, [0..2, 3..5, 6..11, 12..14, 15..16]);
+}
+
+#[test]
+fn syntax_errors_point_at_the_offending_token() {
+    let opts = ParseOptions::expr_vm();
+    let cases: &[(&str, std::ops::Range<usize>)] = &[
+        ("b1 +", 4..4),
+        ("(b1 + b2", 8..8),
+        ("b1 b2", 3..5),
+        ("b1 = b2", 3..4),
+        ("b1 $ b2", 3..4),
+        ("b1 + )", 5..6),
+        ("sqrt(b1, ", 9..9),
+    ];
+    for (src, span) in cases {
+        let err = parse_expr(src, opts).unwrap_err();
+        assert_eq!(*err.kind(), CompileErrorKind::Syntax, "{src}: {err}");
+        assert_eq!(err.span(), Some(span.clone()), "{src}: {err}");
+    }
+}
+
+#[test]
+fn subspan_locates_only_true_sub_slices() {
+    let src = "b1 + b2";
+    assert_eq!(subspan(src, &src[5..7]), Some(5..7));
+    let elsewhere = String::from("b2");
+    assert_eq!(subspan(src, &elsewhere), None);
 }
