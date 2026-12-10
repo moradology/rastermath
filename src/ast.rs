@@ -650,9 +650,11 @@ pub(crate) fn tokenize(s: &str) -> Result<Tokens<'_>, CompileError> {
             continue;
         }
         if out.len() >= MAX_EXPR_TOKENS {
+            // Span the whole next character so the range stays on UTF-8 boundaries.
+            let width = s[i..].chars().next().map_or(1, char::len_utf8);
             return Err(
                 CompileError::limit(Limit::Tokens, out.len() + 1, MAX_EXPR_TOKENS)
-                    .with_span(Some(i..i + 1)),
+                    .with_span(Some(i..i + width)),
             );
         }
         let tok_start = i;

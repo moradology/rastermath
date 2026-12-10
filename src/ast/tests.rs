@@ -381,6 +381,15 @@ fn tokenizer_rejects_oversized_input() {
 }
 
 #[test]
+fn token_limit_span_stays_on_char_boundary() {
+    let expr = format!("{}é", "( ".repeat(MAX_EXPR_TOKENS));
+    let err = tokenize(&expr).unwrap_err();
+    assert_eq!(limit_of(err.kind()), Some(Limit::Tokens), "{err}");
+    let span = err.span().expect("span");
+    assert_eq!(&expr[span], "é");
+}
+
+#[test]
 fn raised_max_depth_is_clamped_for_unary_plus_chains() {
     let opts = ParseOptions {
         max_depth: usize::MAX,
