@@ -1641,3 +1641,17 @@ fn eval_ops_rect_scalar_tail_yields_nan_for_insufficient_stage_halo() {
     );
     assert!(out.iter().all(|v| v.is_nan()));
 }
+
+#[test]
+fn observes_nan_includes_nan_ignoring_focal_ops() {
+    for expr in [
+        "focal_max(b1, 1)",
+        "focal_min(b1, 1)",
+        "focal_mean(b1, 1)",
+        "focal_std(b1, 1)",
+    ] {
+        assert!(ExprProgram::compile(expr).unwrap().observes_nan(), "{expr}");
+    }
+    assert!(!ExprProgram::compile("b1 + 1").unwrap().observes_nan());
+    assert!(!ExprProgram::compile("grad(b1)").unwrap().observes_nan());
+}

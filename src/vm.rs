@@ -2182,14 +2182,24 @@ impl ExprProgram {
     }
 
     /// True if the program can observe `NaN` (nodata) inputs via `where`, `isnan`, `isfinite`
-    /// or `isinf`, so callers must not pre-mask nodata pixels.
+    /// or `isinf`, or through a NaN-ignoring focal window (`focal_max`, `focal_min`,
+    /// `focal_mean`, `focal_std`), so callers must not pre-mask nodata pixels.
     pub fn observes_nan(&self) -> bool {
         let is_nan_op = |op: &Op| matches!(op, Op::Where | Op::IsNan | Op::IsFinite | Op::IsInf);
+        let ignores_nan = |op: SpatialOp| {
+            matches!(
+                op,
+                SpatialOp::FocalMax
+                    | SpatialOp::FocalMin
+                    | SpatialOp::FocalMean
+                    | SpatialOp::FocalStd
+            )
+        };
         self.ops.iter().any(is_nan_op)
             || self
                 .stages
                 .iter()
-                .any(|s| s.input_ops.iter().any(is_nan_op))
+                .any(|s| ignores_nan(s.op) || s.input_ops.iter().any(is_nan_op))
     }
 
     /// Name of the first spatial operator in this program (used in `400` error diagnostics).
