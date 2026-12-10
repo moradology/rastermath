@@ -1600,3 +1600,44 @@ fn try_from_pointwise_ops_rejects_non_pow2_mod_immediates() {
     let ops = vec![Op::LoadBand(0), Op::ModPow2(8.0)];
     assert!(ExprProgram::try_from_pointwise_ops(ops, vec![1]).is_ok());
 }
+
+#[test]
+fn eval_ops_rect_scalar_tail_yields_nan_for_insufficient_stage_halo() {
+    // Stage plane has out_halo 0 < req_halo 1, so its row slice is the empty sentinel.
+    // The 64-px chunk loop yields NaN; the scalar tail (width 70 = 64 + 6) must too.
+    let ops = [Op::LoadStage(0)];
+    let stages = [ExprStage {
+        op: SpatialOp::Dx,
+        input_ops: vec![Op::LoadBand(0)],
+        input_max_depth: 1,
+        radius: 1,
+        out_halo: 0,
+    }];
+    let (rw, rh, full_w, full_h) = (70usize, 1usize, 72usize, 3usize);
+    let band = vec![1.0f32; full_w * full_h];
+    let band_planes: [&[f32]; 1] = [&band];
+    let stage_planes = [vec![0.0f32; 70]];
+    let ctx = EvalRectCtx {
+        band_planes: &band_planes,
+        full_w,
+        _full_h: full_h,
+        total_halo: 1,
+        stage_planes: &stage_planes,
+        stages: &stages,
+    };
+    let mut row_stack = Vec::new();
+    let mut row_out = [0.0f32; 64];
+    let mut out = vec![0.0f32; rw * rh];
+    eval_ops_rect(
+        &ops,
+        1,
+        &ctx,
+        EvalRectRegion { rw, rh, req_halo: 1 },
+        EvalRectScratch {
+            row_stack: &mut row_stack,
+            row_out: &mut row_out,
+        },
+        &mut out,
+    );
+    assert!(out.iter().all(|v| v.is_nan()));
+}

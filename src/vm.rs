@@ -2667,12 +2667,16 @@ fn eval_ops_rect(
                 |slot| {
                     band_row_slices
                         .get(slot as usize)
-                        .map_or(f32::NAN, |r| r[x])
+                        .and_then(|r| r.get(x))
+                        .copied()
+                        .unwrap_or(f32::NAN)
                 },
                 |idx| {
                     stage_row_slices
                         .get(idx as usize)
-                        .map_or(f32::NAN, |r| r[x])
+                        .and_then(|r| r.get(x))
+                        .copied()
+                        .unwrap_or(f32::NAN)
                 },
             );
         }
