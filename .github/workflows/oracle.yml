@@ -20,7 +20,9 @@ jobs:
       - name: regenerate fixture with pinned numexpr 2.14.1 / numpy 2.5.5
         run: >-
           uv run --python 3.12 --with numexpr==2.14.1 --with numpy==2.5.5
-          python tools/oracle/numexpr_oracle.py tests/fixtures/numexpr_oracle.tsv
-      - name: fixture is up to date
-        run: git diff --exit-code -- tests/fixtures
-      - run: cargo test --test numexpr_oracle
+          python tools/oracle/numexpr_oracle.py "$RUNNER_TEMP/numexpr_oracle.tsv"
+      # Not a bitwise diff: libm results (e.g. tanh) can differ by 1 ulp between machines.
+      - name: replay freshly generated numexpr output
+        run: cargo test --test numexpr_oracle
+        env:
+          NUMEXPR_ORACLE_FIXTURE: ${{ runner.temp }}/numexpr_oracle.tsv
