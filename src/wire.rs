@@ -30,8 +30,8 @@ pub const GPU_MAX_OPS: usize = 256;
 /// (dense: entry `i` has opcode `i`).
 pub const OPCODES: &[(&str, u32)] = crate::vm::GPU_WIRE_OPCODES;
 
-/// Generated WGSL `switch` cases for the declared math operations, spliced into the WGSL
-/// backend (`common_expr_vm.wgsl`).
+/// Generated WGSL `switch` cases for the declared math operations, spliced into a WGSL GPU
+/// shader backend.
 pub const WGSL_SWITCH_CASES: &str = crate::ops::PILOT_WGSL_SWITCH_CASES;
 
 /// The divisor of [`Op::ModPow2`]: a normal, positive power of two in `[2^-20, 1e30]`.
@@ -56,6 +56,7 @@ impl Pow2 {
     const MAX: f32 = 1.0e30;
 
     /// `c` if it is a normal power of two in `[2^-20, 1e30]`.
+    #[inline]
     pub const fn new(c: f32) -> Option<Self> {
         if c.is_normal() && c >= Self::MIN && c <= Self::MAX && c.to_bits() & 0x007f_ffff == 0 {
             Some(Self(c))
@@ -65,6 +66,7 @@ impl Pow2 {
     }
 
     /// The divisor.
+    #[inline]
     pub const fn get(self) -> f32 {
         self.0
     }
@@ -88,6 +90,7 @@ impl Arity {
     pub const MAX: u8 = MAX_EXPR_BANDS as u8;
 
     /// `n` if it is in `1..=16`.
+    #[inline]
     pub const fn new(n: u8) -> Option<Self> {
         match NonZeroU8::new(n) {
             Some(nz) if n <= Self::MAX => Some(Self(nz)),
@@ -96,6 +99,7 @@ impl Arity {
     }
 
     /// The operand count.
+    #[inline]
     pub const fn get(self) -> u8 {
         self.0.get()
     }

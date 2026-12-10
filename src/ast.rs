@@ -74,12 +74,13 @@ impl ExprDialect {
     /// Canonical parser options for this dialect.
     pub(crate) const fn parse_options(self) -> ParseOptions {
         match self {
-            Self::PointF64 => ParseOptions::point_expr(),
-            Self::TileF32 => ParseOptions::expr_vm(),
+            Self::PointF64 => ParseOptions::point_f64(),
+            Self::TileF32 => ParseOptions::tile_f32(),
         }
     }
 
     /// Whether this dialect accepts the bare `nan` identifier literal.
+    #[inline]
     pub const fn allows_nan_literal(self) -> bool {
         match self {
             Self::PointF64 => false,
@@ -330,7 +331,7 @@ pub(crate) enum ResolvedCall {
 impl ResolvedCall {
     /// Whether this call yields a boolean (`0.0` / `1.0`) result given whether its arguments
     /// are boolean. Shared by both lowerers so unary `~` resolves identically to logical NOT
-    /// versus bitwise integer NOT in `expr_vm` and `point_expr`.
+    /// versus bitwise integer NOT in [`crate::vm`] and [`crate::numexpr`].
     pub(crate) const fn returns_bool(self, arg_bools: &[bool]) -> bool {
         if let Some(b) = pilot_returns_bool(self, arg_bools) {
             return b;
@@ -416,13 +417,13 @@ pub(crate) struct ParseOptions {
 
 impl Default for ParseOptions {
     fn default() -> Self {
-        Self::expr_vm()
+        Self::tile_f32()
     }
 }
 
 impl ParseOptions {
     /// Options for the tile rendering VM.
-    pub(crate) const fn expr_vm() -> Self {
+    pub(crate) const fn tile_f32() -> Self {
         Self {
             allow_caret_pow: true,
             max_depth: MAX_PARSE_DEPTH,
@@ -430,7 +431,7 @@ impl ParseOptions {
     }
 
     /// Options for the strict numexpr f64 evaluator.
-    pub(crate) const fn point_expr() -> Self {
+    pub(crate) const fn point_f64() -> Self {
         Self {
             allow_caret_pow: false,
             max_depth: MAX_PARSE_DEPTH,

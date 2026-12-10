@@ -17,7 +17,7 @@ pub(crate) fn maximum(a: Scalar, b: Scalar) -> Scalar {
     if a.is_nan() || b.is_nan() { Scalar::NAN } else { a.max(b) }
 }
 
-/// Guarded tile-rendering division shared by scalar `Op::Div` and `bandmath` presets.
+/// Guarded tile-rendering division for scalar `Op::Div`.
 #[inline(always)]
 pub(crate) fn tile_div(n: Scalar, d: Scalar) -> Scalar {
     if d.abs() < Scalar::from(DIV_EPSILON) { Scalar::NAN } else { n / d }
@@ -236,8 +236,8 @@ pub(super) fn eval_ops_scalar(
                 stack[sp - 1] *= stack[sp];
             }
             // Tile-rendering division-by-zero policy: near-zero denominators (`|d| < 1e-12`)
-            // yield `NaN` (transparent/nodata pixel) matching `common_expr_vm.wgsl`.
-            // Note: `point_expr::Program` intentionally uses IEEE-754 `f64` division +
+            // yield `NaN` (transparent/nodata pixel) matching GPU WGSL backends.
+            // Note: `NumexprProgram` intentionally uses IEEE-754 `f64` division +
             // NumPy `nan_to_num` (`1/0 -> f64::MAX`, `0/0 -> 0.0`) for TiTiler parity.
             Op::Div => {
                 sp -= 1;

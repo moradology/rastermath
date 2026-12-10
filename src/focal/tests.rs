@@ -40,7 +40,7 @@ fn sobel_differences_opposing_large_taps_before_adding() {
 }
 
 #[test]
-fn focal_scratch_releases_oversized_buffers_after_wide_eval_1686() {
+fn focal_scratch_releases_oversized_buffers_after_wide_eval() {
     let out_w = 4096;
     let out_h = 2;
     let radius = 32;

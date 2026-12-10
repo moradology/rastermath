@@ -68,16 +68,19 @@ impl CompileError {
     }
 
     /// The error category.
+    #[inline]
     pub fn kind(&self) -> &CompileErrorKind {
         &self.kind
     }
 
     /// Byte range of the offending source text, when the error points at one.
+    #[inline]
     pub fn span(&self) -> Option<Range<usize>> {
         self.span.clone()
     }
 
     /// The human-readable message, without the span.
+    #[inline]
     pub fn message(&self) -> &str {
         &self.message
     }

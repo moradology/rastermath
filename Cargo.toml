@@ -9,7 +9,14 @@ description = "Raster band-math expression parser, SIMD bytecode VM, focal ops, 
 readme = "README.md"
 keywords = ["raster", "gis", "band-math", "simd", "expression"]
 categories = ["science::geo", "algorithms", "mathematics"]
-include = ["/src/**", "/tests/**", "/Cargo.toml", "/README.md", "/LICENSE"]
+include = [
+    "/src/**",
+    "/tests/**",
+    "!/tests/fixtures/**",
+    "/Cargo.toml",
+    "/README.md",
+    "/LICENSE",
+]
 
 [package.metadata.docs.rs]
 all-features = true

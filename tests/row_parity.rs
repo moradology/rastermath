@@ -57,6 +57,21 @@ fn row_parity_on_edge_bit_patterns() {
 fn row_parity_replays_fuzz_corpus() {
     let exprs = row_parity::exprs();
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz");
+    let seed_dir = root.join("seeds/row_parity");
+    if !seed_dir.exists() {
+        let required = std::env::var_os("CI").is_some()
+            || std::env::var_os("RASTERMATH_REQUIRE_FUZZ_SEEDS").is_some();
+        assert!(
+            !required,
+            "committed seed dir {} is missing in CI",
+            seed_dir.display()
+        );
+        eprintln!(
+            "skipping fuzz seed replay: {} not present (packaged crate)",
+            seed_dir.display()
+        );
+        return;
+    }
     let mut seeds = 0usize;
     for dir in [
         "seeds/row_parity",

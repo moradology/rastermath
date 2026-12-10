@@ -302,14 +302,14 @@ fn round_uses_ties_to_even() {
         assert_eq!(
             out,
             vec![Some(expected)],
-            "point_expr round({input}) expected {expected}"
+            "numexpr round({input}) expected {expected}"
         );
     }
 }
 
 #[test]
 fn logical_not_over_predicates_and_boolean_where() {
-    // Issue #1184: `~` over isnan/isfinite/isinf and boolean where() must be logical NOT,
+    // `~` over isnan/isfinite/isinf and boolean where() must be logical NOT,
     // matching the tile VM instead of returning bitwise integer NOT (!1 = -2, !0 = -1).
     let valid = [Some(5.0), Some(2.0)];
     let one_valid = |e: &str| run(e, &valid).unwrap().0[0];

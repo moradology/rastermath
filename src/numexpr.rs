@@ -318,12 +318,14 @@ impl NumexprProgram {
     /// Whether every part is plain arithmetic and the first math functions (`sqrt`, `log`,
     /// `floor`, ...), whose result type band math can read from the text alone. Comparisons,
     /// bit operations, `//`, `where` and the like make this false.
+    #[inline]
     pub fn arithmetic_only(&self) -> bool {
         self.arithmetic_only
     }
 
     /// The type of the results stacked, over bands of whole numbers, as numexpr and numpy
     /// give it: bools if every result is a comparison, doubles if any is, whole otherwise.
+    #[inline]
     pub fn kind(&self) -> Kind {
         self.parts
             .iter()
@@ -333,6 +335,7 @@ impl NumexprProgram {
     }
 
     /// The results, in source order.
+    #[inline]
     pub fn outputs(&self) -> impl ExactSizeIterator<Item = Output<'_>> {
         self.parts.iter().map(Output)
     }
@@ -340,11 +343,13 @@ impl NumexprProgram {
 
 impl<'a> Output<'a> {
     /// The text of this part, as written (trimmed).
+    #[inline]
     pub fn source(&self) -> &'a str {
         &self.0.source
     }
 
     /// The numexpr result type of this part.
+    #[inline]
     pub fn kind(&self) -> Kind {
         self.0.kind
     }
@@ -358,8 +363,9 @@ impl<'a> Output<'a> {
     /// arithmetic produces a non-finite result (`1/0`, `-1/0`, `0/0`, `sqrt(-1)`), this
     /// evaluator applies NumPy's `nan_to_num` (`0/0` -> `0.0`, `+inf` -> `f64::MAX`,
     /// `-inf` -> `f64::MIN`) for rio-tiler / TiTiler parity. By contrast, tile rendering
-    /// ([`Program`](crate::Program) and `common_expr_vm.wgsl`) returns `NaN` when
+    /// ([`Program`](crate::Program) and GPU WGSL backends) returns `NaN` when
     /// `|denom| < 1e-12`, so divide-by-zero pixels render as transparent/nodata.
+    #[inline]
     pub fn eval(&self, bands: &[f64]) -> f64 {
         let part = self.0;
         let Some(v) = part.node.eval(bands) else {

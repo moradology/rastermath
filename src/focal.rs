@@ -35,6 +35,7 @@ impl Radius {
     pub const MAX: u8 = 32;
 
     /// `r` if it is in `1..=32`.
+    #[inline]
     pub const fn new(r: u8) -> Option<Self> {
         match NonZeroU8::new(r) {
             Some(nz) if r <= Self::MAX => Some(Self(nz)),
@@ -43,6 +44,7 @@ impl Radius {
     }
 
     /// The radius in pixels.
+    #[inline]
     pub const fn get(self) -> usize {
         self.0.get() as usize
     }
@@ -103,6 +105,7 @@ pub enum SpatialOp {
 
 impl SpatialOp {
     /// Canonical function name as written in expressions.
+    #[inline]
     pub const fn name(self) -> &'static str {
         match self {
             Self::Window { stat, .. } => match stat {
@@ -121,6 +124,7 @@ impl SpatialOp {
 
     /// Border (pixels) the input needs on every side of the output: the radius, or `1` for
     /// gradients.
+    #[inline]
     pub const fn halo(self) -> usize {
         match self {
             Self::Window { radius, .. } => radius.get(),
@@ -358,7 +362,7 @@ impl<A> Default for MonoidScratch<A> {
 
 /// Maximum aggregate byte capacity retained in thread-local [`FOCAL_SCRATCH`] across all
 /// monoid scratch buffers (`4 MiB`). Keeps `512×512` radius-32 focal tiles zero-alloc while
-/// releasing oversized `4096`-wide bbox/export scratch on drop (#1686).
+/// releasing oversized `4096`-wide bbox/export scratch on drop.
 const MAX_FOCAL_SCRATCH_BYTES: usize = 4 * 1024 * 1024;
 
 impl<T> MonoidScratch<T> {

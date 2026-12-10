@@ -19,9 +19,9 @@ fn limit_of(kind: &CompileErrorKind) -> Option<Limit> {
 
 fn eval_both(expr: &str, bands_f64: &[f64]) -> (f32, f64) {
     let vm = PointwiseProgram::compile(expr)
-        .unwrap_or_else(|e| panic!("expr_vm failed to compile `{expr}`: {e}"));
+        .unwrap_or_else(|e| panic!("tile VM failed to compile `{expr}`: {e}"));
     let pt = PointProgram::parse(expr, bands_f64.len())
-        .unwrap_or_else(|e| panic!("point_expr failed to parse `{expr}`: {e}"));
+        .unwrap_or_else(|e| panic!("numexpr failed to parse `{expr}`: {e}"));
     let vm_bands: Vec<f32> = vm
         .bands()
         .iter()
@@ -31,7 +31,7 @@ fn eval_both(expr: &str, bands_f64: &[f64]) -> (f32, f64) {
 }
 
 #[test]
-fn expr_vm_and_point_expr_agree_on_shared_corpus() {
+fn tile_vm_and_numexpr_agree_on_shared_corpus() {
     // 4 bands with clean integer values (so bitwise, shift, floor-div, mod, and
     // arithmetic are exact in both f32 and f64).
     let bands = [77.0_f64, 81.0, 4.0, 21824.0];
@@ -103,7 +103,7 @@ fn expr_vm_and_point_expr_agree_on_shared_corpus() {
         "isfinite(b1)",
         "isnan(b1)",
         "isinf(b1)",
-        // Logical NOT over predicates, boolean `where`, and boolean combinations (#1184)
+        // Logical NOT over predicates, boolean `where`, and boolean combinations
         "~isfinite(b1)",
         "~isnan(b1)",
         "~isinf(b1)",
@@ -130,11 +130,11 @@ fn expr_vm_and_point_expr_agree_on_shared_corpus() {
         let (vm_val, pt_val) = eval_both(expr, &bands);
         assert_eq!(
             vm_val as f64, pt_val,
-            "exact parity mismatch for `{expr}`: expr_vm={vm_val}, point_expr={pt_val}"
+            "exact parity mismatch for `{expr}`: tile_vm={vm_val}, numexpr={pt_val}"
         );
     }
 
-    // Predicate & logical-NOT parity over non-finite inputs (NaN, +inf, -inf) (#1184).
+    // Predicate & logical-NOT parity over non-finite inputs (NaN, +inf, -inf).
     let nonfinite_exprs = [
         "isfinite(b1)",
         "isnan(b1)",
@@ -150,7 +150,7 @@ fn expr_vm_and_point_expr_agree_on_shared_corpus() {
             let (vm_val, pt_val) = eval_both(expr, &[sample]);
             assert_eq!(
                 vm_val as f64, pt_val,
-                "non-finite parity mismatch for `{expr}` on {sample}: expr_vm={vm_val}, point_expr={pt_val}"
+                "non-finite parity mismatch for `{expr}` on {sample}: tile_vm={vm_val}, numexpr={pt_val}"
             );
         }
     }
@@ -184,16 +184,16 @@ fn expr_vm_and_point_expr_agree_on_shared_corpus() {
         let tol = 1e-5 * pt_val.abs().max(1.0);
         assert!(
             diff <= tol,
-            "float parity mismatch for `{expr}`: expr_vm={vm_val}, point_expr={pt_val}, diff={diff}, tol={tol}"
+            "float parity mismatch for `{expr}`: tile_vm={vm_val}, numexpr={pt_val}, diff={diff}, tol={tol}"
         );
     }
 }
 
 #[test]
-fn expr_vm_and_point_expr_documented_divergences_and_shared_rejections() {
+fn tile_vm_and_numexpr_documented_divergences_and_shared_rejections() {
     // Intentional divergence 1: division-by-zero guard.
-    // - expr_vm returns NaN (transparent/nodata pixel in tile rendering) when |denom| < 1e-12.
-    // - point_expr applies numpy `nan_to_num` when all referenced bands are finite
+    // - tile VM returns NaN (transparent/nodata pixel in tile rendering) when |denom| < 1e-12.
+    // - numexpr applies numpy `nan_to_num` when all referenced bands are finite
     //   (1/0 -> f64::MAX, 0/0 -> 0.0).
     let (vm_inf, pt_inf) = eval_both("b1 / b2", &[1.0, 0.0]);
     assert!(vm_inf.is_nan());
@@ -203,8 +203,8 @@ fn expr_vm_and_point_expr_documented_divergences_and_shared_rejections() {
     assert!(vm_nan.is_nan());
     assert_eq!(pt_nan, 0.0);
 
-    // Unified `round` on exact half-way values (#932):
-    // Both `expr_vm` (`f32::round_ties_even`), `point_expr` (`f64::round_ties_even`),
+    // Unified `round` on exact half-way values:
+    // Both the tile VM (`f32::round_ties_even`), numexpr (`f64::round_ties_even`),
     // and WGSL `round()` (spec §17.4.37) use round-half-to-even (matching NumPy).
     for (input, expected) in [
         (-2.5, -2.0),
@@ -216,15 +216,15 @@ fn expr_vm_and_point_expr_documented_divergences_and_shared_rejections() {
         let (vm_half, pt_half) = eval_both("round(b1)", &[input]);
         assert_eq!(
             vm_half as f64, expected,
-            "expr_vm round({input}) expected {expected}, got {vm_half}"
+            "tile_vm round({input}) expected {expected}, got {vm_half}"
         );
         assert_eq!(
             pt_half, expected,
-            "point_expr round({input}) expected {expected}, got {pt_half}"
+            "numexpr round({input}) expected {expected}, got {pt_half}"
         );
     }
 
-    // Shared syntax rejections via the unified `expr_ast` parser:
+    // Shared syntax rejections via the unified parser:
     let rejected = [
         "b1 < b2 < 3",
         "b1 > 100 | b2 > 5",
@@ -238,11 +238,11 @@ fn expr_vm_and_point_expr_documented_divergences_and_shared_rejections() {
     for bad in rejected {
         assert!(
             Program::compile(bad).is_err(),
-            "expr_vm should reject `{bad}`"
+            "tile VM should reject `{bad}`"
         );
         assert!(
             PointProgram::parse(bad, 2).is_err(),
-            "point_expr should reject `{bad}`"
+            "numexpr should reject `{bad}`"
         );
     }
 }
@@ -259,18 +259,18 @@ fn expr_dialect_corpus_signed_zero_tiny_mod_case_and_shift_width() {
         let (vm_val, pt_val) = eval_both("arctan2(b1, b2)", &[y, x]);
         assert!(
             ((vm_val as f64) - expected).abs() < 1e-5,
-            "expr_vm arctan2({y}, {x}): got {vm_val}, expected {expected}"
+            "tile_vm arctan2({y}, {x}): got {vm_val}, expected {expected}"
         );
         assert!(
             (pt_val - expected).abs() < 1e-12,
-            "point_expr arctan2({y}, {x}): got {pt_val}, expected {expected}"
+            "numexpr arctan2({y}, {x}): got {pt_val}, expected {expected}"
         );
         assert_eq!(vm_val.is_sign_negative(), expected.is_sign_negative());
         assert_eq!(pt_val.is_sign_negative(), expected.is_sign_negative());
     }
 
     // 2. Tiny power-of-two `%` divisor (`2^-40 = 9.094947e-13 < 1e-12`):
-    // TileF32 (`expr_vm`) must apply the `< 1e-12` divisor guard and return NaN.
+    // TileF32 must apply the `< 1e-12` divisor guard and return NaN.
     let vm_tiny = PointwiseProgram::compile("b1 % 9.094947e-13").unwrap();
     assert!(vm_tiny.eval(&[1.5]).is_nan());
 
@@ -292,7 +292,7 @@ fn expr_dialect_corpus_signed_zero_tiny_mod_case_and_shift_width() {
     assert_eq!(pt_not, 1.0);
 
     // 5. Denominator guard boundary `1e-12 <= |d| < 1e-6` (both signs):
-    // Both `expr_vm` and `point_expr` return finite agreeing quotients; `|d| < 1e-12` -> NaN in `expr_vm`.
+    // Both evaluators return finite agreeing quotients; `|d| < 1e-12` -> NaN in tile VM.
     for d in [1e-9_f64, -1e-9_f64, 1e-7_f64, -1e-7_f64] {
         let (vm_q, pt_q) = eval_both("b1 / b2", &[1.0, d]);
         assert!(vm_q.is_finite(), "expected finite for d={d}, got {vm_q}");
@@ -340,7 +340,7 @@ fn on_small_stack<T>(f: impl FnOnce() -> T) -> T {
 fn million_term_flat_chain_errors_without_stack_overflow() {
     on_small_stack(|| {
         let expr = vec!["b1"; 1_000_000].join("+");
-        let err = parse_expr(&expr, ParseOptions::expr_vm()).unwrap_err();
+        let err = parse_expr(&expr, ParseOptions::tile_f32()).unwrap_err();
         assert!(
             matches!(limit_of(err.kind()), Some(Limit::Tokens | Limit::AstDepth)),
             "{err}"
@@ -358,18 +358,18 @@ fn flat_chain_beyond_tree_depth_limit_errors() {
     on_small_stack(|| {
         // Fits within the token budget but exceeds MAX_AST_DEPTH.
         let expr = vec!["b1"; MAX_AST_DEPTH + 1].join("-");
-        let err = parse_expr(&expr, ParseOptions::expr_vm()).unwrap_err();
+        let err = parse_expr(&expr, ParseOptions::tile_f32()).unwrap_err();
         assert_eq!(limit_of(err.kind()), Some(Limit::AstDepth), "{err}");
         // Just under the limit still parses (and drops) fine on a small stack.
         let ok = vec!["b1"; MAX_AST_DEPTH / 2].join("-");
-        parse_expr(&ok, ParseOptions::expr_vm()).unwrap();
+        parse_expr(&ok, ParseOptions::tile_f32()).unwrap();
     });
 }
 
 #[test]
 fn wide_call_beyond_node_limit_errors() {
     let expr = format!("f({})", vec!["1"; MAX_AST_NODES + 1].join(","));
-    let err = parse_expr(&expr, ParseOptions::expr_vm()).unwrap_err();
+    let err = parse_expr(&expr, ParseOptions::tile_f32()).unwrap_err();
     assert_eq!(limit_of(err.kind()), Some(Limit::AstNodes), "{err}");
 }
 
@@ -393,7 +393,7 @@ fn token_limit_span_stays_on_char_boundary() {
 fn raised_max_depth_is_clamped_for_unary_plus_chains() {
     let opts = ParseOptions {
         max_depth: usize::MAX,
-        ..ParseOptions::expr_vm()
+        ..ParseOptions::tile_f32()
     };
     let src = format!("{}1", "+".repeat(100_000));
     let err = parse_expr(&src, opts).unwrap_err();
@@ -409,7 +409,7 @@ fn tokens_carry_byte_spans() {
 
 #[test]
 fn syntax_errors_point_at_the_offending_token() {
-    let opts = ParseOptions::expr_vm();
+    let opts = ParseOptions::tile_f32();
     let cases: &[(&str, std::ops::Range<usize>)] = &[
         ("b1 +", 4..4),
         ("(b1 + b2", 8..8),

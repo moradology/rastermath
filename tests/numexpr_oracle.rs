@@ -14,7 +14,6 @@
 use rastermath::NumexprProgram;
 use std::collections::BTreeMap;
 
-const FIXTURE: &str = include_str!("fixtures/numexpr_oracle.tsv");
 /// numexpr and Rust's libm are different libms; they agree to a few ulps.
 const TRANSCENDENTAL_ULPS: u64 = 4;
 
@@ -52,9 +51,30 @@ fn agrees(expr: &str, got: f64, want: f64) -> bool {
 
 #[test]
 fn numexpr_oracle_fixture_matches() {
-    let fresh = std::env::var_os("NUMEXPR_ORACLE_FIXTURE")
-        .map(|p| std::fs::read_to_string(p).expect("read NUMEXPR_ORACLE_FIXTURE"));
-    let fixture: &str = fresh.as_deref().unwrap_or(FIXTURE);
+    let fixture = if let Some(path) = std::env::var_os("NUMEXPR_ORACLE_FIXTURE") {
+        std::fs::read_to_string(&path).expect("read NUMEXPR_ORACLE_FIXTURE")
+    } else {
+        let default_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/numexpr_oracle.tsv");
+        match std::fs::read_to_string(&default_path) {
+            Ok(data) => data,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let required = std::env::var_os("CI").is_some()
+                    || std::env::var_os("RASTERMATH_REQUIRE_ORACLE").is_some();
+                assert!(
+                    !required,
+                    "oracle fixture {} is missing in CI",
+                    default_path.display()
+                );
+                eprintln!(
+                    "skipping numexpr oracle replay: {} not present (packaged crate)",
+                    default_path.display()
+                );
+                return;
+            }
+            Err(e) => panic!("read {}: {e}", default_path.display()),
+        }
+    };
     let mut failures: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     let mut cases = 0usize;
     let mut cache: Option<(&str, usize, NumexprProgram)> = None;

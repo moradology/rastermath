@@ -12,7 +12,7 @@ fn pilot_case_requires_exact_infinity() {
     assert!(!PilotCase::matches(-f64::MAX, f64::NEG_INFINITY, TILE_REL));
 }
 
-/// Every declared case through `point_expr`, the scalar VM, and the row VM under every tile
+/// Every declared case through `numexpr`, the scalar VM, and the row VM under every tile
 /// spelling. Rows run each case alone (4 SIMD lanes plus a scalar tail) and all cases
 /// interleaved, so the `wasm32` `simd128` kernel, its exceptional-value fallback, and the
 /// scalar tail all see every input. CI also runs this on `wasm32` with and without `simd128`.

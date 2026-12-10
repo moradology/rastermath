@@ -83,7 +83,7 @@ fn compiles_and_evaluates_titiler_expressions() {
 }
 
 #[test]
-fn expr_vm_safety_precedence_and_nan_propagation() {
+fn tile_vm_safety_precedence_and_nan_propagation() {
     // -b1^2 must be -(b1^2) = -9, not (-3)^2 = +9; 2^-3 must be 0.125
     let p = PointwiseProgram::compile("-b1^2").unwrap();
     assert!((p.eval(&[3.0]) - (-9.0)).abs() < 1e-6);
@@ -206,7 +206,7 @@ fn eval_row_matches_scalar_eval_across_all_ops() {
     let std1 = PointwiseProgram::compile("std(b1)").unwrap();
     assert_eq!(std1.eval(&[42.0]), 0.0);
     assert!(std1.eval(&[f32::NAN]).is_nan());
-    // Audit #68 #1: population variance/stdev (ddof=0) matching numpy.var / numpy.std
+    // Population variance/stdev (ddof=0) matching numpy.var / numpy.std
     let var2 = PointwiseProgram::compile("var(b1, b2)").unwrap();
     let std2 = PointwiseProgram::compile("std(b1, b2)").unwrap();
     assert!((var2.eval(&[10.0, 20.0]) - 25.0).abs() < 1e-6);
@@ -901,7 +901,7 @@ fn eval_by_band_uses_1based_band_numbers_not_slot_order() {
 }
 
 #[test]
-fn fast_atan_and_atan2_match_ieee_within_half_microradian_1324() {
+fn fast_atan_and_atan2_match_ieee_within_half_microradian() {
     let mut max_atan_err = 0.0f64;
     for i in -50_000..=50_000 {
         let x = (i as f32) * 0.001_37;
@@ -950,7 +950,7 @@ fn fast_atan_and_atan2_match_ieee_within_half_microradian_1324() {
 }
 
 #[test]
-fn stage_scratch_is_bounded_after_oversized_focal_eval_1629() {
+fn stage_scratch_is_bounded_after_oversized_focal_eval() {
     let prog = Program::compile("focal_mean(b1, 3)").unwrap();
     let halo = prog.halo();
     // 1200 x 1200 interior -> a single f32 stage plane is ~5.76 MiB (> 4 MiB budget).
@@ -974,7 +974,7 @@ fn stage_scratch_is_bounded_after_oversized_focal_eval_1629() {
 fn functional_bit_ops_propagate_returns_bool_for_unary_not() {
     use crate::numexpr::NumexprProgram as PointProgram;
 
-    // Boolean operands: `~` must lower to logical NOT (`Op::BitNot`) and match `point_expr`.
+    // Boolean operands: `~` must lower to logical NOT (`Op::BitNot`) and match `numexpr`.
     let logical_cases: &[(&str, [f32; 2], f32)] = &[
         ("~bitand(b1 > 0, b2 > 0)", [1.0, 1.0], 0.0),
         ("~bitand(b1 > 0, b2 > 0)", [1.0, 0.0], 1.0),
@@ -999,7 +999,7 @@ fn functional_bit_ops_propagate_returns_bool_for_unary_not() {
         let vm_val = vm.eval(&bands);
         assert_eq!(
             vm_val, expected,
-            "expr_vm mismatch for `{expr}` on {bands:?}"
+            "tile_vm mismatch for `{expr}` on {bands:?}"
         );
 
         let pt = PointProgram::parse(expr, 2).unwrap();
@@ -1011,7 +1011,7 @@ fn functional_bit_ops_propagate_returns_bool_for_unary_not() {
         assert_eq!(
             f64::from(vm_val),
             pt_val,
-            "point_expr parity mismatch for `{expr}` on {bands:?}"
+            "numexpr parity mismatch for `{expr}` on {bands:?}"
         );
     }
 
@@ -1036,7 +1036,7 @@ fn functional_bit_ops_propagate_returns_bool_for_unary_not() {
     }
 
     // Non-boolean (and mixed) operands: `~` must lower to bitwise integer NOT (`Op::BitNotInt`)
-    // and match `point_expr`.
+    // and match `numexpr`.
     let bitwise_cases: &[(&str, [f32; 2], f32)] = &[
         ("~bitand(b1, b2)", [6.0, 3.0], -3.0),     // ~(6 & 3) = ~2 = -3
         ("~bitor(b1, b2)", [6.0, 3.0], -8.0),      // ~(6 | 3) = ~7 = -8
@@ -1056,7 +1056,7 @@ fn functional_bit_ops_propagate_returns_bool_for_unary_not() {
         let vm_val = vm.eval(&bands);
         assert_eq!(
             vm_val, expected,
-            "expr_vm mismatch for `{expr}` on {bands:?}"
+            "tile_vm mismatch for `{expr}` on {bands:?}"
         );
 
         let pt = PointProgram::parse(expr, 2).unwrap();
@@ -1068,7 +1068,7 @@ fn functional_bit_ops_propagate_returns_bool_for_unary_not() {
         assert_eq!(
             f64::from(vm_val),
             pt_val,
-            "point_expr parity mismatch for `{expr}` on {bands:?}"
+            "numexpr parity mismatch for `{expr}` on {bands:?}"
         );
     }
 }
@@ -1312,7 +1312,7 @@ fn backend_contract_and_modpow2_overflow_parity() {
 }
 
 #[test]
-fn fast_tan_asin_acos_hyperbolics_accuracy_and_edge_cases_1324() {
+fn fast_tan_asin_acos_hyperbolics_accuracy_and_edge_cases() {
     // 1. tan(x): dense sweep across [-100, 100] + special values
     let mut max_tan_rel = 0.0f64;
     for i in -20_000..=20_000 {
@@ -1479,7 +1479,7 @@ fn fast_tan_asin_acos_hyperbolics_accuracy_and_edge_cases_1324() {
 }
 
 #[test]
-fn transcendental_rows_match_scalar_and_edge_cases_1324() {
+fn transcendental_rows_match_scalar_and_edge_cases() {
     let inputs: [f32; 17] = [
         0.0,
         -0.0,
@@ -1771,6 +1771,11 @@ fn compile_options_are_exact() {
         CompileErrorKind::LimitExceeded { what, got, max } => (*what, *got, *max),
         other => panic!("{src}: {other:?}"),
     };
+    assert_eq!(ops(3).max_ops_limit(), 3);
+    assert_eq!(
+        CompileOptions::default().max_source_bytes_limit(),
+        CompileOptions::DEFAULT_MAX_SOURCE_BYTES
+    );
     assert_eq!(limit("b1", &ops(0)), (Limit::Ops, 1, 0));
     // `b1 + b2` lowers to 3 ops.
     assert!(Program::compile_with("b1 + b2", &ops(3)).is_ok());

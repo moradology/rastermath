@@ -2,10 +2,10 @@
 //! Point bindings are declared only for calls supported by the point dialect.
 //!
 //! All backend bindings — canonical name and dialect-specific aliases, arity, operand-dependent
-//! result kind / boolean propagation, `point_expr` (`f64`) lowering and evaluation, `expr_vm`
-//! (`f32`) lowering, scalar/row dispatch (including explicit bindings to specialized SIMD/fast
-//! kernels), GPU wire opcode IDs, WGSL switch-case generation, and the cross-backend test
-//! cases in `PILOT_EXPR_CASES` — derive from `with_pilot_expr_ops!`.
+//! result kind / boolean propagation, [`crate::numexpr`] (`f64`) lowering and evaluation,
+//! [`crate::vm`] (`f32`) lowering, scalar/row dispatch (including explicit bindings to specialized
+//! SIMD/fast kernels), GPU wire opcode IDs, WGSL switch-case generation, and the cross-backend
+//! test cases in `PILOT_EXPR_CASES` — derive from `with_pilot_expr_ops!`.
 
 /// Declare the shared operations for each backend and the differential tests.
 ///
@@ -16,7 +16,7 @@ macro_rules! with_pilot_expr_ops {
         $callback! {
             $( [ $($ctx)* ] )?
             // VM variant (optionally `as ResolvedCallVariant`), name, tile-only aliases, arity,
-            // result kind, plain in point_expr, point binding, scalar kernel, row kernel, wire ID, WGSL.
+            // result kind, plain in numexpr, point binding, scalar kernel, row kernel, wire ID, WGSL.
             // Cases give literal point and tile results, or just the tile result for TileOnly().
             // Point evaluation applies nan_to_num to non-finite results from non-NaN inputs.
             Sqrt: "sqrt", [], Unary, AlwaysDouble, true,
@@ -174,7 +174,7 @@ macro_rules! with_pilot_expr_ops {
                     [12.0, 10.0] => 8.0, 8.0;
                     [-1.0, 6.0] => 6.0, 6.0;
                     [-8.0, -3.0] => -8.0, -8.0;
-                    // `point_expr` takes whole numbers only; tiles truncate toward zero.
+                    // `numexpr` takes whole numbers only; tiles truncate toward zero.
                     [2.5, 3.0] => 0.0, 2.0;
                     [f64::INFINITY, 1.0] => 0.0, f32::NAN;
                     [f64::NAN, 1.0] => f64::NAN, f32::NAN;
@@ -204,7 +204,7 @@ macro_rules! with_pilot_expr_ops {
                 Shift(Left), eval_shl, Elementwise(eval_shl), 49, "eval_shift_f32(a, b, true)", cases[
                     [1.0, 3.0] => 8.0, 8.0;
                     [5.0, 2.0] => 20.0, 20.0;
-                    // `point_expr` uses 64-bit shifts; tiles use 32-bit shifts.
+                    // `numexpr` uses 64-bit shifts; tiles use 32-bit shifts.
                     [1.0, 32.0] => 4_294_967_296.0, 0.0;
                     [f64::NAN, 1.0] => f64::NAN, f32::NAN;
                 ];
@@ -357,7 +357,7 @@ macro_rules! emit_pilot_wgsl {
             $point_kind:ident($($point_arg:tt)*), $vm_scalar:path, $vm_row_kind:ident($($vm_row_arg:tt)*), $wire:literal, $wgsl_expr:literal, cases $cases:tt;)*
     ) => {
         /// Generated WGSL `switch` cases for the declared expression operations, spliced into
-        /// the WGSL backend (`common_expr_vm.wgsl`) at compile/init time.
+        /// a WGSL GPU shader backend at compile/init time.
         pub(crate) const PILOT_WGSL_SWITCH_CASES: &str = concat!(
             $( pilot_wgsl_case_str!($variant, $arity, $wire, $wgsl_expr), )*
         );
@@ -386,7 +386,7 @@ pub(crate) mod cases {
         pub args: &'static [f64],
         /// Expected point result for operations that support the point dialect.
         pub point: f64,
-        /// Tile rendering (`expr_vm` scalar and row, WGSL).
+        /// Tile rendering (CPU scalar/row VM and WGSL).
         pub tile: f32,
     }
 

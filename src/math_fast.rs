@@ -1,14 +1,27 @@
-//! Shared scalar fast-math helpers for the tile VM. Their accuracy is not part of the API.
+//! Fast scalar `f32` math kernels used by the tile VM.
+//!
+//! Each function guarantees exact IEEE-754 handling of `NaN`, `±inf`, and signed zeros along
+//! with its documented maximum error bound (`< 0.01 dB` for [`fast_db_from_power`],
+//! `< 5e-7 rad` for [`fast_atan_f32`] and [`fast_atan2_f32`]). Exact bit patterns within those
+//! error bounds are not part of the semver contract and may improve across releases.
 
-/// Near-zero denominator guard shared by `expr_vm`, `bandmath`, and `common_expr_vm.wgsl`.
+/// Near-zero denominator guard shared by the tile VM and GPU WGSL backends.
 /// Tile rendering maps `|denom| < DIV_EPSILON` to `NaN` (transparent/nodata pixel).
 pub(crate) const DIV_EPSILON: f32 = 1e-12;
 
-/// Fast IEEE-754 `10 * log10(power)` for SAR gamma-naught linear power -> decibels (dB).
-/// Accurate to `< 0.004 dB` across the entire positive `f32` range (far tighter than 8-bit PNG quantization)
-/// and ~5x faster than `libm::log10f`, fully inlineable and branch-minimal.
+/// Fast IEEE-754 `10 * log10(power)` for linear power to decibels (dB).
+///
+/// Accurate to `< 0.01 dB` across the entire positive `f32` range (including subnormals),
+/// returning `NaN` for `power <= 0.0` or `NaN` and `+inf` for `+inf`.
+///
+/// ```
+/// use rastermath::math_fast::fast_db_from_power;
+///
+/// assert!((fast_db_from_power(100.0) - 20.0).abs() < 0.01);
+/// assert!(fast_db_from_power(0.0).is_nan());
+/// ```
 #[inline(always)]
-pub(crate) fn fast_db_from_power(power: f32) -> f32 {
+pub fn fast_db_from_power(power: f32) -> f32 {
     if power <= 0.0 || power.is_nan() {
         return f32::NAN;
     }
@@ -50,10 +63,16 @@ fn fast_atan_unit_f32(z: f32) -> f32 {
     z * p
 }
 
-/// Fast, branchless `atan(x)` accurate to `< 2e-7` rad across all finite `f32`, with exact
-/// IEEE-754 handling of `NaN` and `±inf` (#1324).
+/// Fast, branchless `atan(x)` accurate to `< 5e-7` rad across all finite `f32`, with exact
+/// IEEE-754 handling of `NaN`, `±inf`, and `±0.0`.
+///
+/// ```
+/// use rastermath::math_fast::fast_atan_f32;
+///
+/// assert!((fast_atan_f32(1.0) - core::f32::consts::FRAC_PI_4).abs() < 5e-7);
+/// ```
 #[inline(always)]
-pub(crate) fn fast_atan_f32(x: f32) -> f32 {
+pub fn fast_atan_f32(x: f32) -> f32 {
     if !x.is_finite() {
         return x.atan();
     }
@@ -66,10 +85,16 @@ pub(crate) fn fast_atan_f32(x: f32) -> f32 {
     r.copysign(x)
 }
 
-/// Fast, branchless `atan2(y, x)` accurate to `< 2e-7` rad across all finite `(y, x)`, with exact
-/// IEEE-754 handling of `NaN`, `±inf`, and `(±0, ±0)` (#1324).
+/// Fast, branchless `atan2(y, x)` accurate to `< 5e-7` rad across all finite `(y, x)`, with exact
+/// IEEE-754 handling of `NaN`, `±inf`, and `(±0, ±0)`.
+///
+/// ```
+/// use rastermath::math_fast::fast_atan2_f32;
+///
+/// assert!((fast_atan2_f32(1.0, 1.0) - core::f32::consts::FRAC_PI_4).abs() < 5e-7);
+/// ```
 #[inline(always)]
-pub(crate) fn fast_atan2_f32(y: f32, x: f32) -> f32 {
+pub fn fast_atan2_f32(y: f32, x: f32) -> f32 {
     if !x.is_finite() || !y.is_finite() {
         return y.atan2(x);
     }

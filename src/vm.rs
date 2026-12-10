@@ -74,13 +74,14 @@ pub enum Backend {
     CpuF32,
     /// The CPU `f64` numexpr evaluator ([`NumexprProgram`](crate::NumexprProgram)).
     CpuF64,
-    /// The GPU WGSL `f32` stack VM (`common_expr_vm.wgsl`), fed by
+    /// The GPU WGSL `f32` stack VM, fed by
     /// [`PointwiseProgram::check_gpu`] programs.
     GpuWgsl,
 }
 
 impl Backend {
     /// Front-end syntax and function-resolution dialect.
+    #[inline]
     pub const fn dialect(self) -> ExprDialect {
         match self {
             Self::CpuF32 | Self::GpuWgsl => ExprDialect::TileF32,
@@ -89,6 +90,7 @@ impl Backend {
     }
 
     /// Native scalar evaluation precision.
+    #[inline]
     pub const fn precision(self) -> Precision {
         match self {
             Self::CpuF32 | Self::GpuWgsl => Precision::F32,
@@ -97,6 +99,7 @@ impl Backend {
     }
 
     /// Division-by-zero and non-finite result policy.
+    #[inline]
     pub const fn arithmetic(self) -> Arithmetic {
         match self {
             Self::CpuF32 | Self::GpuWgsl => Arithmetic::Tile {
@@ -107,6 +110,7 @@ impl Backend {
     }
 
     /// Integer bit width of bitwise and shift operators (`bit(x, k)` takes `0..32` everywhere).
+    #[inline]
     pub const fn bitwise_width(self) -> u8 {
         match self {
             Self::CpuF32 | Self::GpuWgsl => 32,
@@ -115,6 +119,7 @@ impl Backend {
     }
 
     /// Maximum distinct input bands (`None`: bounded by the caller's band count).
+    #[inline]
     pub const fn max_bands(self) -> Option<usize> {
         match self {
             Self::CpuF32 => Some(MAX_EXPR_BANDS),
@@ -124,6 +129,7 @@ impl Backend {
     }
 
     /// Bytecode instruction budget.
+    #[inline]
     pub const fn max_ops(self) -> OpBudget {
         match self {
             Self::CpuF32 => OpBudget::Default(CompileOptions::DEFAULT_MAX_OPS),
@@ -133,16 +139,19 @@ impl Backend {
     }
 
     /// Whether spatial neighbourhood operators (`focal_*`, `dx`, `dy`, `grad`) are supported.
+    #[inline]
     pub const fn spatial_ops(self) -> bool {
         matches!(self, Self::CpuF32)
     }
 
     /// Whether `^` is accepted as an exponentiation alias for `**`.
+    #[inline]
     pub const fn caret_pow(self) -> bool {
         self.dialect().parse_options().allow_caret_pow
     }
 
     /// Whether the bare `nan` identifier literal is accepted.
+    #[inline]
     pub const fn nan_literal(self) -> bool {
         self.dialect().allows_nan_literal()
     }
@@ -749,7 +758,7 @@ fn eval_pow_row_wasm(lhs: &mut [f32], rhs: &[f32]) {
 }
 
 /// Fast scalar `exp(x)` for `f32` via Cody-Waite `ln(2)` range reduction and degree-6 Taylor
-/// polynomial (`<= 2 ULP` across normal outputs; exact `0.0` / `+inf` / `NaN` handling, #1324).
+/// polynomial (`<= 2 ULP` across normal outputs; exact `0.0` / `+inf` / `NaN` handling).
 #[inline(always)]
 fn fast_exp_f32(x: f32) -> f32 {
     if x.is_nan() {
@@ -787,7 +796,7 @@ fn fast_exp_f32(x: f32) -> f32 {
 
 /// Fast scalar `tan(x)` for `f32` via 3-part Cody-Waite `pi/2` range reduction and minimax
 /// `sin(r)` / `cos(r)` polynomials on `[-pi/4, pi/4]` (`|x| <= 6400`; `NaN` for non-finite,
-/// `x.tan()` fallback for huge finite angles, #1324).
+/// `x.tan()` fallback for huge finite angles).
 #[inline(always)]
 pub(crate) fn fast_tan_f32(x: f32) -> f32 {
     if !x.is_finite() {
@@ -842,7 +851,7 @@ fn fast_asin_poly_f32(z: f32) -> f32 {
 }
 
 /// Fast scalar `asin(x)` for `f32` using half-angle reduction at `|x| = 0.5` and Cephes minimax
-/// polynomial (`< 5e-7` rad across `[-1, 1]`; `NaN` for `|x| > 1` or `NaN`, #1324).
+/// polynomial (`< 5e-7` rad across `[-1, 1]`; `NaN` for `|x| > 1` or `NaN`).
 #[inline(always)]
 pub(crate) fn fast_asin_f32(x: f32) -> f32 {
     let a = x.abs();
@@ -863,7 +872,7 @@ pub(crate) fn fast_asin_f32(x: f32) -> f32 {
 
 /// Fast scalar `acos(x)` for `f32` using half-angle reduction at `|x| = 0.5` and Cephes minimax
 /// polynomial (`< 5e-7` rad across `[-1, 1]`, cancellation-free near `x = 1.0`; `NaN` for
-/// `|x| > 1` or `NaN`, #1324).
+/// `|x| > 1` or `NaN`).
 #[inline(always)]
 pub(crate) fn fast_acos_f32(x: f32) -> f32 {
     let a = x.abs();
@@ -888,7 +897,7 @@ pub(crate) fn fast_acos_f32(x: f32) -> f32 {
 
 /// Fast scalar `sinh(x)` for `f32`: odd Taylor polynomial on `|x| < 1`, `0.5 * (e^|x| - e^-|x|)`
 /// via `fast_exp_f32` on `[1, 88]`, and half-argument squaring on `(88, 90]` so finite outputs up
-/// to `~89.416` do not overflow prematurely (`±inf` beyond, `NaN` propagated, #1324).
+/// to `~89.416` do not overflow prematurely (`±inf` beyond, `NaN` propagated).
 #[inline(always)]
 pub(crate) fn fast_sinh_f32(x: f32) -> f32 {
     if x.is_nan() {
@@ -913,7 +922,7 @@ pub(crate) fn fast_sinh_f32(x: f32) -> f32 {
 }
 
 /// Fast scalar `cosh(x)` for `f32`: `0.5 * (e^|x| + e^-|x|)` via `fast_exp_f32` on `|x| <= 88`,
-/// half-argument squaring on `(88, 90]`, `+inf` beyond, `NaN` propagated (#1324).
+/// half-argument squaring on `(88, 90]`, `+inf` beyond, `NaN` propagated.
 #[inline(always)]
 pub(crate) fn fast_cosh_f32(x: f32) -> f32 {
     if x.is_nan() {
@@ -933,7 +942,7 @@ pub(crate) fn fast_cosh_f32(x: f32) -> f32 {
 
 /// Fast scalar `tanh(x)` for `f32`: Padé [5/4] rational on `|x| < 0.5` (`< 1e-10` error, zero
 /// cancellation), `1 - 2 / (e^(2|x|) + 1)` on `[0.5, 9.02)` (monotonic up to saturation), and
-/// exact `±1.0` for `|x| >= 9.02` (including `±inf`; `NaN` propagated, #1324).
+/// exact `±1.0` for `|x| >= 9.02` (including `±inf`; `NaN` propagated).
 #[inline(always)]
 pub(crate) fn fast_tanh_f32(x: f32) -> f32 {
     if x.is_nan() {
@@ -993,7 +1002,7 @@ fn fast_exp_f32x4(x: core::arch::wasm32::v128) -> core::arch::wasm32::v128 {
 
 /// 4-wide `wasm32` `simd128` vectorized `tan(x)` via Cody-Waite `pi/2` range reduction and
 /// minimax `sin(r)` / `cos(r)` on `[-pi/4, pi/4]` (scalar `fast_tan_f32` fallback for non-finite
-/// or `|x| > 6400`, #1324).
+/// or `|x| > 6400`).
 #[cfg(all(
     target_arch = "wasm32",
     target_feature = "simd128",
@@ -1076,7 +1085,7 @@ fn eval_tan_row_wasm(s: &mut [f32]) {
     }
 }
 
-/// 4-wide `wasm32` `simd128` vectorized `asin(x)` (branchless, domain-safe, #1324).
+/// 4-wide `wasm32` `simd128` vectorized `asin(x)` (branchless, domain-safe).
 #[cfg(all(
     target_arch = "wasm32",
     target_feature = "simd128",
@@ -1133,7 +1142,7 @@ fn eval_asin_row_wasm(s: &mut [f32]) {
     }
 }
 
-/// 4-wide `wasm32` `simd128` vectorized `acos(x)` (branchless, domain-safe, #1324).
+/// 4-wide `wasm32` `simd128` vectorized `acos(x)` (branchless, domain-safe).
 #[cfg(all(
     target_arch = "wasm32",
     target_feature = "simd128",
@@ -1195,7 +1204,7 @@ fn eval_acos_row_wasm(s: &mut [f32]) {
 }
 
 /// 4-wide `wasm32` `simd128` vectorized `atan(x)` using A&S 4.4.49 minimax polynomial on `[0, 1]`
-/// (branchless; handles `±0.0`, `±inf`, and `NaN` in SIMD, #1324).
+/// (branchless; handles `±0.0`, `±inf`, and `NaN` in SIMD).
 #[cfg(all(
     target_arch = "wasm32",
     target_feature = "simd128",
@@ -1252,7 +1261,7 @@ fn eval_atan_row_wasm(s: &mut [f32]) {
 }
 
 /// 4-wide `wasm32` `simd128` vectorized `sinh(x)` (scalar `fast_sinh_f32` fallback for `|x| > 88`
-/// or `NaN`, #1324).
+/// or `NaN`).
 #[cfg(all(
     target_arch = "wasm32",
     target_feature = "simd128",
@@ -1310,7 +1319,7 @@ fn eval_sinh_row_wasm(s: &mut [f32]) {
 }
 
 /// 4-wide `wasm32` `simd128` vectorized `cosh(x)` (scalar `fast_cosh_f32` fallback for `|x| > 88`
-/// or `NaN`, #1324).
+/// or `NaN`).
 #[cfg(all(
     target_arch = "wasm32",
     target_feature = "simd128",
@@ -1355,7 +1364,7 @@ fn eval_cosh_row_wasm(s: &mut [f32]) {
 }
 
 /// 4-wide `wasm32` `simd128` vectorized `tanh(x)` (100% branchless; Padé [5/4] for `|x| < 0.5`,
-/// `1 - 2 / (e^(2|x|) + 1)` on `[0.5, 9.02)`, exact `±1.0` beyond, `NaN` propagated, #1324).
+/// `1 - 2 / (e^(2|x|) + 1)` on `[0.5, 9.02)`, exact `±1.0` beyond, `NaN` propagated).
 #[cfg(all(
     target_arch = "wasm32",
     target_feature = "simd128",
@@ -1453,6 +1462,7 @@ macro_rules! gpu_wire_ops_with_pilots {
             /// Returns `None` only for CPU-only ops (`IsFinite`, `IsNan`, `IsInf`, `Median`,
             /// `Std`, `Var`, `LoadStage`). Every other [`Op`] has a dense, stable wire opcode
             /// (see [`crate::wire`]).
+            #[inline]
             pub const fn wire_opcode(self) -> Option<u32> {
                 Some(match self {
                     $( Self::$variant $( ( $($pat)* ) )? => $id, )*
@@ -1468,6 +1478,7 @@ macro_rules! gpu_wire_ops_with_pilots {
             }
 
             /// True when this opcode is supported by the GPU WGSL expression evaluator.
+            #[inline]
             pub const fn gpu_supported(self) -> bool {
                 self.wire_opcode().is_some()
             }
@@ -1717,7 +1728,7 @@ macro_rules! define_pilot_vm_lowering {
 
 crate::ops::with_pilot_expr_ops!(define_pilot_vm_lowering);
 
-/// Maximum operand stack depth enforced by both the CPU VM and `common_expr_vm.wgsl`.
+/// Maximum operand stack depth enforced by both the CPU and GPU WGSL VMs.
 pub(crate) const MAX_VM_STACK: usize = 32;
 const MAX_STAGES: usize = 64;
 
@@ -1795,7 +1806,7 @@ fn validate_ops(ops: &[Op], n_bands: usize, n_stages: usize) -> Result<u8, Compi
 /// Maximum aggregate retained byte capacity for thread-local `STAGE_SCRATCH` across all stage
 /// planes, `in_buf`, `row_stack`, and the outer `stage_planes` vector (8 MiB). Keeps typical
 /// `256×256` and `512×512` multi-stage focal evaluations zero-allocation while releasing
-/// oversized buffers from large focal requests on exit (`#1629`).
+/// oversized buffers from large focal requests on exit.
 const MAX_STAGE_SCRATCH_BYTES: usize = 8 * 1024 * 1024;
 
 struct StageEvalScratch {
@@ -1863,6 +1874,7 @@ pub struct Band(NonZeroU16);
 
 impl Band {
     /// Band `n`, or `None` for `0` (bands are 1-based).
+    #[inline]
     pub const fn new(n: u16) -> Option<Self> {
         match NonZeroU16::new(n) {
             Some(nz) => Some(Self(nz)),
@@ -1871,11 +1883,13 @@ impl Band {
     }
 
     /// The 1-based band number.
+    #[inline]
     pub const fn number(self) -> u16 {
         self.0.get()
     }
 
     /// The 0-based index (`number() - 1`).
+    #[inline]
     pub const fn index0(self) -> usize {
         self.0.get() as usize - 1
     }
@@ -1920,6 +1934,8 @@ impl CompileOptions {
     pub const DEFAULT_MAX_SOURCE_BYTES: usize = 4096;
 
     /// The defaults: [`Self::DEFAULT_MAX_OPS`] ops and [`Self::DEFAULT_MAX_SOURCE_BYTES`] bytes.
+    #[inline]
+    #[must_use]
     pub const fn new() -> Self {
         Self {
             max_ops: Self::DEFAULT_MAX_OPS,
@@ -1928,15 +1944,31 @@ impl CompileOptions {
     }
 
     /// The most ops a program may compile to, counting the root and every spatial stage.
+    #[inline]
+    #[must_use]
     pub const fn max_ops(mut self, n: usize) -> Self {
         self.max_ops = n;
         self
     }
 
     /// The longest source accepted, in bytes.
+    #[inline]
+    #[must_use]
     pub const fn max_source_bytes(mut self, n: usize) -> Self {
         self.max_source_bytes = n;
         self
+    }
+
+    /// The configured op limit across the root expression and every spatial stage.
+    #[inline]
+    pub const fn max_ops_limit(&self) -> usize {
+        self.max_ops
+    }
+
+    /// The configured source length limit, in bytes.
+    #[inline]
+    pub const fn max_source_bytes_limit(&self) -> usize {
+        self.max_source_bytes
     }
 }
 
@@ -2006,6 +2038,7 @@ pub struct RowScratch<const N: usize>(Vec<[f32; N]>);
 
 impl<const N: usize> RowScratch<N> {
     /// An empty scratch; it grows to the deepest program it is used with.
+    #[inline]
     pub const fn new() -> Self {
         Self(Vec::new())
     }
@@ -2038,6 +2071,7 @@ impl Program {
     }
 
     /// Unique input bands in slot order: `LoadBand(i)` reads `bands()[i]`.
+    #[inline]
     pub fn bands(&self) -> &[Band] {
         match self {
             Self::Pointwise(p) => &p.bands,
@@ -2046,6 +2080,7 @@ impl Program {
     }
 
     /// Border (pixels) the input planes need on every side of the output; `0` for point-wise.
+    #[inline]
     pub fn halo(&self) -> usize {
         match self {
             Self::Pointwise(_) => 0,
@@ -2054,6 +2089,7 @@ impl Program {
     }
 
     /// Compiled op count across the root expression and every spatial stage.
+    #[inline]
     pub fn op_count(&self) -> usize {
         match self {
             Self::Pointwise(p) => p.ops.len(),
@@ -2241,11 +2277,13 @@ impl PointwiseProgram {
     }
 
     /// The bytecode.
+    #[inline]
     pub fn ops(&self) -> &[Op] {
         &self.ops
     }
 
     /// Unique input bands in slot order: `LoadBand(i)` reads `bands()[i]`.
+    #[inline]
     pub fn bands(&self) -> &[Band] {
         &self.bands
     }
@@ -2271,6 +2309,7 @@ impl PointwiseProgram {
     /// # Panics
     ///
     /// If `slots.len() != self.bands().len()`.
+    #[inline]
     pub fn eval_f64(&self, slots: &[f64]) -> f64 {
         assert_eq!(
             slots.len(),
@@ -2397,16 +2436,19 @@ impl PointwiseProgram {
 
 impl SpatialProgram {
     /// The spatial operator of every stage, dependencies first.
+    #[inline]
     pub fn spatial_ops(&self) -> impl Iterator<Item = SpatialOp> + '_ {
         self.stages.iter().map(|s| s.op)
     }
 
     /// Border (pixels) the input planes need on every side of the output: `1..=32`.
+    #[inline]
     pub fn halo(&self) -> usize {
         usize::from(self.halo)
     }
 
     /// Unique input bands in slot order.
+    #[inline]
     pub fn bands(&self) -> &[Band] {
         &self.bands
     }
