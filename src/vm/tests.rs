@@ -1655,3 +1655,28 @@ fn observes_nan_includes_nan_ignoring_focal_ops() {
     assert!(!ExprProgram::compile("b1 + 1").unwrap().observes_nan());
     assert!(!ExprProgram::compile("grad(b1)").unwrap().observes_nan());
 }
+
+#[test]
+fn validate_rejects_depth_band_and_halo_gaps() {
+    let good = ExprProgram::compile("focal_max(b1, 2) + b1").unwrap();
+
+    let mut bad = good.clone();
+    bad.max_depth = MAX_VM_STACK as u8 + 1;
+    assert!(bad.validate().unwrap_err().contains("exceeds limit"));
+
+    let mut bad = good.clone();
+    bad.stages[0].input_max_depth = MAX_VM_STACK as u8 + 1;
+    assert!(bad.validate().unwrap_err().contains("input_max_depth"));
+
+    let mut bad = ExprProgram::compile("b1 + b2").unwrap();
+    bad.used_bands = vec![0, 2];
+    assert!(bad.validate().unwrap_err().contains("band 0"));
+
+    let mut bad = ExprProgram::compile("b1 + b2").unwrap();
+    bad.used_bands = vec![2, 2];
+    assert!(bad.validate().unwrap_err().contains("more than once"));
+
+    let mut bad = ExprProgram::compile("b1 + 1").unwrap();
+    bad.halo_px = 1;
+    assert!(bad.validate().unwrap_err().contains("spatial stage"));
+}

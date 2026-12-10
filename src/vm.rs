@@ -2039,6 +2039,15 @@ fn validate_used_bands(used_bands: &[u16]) -> Result<(), String> {
             used_bands.len()
         ));
     }
+    let mut seen = std::collections::HashSet::with_capacity(used_bands.len());
+    for &band in used_bands {
+        if band == 0 {
+            return Err("used_bands contains band 0 (bands are 1-based)".to_string());
+        }
+        if !seen.insert(band) {
+            return Err(format!("used_bands lists band {band} more than once"));
+        }
+    }
     Ok(())
 }
 
@@ -2120,6 +2129,18 @@ impl ExprProgram {
                 Self::MAX_HALO_PX
             ));
         }
+        if self.stages.is_empty() && self.halo_px > 0 {
+            return Err(format!(
+                "halo ({} px) requires at least one spatial stage",
+                self.halo_px
+            ));
+        }
+        if usize::from(self.max_depth) > MAX_VM_STACK {
+            return Err(format!(
+                "root: recorded max_depth {} exceeds limit ({MAX_VM_STACK})",
+                self.max_depth
+            ));
+        }
         let depth = validate_ops(&self.ops, self.used_bands.len(), self.stages.len())
             .map_err(|e| format!("root: {e}"))?;
         if self.max_depth < depth {
@@ -2131,6 +2152,12 @@ impl ExprProgram {
         for (i, stage) in self.stages.iter().enumerate() {
             let depth = validate_ops(&stage.input_ops, self.used_bands.len(), i)
                 .map_err(|e| format!("stage {i}: {e}"))?;
+            if usize::from(stage.input_max_depth) > MAX_VM_STACK {
+                return Err(format!(
+                    "stage {i}: recorded input_max_depth {} exceeds limit ({MAX_VM_STACK})",
+                    stage.input_max_depth
+                ));
+            }
             if stage.input_max_depth < depth {
                 return Err(format!(
                     "stage {i}: recorded input_max_depth {} is below the bytecode's peak depth {depth}",
