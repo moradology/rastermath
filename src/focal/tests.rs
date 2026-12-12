@@ -42,6 +42,28 @@ fn sobel_differences_opposing_large_taps_before_adding() {
 }
 
 #[test]
+fn sobel_diagonal_cancellation_preserves_middle_tap() {
+    let h = 2.0_f32.powi(60);
+    let patch = [h, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, h];
+    for op in [Gradient::Dx, Gradient::Magnitude] {
+        let mut out = [0.0];
+        sobel(op, &patch, 1, 1, &mut out);
+        assert_eq!(out, [0.25]);
+    }
+}
+
+#[test]
+fn sobel_recovers_a_tap_after_two_scales_cancel() {
+    let large = 2.0_f32.powi(120);
+    let medium = 2.0_f32.powi(60);
+    // The diagonal cancels, then NE cancels twice W, leaving twice E.
+    let patch = [large, 0.0, medium, medium / 2.0, 0.0, 1.0, 0.0, 0.0, large];
+    let mut out = [0.0];
+    sobel(Gradient::Dx, &patch, 1, 1, &mut out);
+    assert_eq!(out, [0.25]);
+}
+
+#[test]
 fn focal_scratch_releases_oversized_buffers_after_wide_eval() {
     let out_w = 4096;
     let out_h = 2;

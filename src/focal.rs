@@ -739,6 +739,51 @@ fn gil_werman_2d<M: FocalMonoid>(
     }
 }
 
+/// Keep the original six taps when cancellation can erase a smaller contribution.
+/// Even a single pairwise difference can lose low bits before the pairs are summed.
+#[inline]
+fn sobel_axis([a, b, c, d, e, f]: [f64; 6]) -> f64 {
+    let x = a - b;
+    let y = 2.0 * (c - d);
+    let z = e - f;
+    let sum = x + y + z;
+    let scale = x.abs() + y.abs() + z.abs();
+    // Five f64 operations leave ample precision for f32 unless roughly half
+    // the significand is lost. Preserve IEEE behavior for non-finite taps.
+    if sum.abs() < scale * (1.0 / 16_777_216.0) {
+        sum_sobel_taps([a, -b, 2.0 * c, -2.0 * d, e, -f]) * 0.125
+    } else {
+        sum * 0.125
+    }
+}
+
+// Grow a non-overlapping expansion with FastTwoSum. Each addition retains
+// its exact rounding error for subsequent taps, even across multiple scales.
+#[inline(never)]
+fn sum_sobel_taps(taps: [f64; 6]) -> f64 {
+    let mut parts = [0.0_f64; 6];
+    let mut len = 0;
+    for mut x in taps {
+        let mut next = 0;
+        for i in 0..len {
+            let mut y = parts[i];
+            if x.abs() < y.abs() {
+                std::mem::swap(&mut x, &mut y);
+            }
+            let hi = x + y;
+            let lo = y - (hi - x);
+            if lo != 0.0 {
+                parts[next] = lo;
+                next += 1;
+            }
+            x = hi;
+        }
+        parts[next] = x;
+        len = next + 1;
+    }
+    parts[..len].iter().sum()
+}
+
 fn sobel_grad_2d(src: &[f32], out_w: usize, out_h: usize, g: Gradient, out: &mut [f32]) {
     let rw = out_w + 2;
     let rh = out_h + 2;
@@ -764,8 +809,8 @@ fn sobel_grad_2d(src: &[f32], out_w: usize, out_h: usize, g: Gradient, out: &mut
             let s = r2[c] as f64;
             let se = r2[c + 1] as f64;
 
-            let dx = || ((ne - nw) + 2.0 * (e - w) + (se - sw)) * 0.125;
-            let dy = || ((sw - nw) + 2.0 * (s - n) + (se - ne)) * 0.125;
+            let dx = || sobel_axis([ne, nw, e, w, se, sw]);
+            let dy = || sobel_axis([sw, nw, s, n, se, ne]);
             dst[px] = match g {
                 Gradient::Dx => dx() as f32,
                 Gradient::Dy => dy() as f32,
