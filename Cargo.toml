@@ -12,7 +12,7 @@ categories = ["science::geo", "algorithms", "mathematics"]
 include = [
     "/src/**",
     "/tests/**",
-    "!/tests/fixtures/**",
+    "!/tests/fixtures/numexpr_oracle.tsv",
     "/Cargo.toml",
     "/README.md",
     "/LICENSE",
