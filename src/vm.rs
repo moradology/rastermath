@@ -435,26 +435,23 @@ fn eval_exp_row_wasm(s: &mut [f32]) {
     let c5 = f32x4_splat(1.0 / 120.0);
     let c6 = f32x4_splat(1.0 / 720.0);
 
-    let len = s.len();
-    let ptr = s.as_mut_ptr();
-    let mut i = 0usize;
-    while i + 4 <= len {
-        // SAFETY: `len == s.len()` and `i + 4 <= len`, so the 16-byte load and store at
-        // `ptr.add(i)` stay within `s`. `v128_load` / `v128_store` are unaligned, `s` is
-        // uniquely borrowed (`&mut`), and `simd128` is enabled at compile time by the
-        // enclosing `cfg`.
+    let mut chunks = s.chunks_exact_mut(4);
+    for chunk in &mut chunks {
+        // SAFETY: `chunk` has length 4 (16 bytes), so the unaligned 16-byte load and store
+        // stay within `chunk`. Pointers are derived fresh from `chunk` and never reused
+        // across any scalar fallback access to `chunk`. `simd128` is enabled at compile
+        // time by the enclosing `cfg`.
         unsafe {
-            let x = v128_load(ptr.add(i) as *const v128);
+            let x = v128_load(chunk.as_ptr() as *const v128);
             let kf = f32x4_nearest(f32x4_mul(x, v_log2_e));
             // Constructing 2^k from exponent bits requires a normal finite power of two.
             if v128_any_true(v128_or(
                 f32x4_lt(kf, f32x4_splat(-126.0)),
                 f32x4_gt(kf, f32x4_splat(127.0)),
             )) {
-                for v in &mut s[i..i + 4] {
+                for v in chunk.iter_mut() {
                     *v = v.exp();
                 }
-                i += 4;
                 continue;
             }
             let r = f32x4_sub(
@@ -470,13 +467,11 @@ fn eval_exp_row_wasm(s: &mut [f32]) {
             let ki = i32x4_trunc_sat_f32x4(kf);
             let pow2k = i32x4_shl(i32x4_add(ki, v_bias), 23);
             let val = f32x4_mul(p, pow2k);
-            v128_store(ptr.add(i) as *mut v128, val);
+            v128_store(chunk.as_mut_ptr() as *mut v128, val);
         }
-        i += 4;
     }
-    while i < len {
-        s[i] = s[i].exp();
-        i += 1;
+    for v in chunks.into_remainder() {
+        *v = v.exp();
     }
 }
 
@@ -512,22 +507,19 @@ fn eval_sin_cos_row_wasm(s: &mut [f32], is_cos: bool) {
     let c8 = f32x4_splat(2.443_315_7e-5_f32);
     let q_off = i32x4_splat(if is_cos { 1 } else { 0 });
 
-    let len = s.len();
-    let ptr = s.as_mut_ptr();
-    let mut i = 0usize;
-    while i + 4 <= len {
-        // SAFETY: `len == s.len()` and `i + 4 <= len`, so the 16-byte load and store at
-        // `ptr.add(i)` stay within `s`. `v128_load` / `v128_store` are unaligned, `s` is
-        // uniquely borrowed (`&mut`), and `simd128` is enabled at compile time by the
-        // enclosing `cfg`.
+    let mut chunks = s.chunks_exact_mut(4);
+    for chunk in &mut chunks {
+        // SAFETY: `chunk` has length 4 (16 bytes), so the unaligned 16-byte load and store
+        // stay within `chunk`. Pointers are derived fresh from `chunk` and never reused
+        // across any scalar fallback access to `chunk`. `simd128` is enabled at compile
+        // time by the enclosing `cfg`.
         unsafe {
-            let x = v128_load(ptr.add(i) as *const v128);
+            let x = v128_load(chunk.as_ptr() as *const v128);
             let bad = v128_or(f32x4_ne(x, x), f32x4_gt(f32x4_abs(x), v_max_x));
             if v128_any_true(bad) {
-                for j in i..i + 4 {
-                    s[j] = if is_cos { s[j].cos() } else { s[j].sin() };
+                for v in chunk.iter_mut() {
+                    *v = if is_cos { v.cos() } else { v.sin() };
                 }
-                i += 4;
                 continue;
             }
             let kf = f32x4_nearest(f32x4_mul(x, v_two_over_pi));
@@ -559,13 +551,11 @@ fn eval_sin_cos_row_wasm(s: &mut [f32], is_cos: bool) {
             } else {
                 v128_bitselect(x, res, f32x4_eq(x, f32x4_splat(0.0)))
             };
-            v128_store(ptr.add(i) as *mut v128, res);
+            v128_store(chunk.as_mut_ptr() as *mut v128, res);
         }
-        i += 4;
     }
-    while i < len {
-        s[i] = if is_cos { s[i].cos() } else { s[i].sin() };
-        i += 1;
+    for v in chunks.into_remainder() {
+        *v = if is_cos { v.cos() } else { v.sin() };
     }
 }
 
@@ -595,19 +585,18 @@ fn eval_atan2_row_wasm(lhs: &mut [f32], rhs: &[f32]) {
     let a3 = f32x4_splat(-0.333_331_46_f32);
 
     let len = lhs.len();
-    // Guards the raw `rptr` reads below: they are bounded by `lhs.len()`.
     assert!(rhs.len() >= len, "rhs row shorter than lhs row");
-    let lptr = lhs.as_mut_ptr();
-    let rptr = rhs.as_ptr();
-    let mut i = 0usize;
-    while i + 4 <= len {
-        // SAFETY: `i + 4 <= len == lhs.len() <= rhs.len()`, so the 16-byte loads from
-        // `lptr.add(i)` / `rptr.add(i)` and the store to `lptr.add(i)` stay in bounds.
-        // `v128_load` / `v128_store` are unaligned, `lhs` is uniquely borrowed (`&mut`), and
-        // `simd128` is enabled at compile time by the enclosing `cfg`.
+    let rhs = &rhs[..len];
+    let mut lchunks = lhs.chunks_exact_mut(4);
+    let mut rchunks = rhs.chunks_exact(4);
+    for (lc, rc) in (&mut lchunks).zip(&mut rchunks) {
+        // SAFETY: `lc` and `rc` each have length 4 (16 bytes), so the unaligned 16-byte
+        // loads and store stay in bounds. Pointers are derived fresh from `lc`/`rc` and
+        // never reused across any scalar fallback access to `lc`. `simd128` is enabled at
+        // compile time by the enclosing `cfg`.
         unsafe {
-            let y = v128_load(lptr.add(i) as *const v128);
-            let x = v128_load(rptr.add(i) as *const v128);
+            let y = v128_load(lc.as_ptr() as *const v128);
+            let x = v128_load(rc.as_ptr() as *const v128);
             let ax = f32x4_abs(x);
             let ay = f32x4_abs(y);
             let max_v = f32x4_pmax(ax, ay);
@@ -616,16 +605,14 @@ fn eval_atan2_row_wasm(lhs: &mut [f32], rhs: &[f32]) {
                 v128_or(f32x4_eq(max_v, v_zero), f32x4_eq(max_v, v_inf)),
             );
             if v128_any_true(bad) {
-                for j in i..i + 4 {
-                    let a = lhs[j];
-                    let b = rhs[j];
-                    lhs[j] = if a.is_nan() || b.is_nan() {
+                for (l, &b) in lc.iter_mut().zip(rc.iter()) {
+                    let a = *l;
+                    *l = if a.is_nan() || b.is_nan() {
                         f32::NAN
                     } else {
                         fast_atan2_f32(a, b)
                     };
                 }
-                i += 4;
                 continue;
             }
             let z = f32x4_div(f32x4_pmin(ax, ay), max_v);
@@ -642,19 +629,16 @@ fn eval_atan2_row_wasm(lhs: &mut [f32], rhs: &[f32]) {
             let r = v128_bitselect(f32x4_sub(v_pio2, r), r, f32x4_gt(ay, ax));
             let r = v128_bitselect(f32x4_sub(v_pi, r), r, f32x4_lt(x, v_zero));
             let res = v128_or(r, v128_and(y, v_sign_bit));
-            v128_store(lptr.add(i) as *mut v128, res);
+            v128_store(lc.as_mut_ptr() as *mut v128, res);
         }
-        i += 4;
     }
-    while i < len {
-        let a = lhs[i];
-        let b = rhs[i];
-        lhs[i] = if a.is_nan() || b.is_nan() {
+    for (l, &b) in lchunks.into_remainder().iter_mut().zip(rchunks.remainder()) {
+        let a = *l;
+        *l = if a.is_nan() || b.is_nan() {
             f32::NAN
         } else {
             fast_atan2_f32(a, b)
         };
-        i += 1;
     }
 }
 
@@ -690,19 +674,18 @@ fn eval_pow_row_wasm(lhs: &mut [f32], rhs: &[f32]) {
     let e6 = f32x4_splat(1.0 / 720.0);
 
     let len = lhs.len();
-    // Guards the raw `rptr` reads below: they are bounded by `lhs.len()`.
     assert!(rhs.len() >= len, "rhs row shorter than lhs row");
-    let lptr = lhs.as_mut_ptr();
-    let rptr = rhs.as_ptr();
-    let mut i = 0usize;
-    while i + 4 <= len {
-        // SAFETY: `i + 4 <= len == lhs.len() <= rhs.len()`, so the 16-byte loads from
-        // `lptr.add(i)` / `rptr.add(i)` and the store to `lptr.add(i)` stay in bounds.
-        // `v128_load` / `v128_store` are unaligned, `lhs` is uniquely borrowed (`&mut`), and
-        // `simd128` is enabled at compile time by the enclosing `cfg`.
+    let rhs = &rhs[..len];
+    let mut lchunks = lhs.chunks_exact_mut(4);
+    let mut rchunks = rhs.chunks_exact(4);
+    for (lc, rc) in (&mut lchunks).zip(&mut rchunks) {
+        // SAFETY: `lc` and `rc` each have length 4 (16 bytes), so the unaligned 16-byte
+        // loads and store stay in bounds. Pointers are derived fresh from `lc`/`rc` and
+        // never reused across any scalar fallback access to `lc`. `simd128` is enabled at
+        // compile time by the enclosing `cfg`.
         unsafe {
-            let a = v128_load(lptr.add(i) as *const v128);
-            let b = v128_load(rptr.add(i) as *const v128);
+            let a = v128_load(lc.as_ptr() as *const v128);
+            let b = v128_load(rc.as_ptr() as *const v128);
             // Fast path requires normal positive finite `a` and finite `b`.
             let bad = v128_or(
                 v128_or(f32x4_lt(a, v_min_norm), f32x4_eq(a, v_inf)),
@@ -712,10 +695,9 @@ fn eval_pow_row_wasm(lhs: &mut [f32], rhs: &[f32]) {
                 ),
             );
             if v128_any_true(bad) {
-                for j in i..i + 4 {
-                    lhs[j] = eval_pow_f32(lhs[j], rhs[j]);
+                for (l, &r) in lc.iter_mut().zip(rc.iter()) {
+                    *l = eval_pow_f32(*l, r);
                 }
-                i += 4;
                 continue;
             }
             let adj = i32x4_add(a, v_sqrt_off);
@@ -731,10 +713,9 @@ fn eval_pow_row_wasm(lhs: &mut [f32], rhs: &[f32]) {
 
             let t = f32x4_mul(b, log2_a);
             if v128_any_true(v128_or(f32x4_gt(t, v_max_t), f32x4_lt(t, v_min_t))) {
-                for j in i..i + 4 {
-                    lhs[j] = eval_pow_f32(lhs[j], rhs[j]);
+                for (l, &r) in lc.iter_mut().zip(rc.iter()) {
+                    *l = eval_pow_f32(*l, r);
                 }
-                i += 4;
                 continue;
             }
             let kf = f32x4_nearest(t);
@@ -748,13 +729,11 @@ fn eval_pow_row_wasm(lhs: &mut [f32], rhs: &[f32]) {
             let ki = i32x4_trunc_sat_f32x4(kf);
             let pow2k = i32x4_shl(i32x4_add(ki, v_bias), 23);
             let val = f32x4_mul(ep, pow2k);
-            v128_store(lptr.add(i) as *mut v128, val);
+            v128_store(lc.as_mut_ptr() as *mut v128, val);
         }
-        i += 4;
     }
-    while i < len {
-        lhs[i] = eval_pow_f32(lhs[i], rhs[i]);
-        i += 1;
+    for (l, &r) in lchunks.into_remainder().iter_mut().zip(rchunks.remainder()) {
+        *l = eval_pow_f32(*l, r);
     }
 }
 
@@ -1030,22 +1009,19 @@ fn eval_tan_row_wasm(s: &mut [f32]) {
     let c6 = f32x4_splat(-1.388_731_6e-3_f32);
     let c8 = f32x4_splat(2.443_315_7e-5_f32);
 
-    let len = s.len();
-    let ptr = s.as_mut_ptr();
-    let mut i = 0usize;
-    while i + 4 <= len {
-        // SAFETY: `len == s.len()` and `i + 4 <= len`, so the 16-byte load and store at
-        // `ptr.add(i)` stay within `s`. `v128_load` / `v128_store` are unaligned, `s` is
-        // uniquely borrowed (`&mut`), and `simd128` is enabled at compile time by the
-        // enclosing `cfg`.
+    let mut chunks = s.chunks_exact_mut(4);
+    for chunk in &mut chunks {
+        // SAFETY: `chunk` has length 4 (16 bytes), so the unaligned 16-byte load and store
+        // stay within `chunk`. Pointers are derived fresh from `chunk` and never reused
+        // across any scalar fallback access to `chunk`. `simd128` is enabled at compile
+        // time by the enclosing `cfg`.
         unsafe {
-            let x = v128_load(ptr.add(i) as *const v128);
+            let x = v128_load(chunk.as_ptr() as *const v128);
             let bad = v128_or(f32x4_ne(x, x), f32x4_gt(f32x4_abs(x), v_max_x));
             if v128_any_true(bad) {
-                for v in &mut s[i..i + 4] {
+                for v in chunk.iter_mut() {
                     *v = fast_tan_f32(*v);
                 }
-                i += 4;
                 continue;
             }
             let kf = f32x4_nearest(f32x4_mul(x, v_two_over_pi));
@@ -1054,10 +1030,9 @@ fn eval_tan_row_wasm(s: &mut [f32]) {
             let r = f32x4_sub(r, f32x4_mul(kf, v_pio2_lo));
             let near_axis = v128_and(f32x4_ne(kf, v_zero), f32x4_lt(f32x4_abs(r), v_pole_eps));
             if v128_any_true(near_axis) {
-                for v in &mut s[i..i + 4] {
+                for v in chunk.iter_mut() {
                     *v = fast_tan_f32(*v);
                 }
-                i += 4;
                 continue;
             }
             let r2 = f32x4_mul(r, r);
@@ -1076,13 +1051,11 @@ fn eval_tan_row_wasm(s: &mut [f32]) {
             let num = v128_bitselect(f32x4_neg(cos_r), sin_r, odd);
             let den = v128_bitselect(sin_r, cos_r, odd);
             let res = v128_bitselect(x, f32x4_div(num, den), f32x4_eq(x, v_zero));
-            v128_store(ptr.add(i) as *mut v128, res);
+            v128_store(chunk.as_mut_ptr() as *mut v128, res);
         }
-        i += 4;
     }
-    while i < len {
-        s[i] = fast_tan_f32(s[i]);
-        i += 1;
+    for v in chunks.into_remainder() {
+        *v = fast_tan_f32(*v);
     }
 }
 
@@ -1280,23 +1253,20 @@ fn eval_sinh_row_wasm(s: &mut [f32]) {
     let c7 = f32x4_splat(1.0 / 5_040.0_f32);
     let c9 = f32x4_splat(1.0 / 362_880.0_f32);
 
-    let len = s.len();
-    let ptr = s.as_mut_ptr();
-    let mut i = 0usize;
-    while i + 4 <= len {
-        // SAFETY: `len == s.len()` and `i + 4 <= len`, so the 16-byte load and store at
-        // `ptr.add(i)` stay within `s`. `v128_load` / `v128_store` are unaligned, `s` is
-        // uniquely borrowed (`&mut`), and `simd128` is enabled at compile time by the
-        // enclosing `cfg`.
+    let mut chunks = s.chunks_exact_mut(4);
+    for chunk in &mut chunks {
+        // SAFETY: `chunk` has length 4 (16 bytes), so the unaligned 16-byte load and store
+        // stay within `chunk`. Pointers are derived fresh from `chunk` and never reused
+        // across any scalar fallback access to `chunk`. `simd128` is enabled at compile
+        // time by the enclosing `cfg`.
         unsafe {
-            let x = v128_load(ptr.add(i) as *const v128);
+            let x = v128_load(chunk.as_ptr() as *const v128);
             let a = f32x4_abs(x);
             let bad = v128_or(f32x4_ne(x, x), f32x4_gt(a, v_max_x));
             if v128_any_true(bad) {
-                for v in &mut s[i..i + 4] {
+                for v in chunk.iter_mut() {
                     *v = fast_sinh_f32(*v);
                 }
-                i += 4;
                 continue;
             }
             let x2 = f32x4_mul(a, a);
@@ -1309,13 +1279,11 @@ fn eval_sinh_row_wasm(s: &mut [f32]) {
             let r_large = f32x4_mul(v_half, f32x4_sub(e, f32x4_div(v_one, e)));
             let r = v128_bitselect(r_small, r_large, f32x4_lt(a, v_one));
             let res = v128_or(r, v128_and(x, v_sign_bit));
-            v128_store(ptr.add(i) as *mut v128, res);
+            v128_store(chunk.as_mut_ptr() as *mut v128, res);
         }
-        i += 4;
     }
-    while i < len {
-        s[i] = fast_sinh_f32(s[i]);
-        i += 1;
+    for v in chunks.into_remainder() {
+        *v = fast_sinh_f32(*v);
     }
 }
 
@@ -1333,34 +1301,29 @@ fn eval_cosh_row_wasm(s: &mut [f32]) {
     let v_one = f32x4_splat(1.0);
     let v_max_x = f32x4_splat(88.0);
 
-    let len = s.len();
-    let ptr = s.as_mut_ptr();
-    let mut i = 0usize;
-    while i + 4 <= len {
-        // SAFETY: `len == s.len()` and `i + 4 <= len`, so the 16-byte load and store at
-        // `ptr.add(i)` stay within `s`. `v128_load` / `v128_store` are unaligned, `s` is
-        // uniquely borrowed (`&mut`), and `simd128` is enabled at compile time by the
-        // enclosing `cfg`.
+    let mut chunks = s.chunks_exact_mut(4);
+    for chunk in &mut chunks {
+        // SAFETY: `chunk` has length 4 (16 bytes), so the unaligned 16-byte load and store
+        // stay within `chunk`. Pointers are derived fresh from `chunk` and never reused
+        // across any scalar fallback access to `chunk`. `simd128` is enabled at compile
+        // time by the enclosing `cfg`.
         unsafe {
-            let x = v128_load(ptr.add(i) as *const v128);
+            let x = v128_load(chunk.as_ptr() as *const v128);
             let a = f32x4_abs(x);
             let bad = v128_or(f32x4_ne(x, x), f32x4_gt(a, v_max_x));
             if v128_any_true(bad) {
-                for v in &mut s[i..i + 4] {
+                for v in chunk.iter_mut() {
                     *v = fast_cosh_f32(*v);
                 }
-                i += 4;
                 continue;
             }
             let e = fast_exp_f32x4(a);
             let res = f32x4_mul(v_half, f32x4_add(e, f32x4_div(v_one, e)));
-            v128_store(ptr.add(i) as *mut v128, res);
+            v128_store(chunk.as_mut_ptr() as *mut v128, res);
         }
-        i += 4;
     }
-    while i < len {
-        s[i] = fast_cosh_f32(s[i]);
-        i += 1;
+    for v in chunks.into_remainder() {
+        *v = fast_cosh_f32(*v);
     }
 }
 
