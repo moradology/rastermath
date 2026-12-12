@@ -3,7 +3,9 @@ name: Oracle
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
+  workflow_dispatch:
   schedule:
     - cron: "17 5 * * 1"
 env:
@@ -26,3 +28,27 @@ jobs:
         run: cargo test --test numexpr_oracle
         env:
           NUMEXPR_ORACLE_FIXTURE: ${{ runner.temp }}/numexpr_oracle.tsv
+      - name: Compare spatial programs against fresh NumPy and SciPy planes
+        env:
+          SPATIAL_FIXTURE: ${{ runner.temp }}/spatial.tsv
+        run: |
+          uv run --no-project --python 3.12 tools/oracle/spatial.py "$SPATIAL_FIXTURE"
+          cargo test --test spatial_oracle
+  release-check:
+    name: Verify release candidate
+    needs: numexpr
+    if: always() && (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Require a successful differential oracle on this revision
+        env:
+          RESULT: ${{ needs.numexpr.result }}
+        run: test "$RESULT" = success
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify the registry package without publishing
+        run: cargo publish --dry-run
