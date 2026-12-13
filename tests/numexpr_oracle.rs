@@ -115,3 +115,72 @@ fn numexpr_oracle_fixture_matches() {
         );
     }
 }
+
+#[test]
+fn where_unselected_branch_nodata_oracle() {
+    // Differential oracle for `where(cond, a, b)` against rio-tiler / NumPy `nan_to_num`
+    // semantics: nodata (`NaN` band reads) or domain errors (`log(-1)`, `sqrt(-1)`, `1/0`)
+    // in an unselected branch must never contaminate the selected branch result.
+    let cases: &[(&str, usize, &[[f64; 3]])] = &[
+        (
+            "where(b1 > 0, b2, log(b1))",
+            2,
+            &[
+                [1.0, 42.0, 42.0],
+                [5.0, -3.5, -3.5],
+                [10.0, 0.0, 0.0],
+                // Selected domain errors follow NumPy `nan_to_num` (`-inf -> f64::MIN`, `NaN -> 0.0`).
+                [0.0, 9.0, f64::MIN],
+                [-2.0, 9.0, 0.0],
+            ],
+        ),
+        (
+            "where(b1 > 0, sqrt(b1), b2)",
+            2,
+            &[
+                [-4.0, 7.25, 7.25],
+                [-1e30, -0.0, -0.0],
+                // Unselected `b2 = NaN` (nodata) must not contaminate selected `sqrt(9.0) = 3.0`.
+                [9.0, f64::NAN, 3.0],
+                [0.0, 11.0, 11.0],
+                // Selected `b2 = NaN` (nodata) must propagate `NaN` (not `nan_to_num` 0.0).
+                [-4.0, f64::NAN, f64::NAN],
+            ],
+        ),
+        (
+            "where(b1 != 0, b2 / b1, 42.5)",
+            2,
+            &[
+                [0.0, 0.0, 42.5],
+                [0.0, 5.0, 42.5],
+                [0.0, -5.0, 42.5],
+                [0.0, f64::NAN, 42.5],
+                [2.0, 7.0, 3.5],
+            ],
+        ),
+        (
+            "where(b1 > 0, where(b2 > 0, b1 + b2, b1 / b2), sqrt(b1))",
+            2,
+            &[[4.0, 2.0, 6.0], [4.0, 0.0, f64::MAX], [-9.0, f64::NAN, 0.0]],
+        ),
+    ];
+
+    for &(expr, n_bands, rows) in cases {
+        let prog = NumexprProgram::parse(expr, n_bands).unwrap();
+        let out = prog.outputs().next().unwrap();
+        for &[b1, b2, want] in rows {
+            let got = out.eval(&[b1, b2]);
+            let ok = if want.is_nan() {
+                got.is_nan()
+            } else {
+                got.to_bits() == want.to_bits()
+            };
+            assert!(
+                ok,
+                "expr={expr} bands=[{b1}, {b2}]: got={got:?} ({:#018x}), want={want:?} ({:#018x})",
+                got.to_bits(),
+                want.to_bits()
+            );
+        }
+    }
+}
