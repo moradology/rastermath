@@ -252,7 +252,6 @@ fn sobel_magnitude_propagates_nan_even_when_orthogonal_axis_is_infinite() {
 /// Regression oracle for #34: `focal_mean` must preserve representable residuals under
 /// 3-scale pairwise cancellation (`A = 2^120`, `B = 2^60`, `1.0` against `-A`, `-B`, `0.0`).
 #[test]
-#[ignore = "tracks #34: focal_mean loses representable residuals under 3-scale cancellation"]
 fn focal_mean_preserves_residual_under_three_scale_cancellation_34() {
     let op = SpatialOp::Window {
         stat: WindowStat::Mean,
