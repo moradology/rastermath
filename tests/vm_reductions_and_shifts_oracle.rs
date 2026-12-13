@@ -316,13 +316,13 @@ fn shr_and_shl_match_trunc_toward_zero_across_shift_boundaries() {
 }
 
 /// Regression oracle for #36: chained 64-bit integer shifts `(b1 << 54) >> 54`
-/// must not truncate intermediates > 2^53 to `0.0`.
+/// in `NumexprProgram` must not truncate intermediates > 2^53 to `0.0`.
 #[test]
 #[ignore = "tracks #36: chained 64-bit shifts lose intermediates > 2^53"]
 fn numexpr_chained_64bit_shift_preserves_bits_above_2_53_36() {
-    let prog = rastermath::PointwiseProgram::compile("(b1 << 54) >> 54").unwrap();
-    let got = prog.eval(&[1.0_f32]);
-    assert_eq!(got, 1.0_f32, "(1 << 54) >> 54 must equal 1, got {got}");
+    let prog = rastermath::NumexprProgram::parse("(b1 << 54) >> 54", 1).unwrap();
+    let got = prog.outputs().next().unwrap().eval(&[1.0_f64]);
+    assert_eq!(got, 1.0_f64, "(1 << 54) >> 54 must equal 1, got {got}");
 }
 
 /// Regression oracle for #37: `eval_f64` `std()` must not prematurely round subnormal
