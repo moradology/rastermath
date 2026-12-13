@@ -3871,7 +3871,7 @@ fn eval_ops_row_with_slice<const N: usize>(
                         stack[base][i] = if has_nan || k == 0 {
                             f32::NAN
                         } else if k == 1 {
-                            0.0
+                            if tmp[0].is_finite() { 0.0 } else { f32::NAN }
                         } else {
                             let (var, scale) = scalar32::variance_parts(&tmp[..k]);
                             if is_std {
