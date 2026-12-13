@@ -324,3 +324,39 @@ fn numexpr_chained_64bit_shift_preserves_bits_above_2_53_36() {
     let got = prog.eval(&[1.0_f32]);
     assert_eq!(got, 1.0_f32, "(1 << 54) >> 54 must equal 1, got {got}");
 }
+
+/// Regression oracle for #37: `eval_f64` `std()` must not prematurely round subnormal
+/// deviations to `0.0` before computing variance/std.
+#[test]
+#[ignore = "tracks #37: eval_f64 std() rounds subnormal deviations prematurely"]
+fn eval_f64_std_subnormal_deviations_37() {
+    let prog = PointwiseProgram::compile("std(b1, b2, b3)").unwrap();
+    let t = f64::from_bits(1);
+    let got = prog.eval_f64(&[0.0, 0.0, t]);
+    assert_eq!(
+        got.to_bits(),
+        0,
+        "true population std of [0, 0, t] is (sqrt(2)/3)*t (~0.4714*t) which rounds to 0.0, got {got:e} (bits={:#x})",
+        got.to_bits()
+    );
+}
+
+/// Regression oracle for #39: `eval_slices` must produce identical Boolean results for
+/// identical pixels across 64-pixel row chunks and the scalar tail (no scalar vs row `atan2`
+/// divergence).
+#[test]
+#[ignore = "tracks #39: scalar vs row atan2 divergence flips Boolean results within eval_slices"]
+fn eval_slices_atan2_comparison_consistent_across_row_and_scalar_tail_39() {
+    let prog = PointwiseProgram::compile("atan2(b1, b1) < 0.7853982").unwrap();
+    let band = vec![1.0_f32; 65];
+    let mut out = vec![0.0_f32; 65];
+    let mut scratch = rastermath::RowScratch::<64>::new();
+    prog.eval_slices(&[&band[..]], &mut scratch, &mut out)
+        .unwrap();
+    assert!(
+        out.iter().all(|&v| v == out[0]),
+        "identical inputs must agree between row chunks (0..64 -> {}) and scalar tail (64 -> {})",
+        out[0],
+        out[64]
+    );
+}
