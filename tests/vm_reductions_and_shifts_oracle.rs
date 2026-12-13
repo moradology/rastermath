@@ -331,7 +331,6 @@ fn numexpr_chained_64bit_shift_preserves_bits_above_2_53_36() {
 /// Regression oracle for #37: `eval_f64` `std()` must not prematurely round subnormal
 /// deviations to `0.0` before computing variance/std.
 #[test]
-#[ignore = "tracks #37: eval_f64 std() rounds subnormal deviations prematurely"]
 fn eval_f64_std_subnormal_deviations_37() {
     let prog = PointwiseProgram::compile("std(b1, b2, b3)").unwrap();
     let t = f64::from_bits(1);
