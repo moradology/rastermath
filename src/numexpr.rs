@@ -21,9 +21,7 @@
 //! assert_eq!(prog.eval_all(&[3.0, 4.0]), vec![7.0, 0.0]);
 //! ```
 
-use crate::ast::{
-    BinaryOp, CmpOp, Expr, ExprDialect, ResolvedCall, UnaryOp, parse_expr, push_unique, subspan,
-};
+use crate::ast::{BinaryOp, CmpOp, Expr, ExprDialect, ResolvedCall, UnaryOp, parse_expr, subspan};
 use crate::error::{CompileError, CompileErrorKind, Limit};
 use crate::math_fast::nan_to_num_f64;
 use crate::vm::{maximum, minimum};
@@ -44,8 +42,6 @@ pub struct NumexprProgram {
 struct Part {
     node: Node,
     source: String,
-    /// The band indices the part reads.
-    reads: Box<[usize]>,
     kind: Kind,
 }
 
@@ -298,14 +294,12 @@ impl NumexprProgram {
                 src,
                 bands: band_count,
                 extended: false,
-                reads: Vec::new(),
             };
             let (node, kind) = lowerer.lower(&ast)?;
             arithmetic_only &= !lowerer.extended;
             parts.push(Part {
                 node,
                 source: part.to_string(),
-                reads: lowerer.reads.into_boxed_slice(),
                 kind,
             });
         }
@@ -402,32 +396,28 @@ impl<'a> Output<'a> {
     }
 
     /// This result for one pixel (`bands[i]` is band `b{i+1}`); a band that is absent or
-    /// `NaN` is nodata, and so is what uses it.
+    /// `NaN` is nodata and propagates through evaluated operands.
+    ///
+    /// Unselected `where(c, a, b)` branches are not evaluated (so a missing band in an
+    /// unselected branch does not contaminate the result). Predicates (`isnan`, `isfinite`,
+    /// `isinf`) intentionally observe missing values and return `0.0`/`1.0`, and missing
+    /// candidates in `in(x, v1, ...)` never match (matching [`Program`](crate::Program)).
     ///
     /// # Division-by-zero / non-finite policy
     ///
-    /// Where every band read is present and non-NaN (including infinite inputs) and the
-    /// arithmetic produces a non-finite result (`1/0`, `-1/0`, `0/0`, `sqrt(-1)`), this
-    /// evaluator applies NumPy's `nan_to_num` (`0/0` -> `0.0`, `+inf` -> `f64::MAX`,
-    /// `-inf` -> `f64::MIN`) for rio-tiler / TiTiler parity. By contrast, tile rendering
-    /// ([`Program`](crate::Program) and GPU WGSL backends) returns `NaN` when
-    /// `|denom| < 1e-12`, so divide-by-zero pixels render as transparent/nodata.
+    /// When evaluation completes without propagating a missing/nodata input (including
+    /// infinite inputs) and arithmetic or a domain error produces a non-finite result
+    /// (`1/0`, `-1/0`, `0/0`, `sqrt(-1)`), this evaluator applies NumPy's `nan_to_num`
+    /// (`0/0` -> `0.0`, `+inf` -> `f64::MAX`, `-inf` -> `f64::MIN`) for rio-tiler / TiTiler
+    /// parity. By contrast, tile rendering ([`Program`](crate::Program) and GPU WGSL
+    /// backends) returns `NaN` when `|denom| < 1e-12`, so divide-by-zero pixels render as
+    /// transparent/nodata.
     #[inline]
     pub fn eval(&self, bands: &[f64]) -> f64 {
-        let part = self.0;
-        let Some(v) = part.node.eval(bands) else {
+        let Some(v) = self.0.node.eval(bands) else {
             return f64::NAN;
         };
-        if v.is_finite() {
-            return v;
-        }
-        for &i in part.reads.iter() {
-            match bands.get(i) {
-                Some(band) if !band.is_nan() => {}
-                _ => return f64::NAN,
-            }
-        }
-        nan_to_num_f64(v)
+        if v.is_finite() { v } else { nan_to_num_f64(v) }
     }
 }
 
@@ -442,7 +432,6 @@ struct Lowerer<'s> {
     src: &'s str,
     bands: usize,
     extended: bool,
-    reads: Vec<usize>,
 }
 
 impl Lowerer<'_> {
@@ -461,10 +450,7 @@ impl Lowerer<'_> {
                 if *is_float { Kind::Double } else { Kind::Whole },
             )),
             Expr::Ident(ident) => match band_index(ident).filter(|n| *n < self.bands) {
-                Some(n) => {
-                    push_unique(&mut self.reads, n);
-                    Ok((Node::Band(n), Kind::Whole))
-                }
+                Some(n) => Ok((Node::Band(n), Kind::Whole)),
                 None => Err(CompileError::new(
                     CompileErrorKind::UnknownIdentifier,
                     format!("Invalid band/asset name '{ident}'"),

@@ -254,6 +254,61 @@ fn empty_bands_and_bad_input() {
         run("b1/b2;b3/b3", &[None, Some(0.0), Some(0.0)]).unwrap().0,
         [None, Some(0.0)]
     );
+    // Unselected where() branches with missing/NaN bands must not contaminate non-finite
+    // arithmetic results from the selected branch, while selected missing branches still yield NaN.
+    assert_eq!(
+        run(
+            "where(b1>0, 1/0, b2); where(b1>0, -1/0, b2); where(b1>0, sqrt(-1), b2)",
+            &[Some(1.0), None]
+        )
+        .unwrap()
+        .0,
+        [Some(f64::MAX), Some(f64::MIN), Some(0.0)]
+    );
+    assert_eq!(
+        run(
+            "where(b1>0, b2, 1/0); where(b1>0, b2, sqrt(-1))",
+            &[Some(0.0), None]
+        )
+        .unwrap()
+        .0,
+        [Some(f64::MAX), Some(0.0)]
+    );
+    assert_eq!(
+        run(
+            "where(b1>0, b2, 1/0); where(b1>0, 1/0 + b2, 7)",
+            &[Some(1.0), None]
+        )
+        .unwrap()
+        .0,
+        [None, None]
+    );
+    assert_eq!(
+        run("where(b1>0, 1/0, b2)", &[Some(0.0), None]).unwrap().0,
+        [None]
+    );
+    assert_eq!(
+        run("where(b1>0, 1/0, b2)", &[None, Some(5.0)]).unwrap().0,
+        [None]
+    );
+    assert_eq!(
+        run("where(isnan(b2), 1/0, 7)", &[Some(1.0), None])
+            .unwrap()
+            .0,
+        [Some(f64::MAX)]
+    );
+    // Missing candidates in `in(x, ...)` do not match (matching tile VM `Op::In`),
+    // while a missing needle `x` still propagates nodata.
+    assert_eq!(
+        run("in(b1, b2); 1 / in(b1, b2); in(b2, b1)", &[Some(1.0), None])
+            .unwrap()
+            .0,
+        [Some(0.0), Some(f64::MAX), None]
+    );
+    // Absent band in a shorter slice behaves identically to NaN in unselected vs selected branch.
+    let prog = NumexprProgram::parse("where(b1>0, 1/0, b2)", 2).unwrap();
+    assert_eq!(prog.output(0).unwrap().eval(&[1.0]), f64::MAX);
+    assert!(prog.output(0).unwrap().eval(&[0.0]).is_nan());
     let err = run("nir-red", &[Some(1.0)]).unwrap_err();
     assert_eq!(err.message(), "Invalid band/asset name 'nir'");
     assert_eq!(err.span(), Some(0..3));
