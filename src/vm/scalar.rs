@@ -128,10 +128,8 @@ pub(super) fn eval_shr(a: Scalar, b: Scalar) -> Scalar {
         return Scalar::NAN;
     }
     if b >= 32.0 {
-        return if (0.0..4_294_967_296.0).contains(&a) {
-            0.0
-        } else if (-2_147_483_648.0..0.0).contains(&a) {
-            -1.0
+        return if (-2_147_483_648.0..4_294_967_296.0).contains(&a) {
+            if a <= -1.0 { -1.0 } else { 0.0 }
         } else {
             Scalar::NAN
         };
@@ -394,7 +392,7 @@ pub(super) fn eval_ops_scalar(
                 stack[base] = if has_nan || k == 0 {
                     Scalar::NAN
                 } else if k == 1 {
-                    0.0
+                    if vals[0].is_finite() { 0.0 } else { Scalar::NAN }
                 } else {
                     let (var, scale) = variance_parts(vals);
                     if matches!(op, Op::Std(_)) {

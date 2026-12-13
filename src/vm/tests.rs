@@ -2280,3 +2280,32 @@ fn ergonomic_constructors_accessors_traits_and_by_band_number_planes() {
         Ok(PlaneSize::new(2, 2))
     );
 }
+
+#[test]
+fn single_arg_var_std_inf_and_shr_sub_neg1_regression() {
+    let var1 = PointwiseProgram::compile("var(b1)").unwrap();
+    let std1 = PointwiseProgram::compile("std(b1)").unwrap();
+    for x in [f32::INFINITY, f32::NEG_INFINITY] {
+        assert!(var1.eval(&[x]).is_nan());
+        assert!(std1.eval(&[x]).is_nan());
+        assert!(var1.eval_f64(&[f64::from(x)]).is_nan());
+        assert!(std1.eval_f64(&[f64::from(x)]).is_nan());
+        let mut out = [0.0f32; 4];
+        var1.eval_row(&[[x; 4]], &mut RowScratch::new(), &mut out);
+        assert!(out.iter().all(|v| v.is_nan()));
+        std1.eval_row(&[[x; 4]], &mut RowScratch::new(), &mut out);
+        assert!(out.iter().all(|v| v.is_nan()));
+    }
+
+    let shr = PointwiseProgram::compile("b1 >> b2").unwrap();
+    assert_eq!(shr.eval(&[-0.5, 32.0]), 0.0);
+    assert_eq!(shr.eval_f64(&[-0.5, 32.0]), 0.0);
+    assert_eq!(shr.eval(&[-1.0, 32.0]), -1.0);
+    let mut out = [0.0f32; 4];
+    shr.eval_row(
+        &[[-0.5, -0.999_999_94, -1.0, -1.5], [32.0; 4]],
+        &mut RowScratch::new(),
+        &mut out,
+    );
+    assert_eq!(out, [0.0, 0.0, -1.0, -1.0]);
+}
