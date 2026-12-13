@@ -358,6 +358,18 @@ trait FocalMonoid {
     fn from_f32(v: f32) -> Self::Acc;
     fn combine(a: Self::Acc, b: Self::Acc) -> Self::Acc;
     fn finalize(acc: Self::Acc) -> f32;
+
+    #[inline(always)]
+    fn finalize_window(
+        acc: Self::Acc,
+        _src: &[f32],
+        _rw: usize,
+        _px: usize,
+        _py: usize,
+        _k: usize,
+    ) -> f32 {
+        Self::finalize(acc)
+    }
 }
 
 struct MaxMonoid;
@@ -404,20 +416,18 @@ impl FocalMonoid for MinMonoid {
     }
 }
 
-/// Error-free transformation (Knuth TwoSum): returns `(s, e)` with `s + e == a + b`
-/// exactly for all finite `f64` operands whose sum does not overflow.
-#[inline(always)]
-fn two_sum(a: f64, b: f64) -> (f64, f64) {
-    let s = a + b;
-    let bb = s - a;
-    let e = (a - (s - bb)) + (b - bb);
-    (s, e)
-}
+/// Relative cancellation threshold for [`MeanMonoid`]: if
+/// `|sum| < abs_sum * cnt * MEAN_CANCELLATION_TOL`, `f64` summation rounding error
+/// (`<= cnt * 2^-52 * abs_sum`) could approach `f32` precision (`2^-24`), so we recompute
+/// that window directly with an exact Shewchuk expansion. Requiring
+/// `|sum| >= abs_sum * cnt * 2^-22` bounds relative error to `<= 2^-30` while keeping the
+/// O(1)/px Gil–Werman fast path on ordinary rasters.
+const MEAN_CANCELLATION_TOL: f64 = 1.0 / 4_194_304.0;
 
 #[derive(Clone, Copy)]
 struct MeanAcc {
     sum: f64,
-    comp: f64,
+    abs_sum: f64,
     cnt: u32,
 }
 
@@ -427,16 +437,17 @@ impl FocalMonoid for MeanMonoid {
     type Acc = MeanAcc;
     const IDENTITY: MeanAcc = MeanAcc {
         sum: 0.0,
-        comp: 0.0,
+        abs_sum: 0.0,
         cnt: 0,
     };
 
     #[inline(always)]
     fn from_f32(v: f32) -> MeanAcc {
         if v.is_finite() {
+            let x = v as f64;
             MeanAcc {
-                sum: v as f64,
-                comp: 0.0,
+                sum: x,
+                abs_sum: x.abs(),
                 cnt: 1,
             }
         } else {
@@ -446,11 +457,9 @@ impl FocalMonoid for MeanMonoid {
 
     #[inline(always)]
     fn combine(a: MeanAcc, b: MeanAcc) -> MeanAcc {
-        let (s, e) = two_sum(a.sum, b.sum);
-        let (sum, comp) = two_sum(s, e + (a.comp + b.comp));
         MeanAcc {
-            sum,
-            comp,
+            sum: a.sum + b.sum,
+            abs_sum: a.abs_sum + b.abs_sum,
             cnt: a.cnt + b.cnt,
         }
     }
@@ -460,8 +469,70 @@ impl FocalMonoid for MeanMonoid {
         if acc.cnt == 0 {
             f32::NAN
         } else {
-            ((acc.sum + acc.comp) / (acc.cnt as f64)) as f32
+            (acc.sum / (acc.cnt as f64)) as f32
         }
+    }
+
+    #[inline(always)]
+    fn finalize_window(
+        acc: MeanAcc,
+        src: &[f32],
+        rw: usize,
+        px: usize,
+        py: usize,
+        k: usize,
+    ) -> f32 {
+        if acc.cnt == 0 {
+            return f32::NAN;
+        }
+        if acc.sum.abs() < acc.abs_sum * (acc.cnt as f64) * MEAN_CANCELLATION_TOL {
+            exact_window_mean(src, rw, px, py, k)
+        } else {
+            (acc.sum / (acc.cnt as f64)) as f32
+        }
+    }
+}
+
+/// Recompute a `k x k` window mean directly from `src` using a Shewchuk non-overlapping
+/// floating-point expansion so arbitrary multi-scale cancellation across the full `f32`
+/// exponent range preserves representable residuals.
+#[inline(never)]
+fn exact_window_mean(src: &[f32], rw: usize, px: usize, py: usize, k: usize) -> f32 {
+    let mut parts: Vec<f64> = Vec::with_capacity(16);
+    let mut cnt = 0u32;
+    for dy in 0..k {
+        let row = &src[(py + dy) * rw + px..(py + dy) * rw + px + k];
+        for &v in row {
+            if !v.is_finite() {
+                continue;
+            }
+            cnt += 1;
+            let mut x = f64::from(v);
+            let mut next = 0usize;
+            for i in 0..parts.len() {
+                let mut y = parts[i];
+                if x.abs() < y.abs() {
+                    std::mem::swap(&mut x, &mut y);
+                }
+                let hi = x + y;
+                let lo = y - (hi - x);
+                if lo != 0.0 {
+                    parts[next] = lo;
+                    next += 1;
+                }
+                x = hi;
+            }
+            parts.truncate(next);
+            if x != 0.0 {
+                parts.push(x);
+            }
+        }
+    }
+    if cnt == 0 {
+        f32::NAN
+    } else {
+        let sum: f64 = parts.into_iter().sum();
+        (sum / f64::from(cnt)) as f32
     }
 }
 
@@ -745,11 +816,18 @@ fn gil_werman_2d<M: FocalMonoid>(
             let out_row = py * out_w;
             if off == 0 {
                 for px in 0..out_w {
-                    out[out_row + px] = M::finalize(v_right[r_off + px]);
+                    out[out_row + px] = M::finalize_window(v_right[r_off + px], src, rw, px, py, k);
                 }
             } else {
                 for px in 0..out_w {
-                    out[out_row + px] = M::finalize(M::combine(v_right[r_off + px], v_left[px]));
+                    out[out_row + px] = M::finalize_window(
+                        M::combine(v_right[r_off + px], v_left[px]),
+                        src,
+                        rw,
+                        px,
+                        py,
+                        k,
+                    );
                 }
             }
         }

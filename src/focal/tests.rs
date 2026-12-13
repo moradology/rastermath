@@ -623,3 +623,172 @@ fn sobel_magnitude_propagates_nan_with_orthogonal_infinity() {
     op.eval(&src, 3, 3, &mut out).unwrap();
     assert!(out[0].is_nan(), "expected NaN, got {:?}", out[0]);
 }
+
+/// Independent brute-force high-precision window mean using Shewchuk expansion summation.
+fn brute_force_exact_mean_2d(src: &[f32], out_w: usize, out_h: usize, radius: usize) -> Vec<f32> {
+    let rw = out_w + 2 * radius;
+    let k = 2 * radius + 1;
+    let mut out = vec![0.0_f32; out_w * out_h];
+    for py in 0..out_h {
+        for px in 0..out_w {
+            out[py * out_w + px] = exact_window_mean(src, rw, px, py, k);
+        }
+    }
+    out
+}
+
+#[test]
+fn focal_mean_preserves_multi_scale_cancellation_across_radii_and_positions() {
+    let mut scratch = crate::PlaneScratch::new();
+    let a = 2.0_f32.powi(120);
+    let b = 2.0_f32.powi(60);
+    let c = 1.0_f32;
+    let tiny = 2.0_f32.powi(-60);
+
+    for &r in &[1u8, 2, 3, 5] {
+        let ru = usize::from(r);
+        let k = 2 * ru + 1;
+        let op = win(WindowStat::Mean, r);
+
+        // 3-scale cancellation: +a, +b, 1.0, -a, -b -> residual 1.0
+        let mut patch3 = vec![0.0_f32; k * k];
+        patch3[0] = a;
+        patch3[1] = b;
+        patch3[2] = c;
+        patch3[k] = -a;
+        patch3[k + 1] = -b;
+
+        // 4-scale cancellation: +a, +b, +1.0, tiny, -a, -b, -1.0 -> residual 2^-60
+        let mut patch4 = vec![0.0_f32; k * k];
+        patch4[0] = a;
+        patch4[1] = b;
+        patch4[2] = c;
+        patch4[k] = -a;
+        patch4[k + 1] = -b;
+        patch4[k + 2] = -c;
+        patch4[k * k - 1] = tiny;
+
+        // Exact cancellation to 0.0 (no residual)
+        let mut patch_zero = vec![0.0_f32; k * k];
+        patch_zero[0] = a;
+        patch_zero[1] = b;
+        patch_zero[k] = -a;
+        patch_zero[k + 1] = -b;
+
+        for (label, patch) in [
+            ("3-scale", &patch3),
+            ("4-scale", &patch4),
+            ("exact-zero", &patch_zero),
+        ] {
+            let out_w = k + 2;
+            let out_h = k + 2;
+            let pw = out_w + 2 * ru;
+            let ph = out_h + 2 * ru;
+
+            for (ox, oy) in [(0, 0), (1, 0), (0, 1), (k - 1, 1), (k, k - 1)] {
+                let mut plane = vec![f32::NAN; pw * ph];
+                for dy in 0..k {
+                    for dx in 0..k {
+                        plane[(oy + dy) * pw + (ox + dx)] = patch[dy * k + dx];
+                    }
+                }
+                let expected = brute_force_exact_mean_2d(&plane, out_w, out_h, ru);
+                let mut got = vec![0.0_f32; out_w * out_h];
+                if (ox + oy) % 2 == 0 {
+                    op.eval(&plane, pw, ph, &mut got).unwrap();
+                } else {
+                    op.eval_with_scratch(&plane, pw, ph, &mut scratch, &mut got)
+                        .unwrap();
+                }
+                for i in 0..got.len() {
+                    let g = got[i];
+                    let w = expected[i];
+                    if w.is_nan() {
+                        assert!(
+                            g.is_nan(),
+                            "{label} r={r} offset=({ox},{oy}) idx={i}: expected NaN, got {g:?}"
+                        );
+                    } else {
+                        assert!(
+                            (g - w).abs() <= w.abs() * 1e-6 + 1e-30,
+                            "{label} r={r} offset=({ox},{oy}) idx={i}: got {g:?}, expected {w:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn focal_mean_three_scale_cancellation_with_nan_and_infinities() {
+    let op = win(WindowStat::Mean, 1);
+    let a = 2.0_f32.powi(120);
+    let b = 2.0_f32.powi(60);
+
+    // 5 finite values (+a, +b, 1.5, -a, -b) + 4 non-finite (NaN, +Inf, -Inf, NaN).
+    let patch = [
+        a,
+        b,
+        1.5,
+        -a,
+        -b,
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+    ];
+    let mut out = [0.0_f32; 1];
+    op.eval(&patch, 3, 3, &mut out).unwrap();
+    let expected = (1.5_f64 / 5.0_f64) as f32;
+    assert!(
+        (out[0] - expected).abs() <= 1e-7,
+        "expected {expected:?}, got {:?}",
+        out[0]
+    );
+
+    // All non-finite window must yield NaN.
+    let all_nonfinite = [
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+        f32::NAN,
+    ];
+    op.eval(&all_nonfinite, 3, 3, &mut out).unwrap();
+    assert!(out[0].is_nan(), "expected NaN, got {:?}", out[0]);
+}
+
+#[test]
+fn focal_mean_ordinary_rasters_match_high_precision_brute_force() {
+    let mut rng = Rng(0x2026_1213);
+    for &(out_w, out_h, radius) in &[(1, 1, 1), (7, 5, 1), (11, 9, 2), (13, 12, 4)] {
+        let rw = out_w + 2 * radius;
+        let rh = out_h + 2 * radius;
+
+        // 1. Positive reflectance-like raster (exercises O(1)/px fast path).
+        let pos: Vec<f32> = (0..rw * rh)
+            .map(|_| rng.next_f32(1_000.0, 10_000.0))
+            .collect();
+        // 2. Zero-mean random raster.
+        let sym: Vec<f32> = (0..rw * rh).map(|_| rng.next_f32(-50.0, 50.0)).collect();
+        // 3. All-zero raster (fast path with abs_sum == 0.0).
+        let zeros = vec![0.0_f32; rw * rh];
+
+        for (label, src) in [("pos", &pos), ("sym", &sym), ("zeros", &zeros)] {
+            let mut got = vec![f32::NAN; out_w * out_h];
+            focal(WindowStat::Mean, src, out_w, out_h, radius, &mut got);
+            let want = brute_force_exact_mean_2d(src, out_w, out_h, radius);
+            for (i, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
+                assert!(
+                    (g - w).abs() <= w.abs() * 1e-6 + 1e-12,
+                    "{label} {out_w}x{out_h} r={radius} idx={i}: got {g:?}, expected {w:?}"
+                );
+            }
+        }
+    }
+}
