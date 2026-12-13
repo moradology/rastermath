@@ -572,3 +572,54 @@ fn short_buffers_are_rejected() {
         })
     );
 }
+
+#[test]
+fn focal_mean_survives_cancellation_across_block_offsets() {
+    let op = win(WindowStat::Mean, 1);
+    let big = 2.0_f32.powi(60);
+    // 3x3 window: +big and -big cancel exactly, leaving 1.0 across 9 samples -> 1/9.
+    let patch = [big, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -big];
+    let expected = (1.0_f64 / 9.0_f64) as f32;
+
+    // Test at both (0, 0) and shifted across the Van Herk block boundary (2, 1).
+    let out_w = 5;
+    let out_h = 4;
+    let pw = out_w + 2;
+    let ph = out_h + 2;
+    for (ox, oy) in [(0, 0), (1, 0), (2, 1)] {
+        let mut src = vec![f32::NAN; pw * ph];
+        for dy in 0..3 {
+            for dx in 0..3 {
+                src[(oy + dy) * pw + (ox + dx)] = patch[dy * 3 + dx];
+            }
+        }
+        let mut out = vec![0.0_f32; out_w * out_h];
+        op.eval(&src, pw, ph, &mut out).unwrap();
+        let got = out[oy * out_w + ox];
+        assert!(
+            (got - expected).abs() <= 1e-7,
+            "offset ({ox},{oy}): got {got:?}, expected {expected:?}"
+        );
+    }
+}
+
+#[test]
+fn sobel_magnitude_propagates_nan_with_orthogonal_infinity() {
+    let op = SpatialOp::Gradient(Gradient::Magnitude);
+    // N = NaN makes dy = NaN; W = +Inf makes dx = -Inf.
+    // IEEE hypot(-Inf, NaN) == +Inf, but Magnitude must propagate NaN.
+    let src = [
+        0.0_f32,
+        f32::NAN,
+        0.0,
+        f32::INFINITY,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+    ];
+    let mut out = [0.0_f32; 1];
+    op.eval(&src, 3, 3, &mut out).unwrap();
+    assert!(out[0].is_nan(), "expected NaN, got {:?}", out[0]);
+}

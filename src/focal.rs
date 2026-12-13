@@ -404,9 +404,20 @@ impl FocalMonoid for MinMonoid {
     }
 }
 
+/// Error-free transformation (Knuth TwoSum): returns `(s, e)` with `s + e == a + b`
+/// exactly for all finite `f64` operands whose sum does not overflow.
+#[inline(always)]
+fn two_sum(a: f64, b: f64) -> (f64, f64) {
+    let s = a + b;
+    let bb = s - a;
+    let e = (a - (s - bb)) + (b - bb);
+    (s, e)
+}
+
 #[derive(Clone, Copy)]
 struct MeanAcc {
     sum: f64,
+    comp: f64,
     cnt: u32,
 }
 
@@ -414,13 +425,18 @@ struct MeanMonoid;
 
 impl FocalMonoid for MeanMonoid {
     type Acc = MeanAcc;
-    const IDENTITY: MeanAcc = MeanAcc { sum: 0.0, cnt: 0 };
+    const IDENTITY: MeanAcc = MeanAcc {
+        sum: 0.0,
+        comp: 0.0,
+        cnt: 0,
+    };
 
     #[inline(always)]
     fn from_f32(v: f32) -> MeanAcc {
         if v.is_finite() {
             MeanAcc {
                 sum: v as f64,
+                comp: 0.0,
                 cnt: 1,
             }
         } else {
@@ -430,8 +446,11 @@ impl FocalMonoid for MeanMonoid {
 
     #[inline(always)]
     fn combine(a: MeanAcc, b: MeanAcc) -> MeanAcc {
+        let (s, e) = two_sum(a.sum, b.sum);
+        let (sum, comp) = two_sum(s, e + (a.comp + b.comp));
         MeanAcc {
-            sum: a.sum + b.sum,
+            sum,
+            comp,
             cnt: a.cnt + b.cnt,
         }
     }
@@ -441,7 +460,7 @@ impl FocalMonoid for MeanMonoid {
         if acc.cnt == 0 {
             f32::NAN
         } else {
-            (acc.sum / (acc.cnt as f64)) as f32
+            ((acc.sum + acc.comp) / (acc.cnt as f64)) as f32
         }
     }
 }
@@ -814,7 +833,15 @@ fn sobel_grad_2d(src: &[f32], out_w: usize, out_h: usize, g: Gradient, out: &mut
             dst[px] = match g {
                 Gradient::Dx => dx() as f32,
                 Gradient::Dy => dy() as f32,
-                Gradient::Magnitude => dx().hypot(dy()) as f32,
+                Gradient::Magnitude => {
+                    let gx = dx();
+                    let gy = dy();
+                    if gx.is_nan() || gy.is_nan() {
+                        f32::NAN
+                    } else {
+                        gx.hypot(gy) as f32
+                    }
+                }
             };
         }
     }
