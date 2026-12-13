@@ -348,7 +348,6 @@ fn eval_f64_std_subnormal_deviations_37() {
 /// identical pixels across 64-pixel row chunks and the scalar tail (no scalar vs row `atan2`
 /// divergence).
 #[test]
-#[ignore = "tracks #39: scalar vs row atan2 divergence flips Boolean results within eval_slices"]
 fn eval_slices_atan2_comparison_consistent_across_row_and_scalar_tail_39() {
     let prog = PointwiseProgram::compile("atan2(b1, b1) < 0.7853982").unwrap();
     let band = vec![1.0_f32; 65];

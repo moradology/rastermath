@@ -2309,3 +2309,37 @@ fn single_arg_var_std_inf_and_shr_sub_neg1_regression() {
     );
     assert_eq!(out, [0.0, 0.0, -1.0, -1.0]);
 }
+
+#[test]
+fn atan2_scalar_row_and_eval_slices_parity_across_chunk_boundaries() {
+    let cmp_prog = PointwiseProgram::compile("atan2(b1, b1) < 0.7853982").unwrap();
+    let where_prog = PointwiseProgram::compile("where(atan2(b1, b1) < 0.7853982, 10, 20)").unwrap();
+    let raw_prog = PointwiseProgram::compile("atan2(b1, b2)").unwrap();
+
+    // Scalar f32 matches row f32 bit-for-bit on atan2(1.0, 1.0).
+    let scalar_raw = raw_prog.eval(&[1.0_f32, 1.0_f32]);
+    let mut row_raw = [0.0_f32; 4];
+    raw_prog.eval_row(&[[1.0; 4], [1.0; 4]], &mut RowScratch::new(), &mut row_raw);
+    assert_eq!(scalar_raw.to_bits(), row_raw[0].to_bits());
+
+    // eval_f64 continues to use IEEE f64::atan2.
+    assert_eq!(raw_prog.eval_f64(&[1.0, 1.0]), 1.0_f64.atan2(1.0));
+
+    // eval / eval_row / eval_slices agree at lengths 63, 64, and 65 for comparisons and where().
+    for prog in [&cmp_prog, &where_prog] {
+        let expected = prog.eval(&[1.0_f32]);
+        let mut scratch = RowScratch::<64>::new();
+        for len in [63usize, 64, 65] {
+            let band = vec![1.0_f32; len];
+            let mut out = vec![0.0_f32; len];
+            prog.eval_slices(&[&band[..]], &mut scratch, &mut out)
+                .unwrap();
+            assert!(
+                out.iter().all(|&v| v == expected),
+                "len={len}: expected all {expected}, got first={} last={}",
+                out[0],
+                out[len - 1]
+            );
+        }
+    }
+}
