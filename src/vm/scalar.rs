@@ -195,11 +195,6 @@ pub(super) fn eval_bitxor_scalar(a: Scalar, b: Scalar) -> Scalar {
 }
 
 #[inline(always)]
-pub(super) fn eval_arctan2_scalar(a: Scalar, b: Scalar) -> Scalar {
-    if a.is_nan() || b.is_nan() { Scalar::NAN } else { a.atan2(b) }
-}
-
-#[inline(always)]
 pub(super) fn eval_ops_scalar(
     ops: &[Op],
     get_band: impl Fn(u8) -> Scalar,

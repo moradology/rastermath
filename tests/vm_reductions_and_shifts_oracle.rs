@@ -318,11 +318,14 @@ fn shr_and_shl_match_trunc_toward_zero_across_shift_boundaries() {
 /// Regression oracle for #36: chained 64-bit integer shifts `(b1 << 54) >> 54`
 /// must not truncate intermediates > 2^53 to `0.0`.
 #[test]
-#[ignore = "tracks #36: chained 64-bit shifts lose intermediates > 2^53"]
 fn numexpr_chained_64bit_shift_preserves_bits_above_2_53_36() {
-    let prog = rastermath::PointwiseProgram::compile("(b1 << 54) >> 54").unwrap();
-    let got = prog.eval(&[1.0_f32]);
-    assert_eq!(got, 1.0_f32, "(1 << 54) >> 54 must equal 1, got {got}");
+    let prog = rastermath::numexpr::NumexprProgram::parse("(b1 << 54) >> 54", 1).unwrap();
+    let got = prog.eval_all(&[1.0_f64]);
+    assert_eq!(
+        got,
+        vec![1.0_f64],
+        "(1 << 54) >> 54 must equal 1, got {got:?}"
+    );
 }
 
 /// Regression oracle for #37: `eval_f64` `std()` must not prematurely round subnormal
@@ -345,7 +348,6 @@ fn eval_f64_std_subnormal_deviations_37() {
 /// identical pixels across 64-pixel row chunks and the scalar tail (no scalar vs row `atan2`
 /// divergence).
 #[test]
-#[ignore = "tracks #39: scalar vs row atan2 divergence flips Boolean results within eval_slices"]
 fn eval_slices_atan2_comparison_consistent_across_row_and_scalar_tail_39() {
     let prog = PointwiseProgram::compile("atan2(b1, b1) < 0.7853982").unwrap();
     let band = vec![1.0_f32; 65];
