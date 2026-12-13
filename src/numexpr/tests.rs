@@ -475,3 +475,27 @@ fn indexing_and_batch_eval_helpers() {
     prog.eval_all_into(&[5.0, 2.0], &mut buf);
     assert_eq!(buf, [7.0, 10.0, 1.0]);
 }
+
+#[test]
+fn chained_64bit_shifts_and_bitwise_intermediates_preserve_bits_above_2_53() {
+    let eval1 = |expr: &str, b1: f64| NumexprProgram::parse(expr, 1).unwrap().eval_all(&[b1])[0];
+    // Regression cases from #36.
+    assert_eq!(eval1("(b1 << 54) >> 54", 1.0), 1.0);
+    assert_eq!(eval1("(b1 << 63) >> 63", 1.0), -1.0);
+    // Low bits survive alongside bits > 2^53 (which f64 cannot represent simultaneously).
+    assert_eq!(eval1("((b1 << 54) | 1) & 1", 1.0), 1.0);
+    assert_eq!(eval1("((b1 << 54) | 1) >> 54", 1.0), 1.0);
+    assert_eq!(eval1("xor((b1 << 54) | 5, 1) & 7", 1.0), 4.0);
+    // Unary bitwise NOT, unary negation, bit(), and where() preserve i64 intermediates.
+    assert_eq!(eval1("(~((b1 << 54) | 1)) >> 54", 1.0), -2.0);
+    assert_eq!(eval1("(-(b1 << 54)) >> 54", 1.0), -1.0);
+    assert_eq!(eval1("bit((b1 << 54) | 8, 3)", 1.0), 1.0);
+    assert_eq!(eval1("bit((b1 << 54) | 8, 2)", 1.0), 0.0);
+    assert_eq!(eval1("where(b1 > 0, b1 << 54, 0) >> 54", 1.0), 1.0);
+    // Missing/NaN bands still propagate as NaN (not 0.0), and unselected where branches do not.
+    let prog_nodata = NumexprProgram::parse("(b1 << 54) >> b2", 2).unwrap();
+    assert!(prog_nodata.eval_all(&[f64::NAN, 54.0])[0].is_nan());
+    assert!(prog_nodata.eval_all(&[1.0, f64::NAN])[0].is_nan());
+    let prog_where = NumexprProgram::parse("where(b1 > 0, b1 << 54, b2) >> 54", 2).unwrap();
+    assert_eq!(prog_where.eval_all(&[1.0, f64::NAN]), vec![1.0]);
+}

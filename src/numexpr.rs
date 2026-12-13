@@ -152,6 +152,18 @@ fn whole(x: f64) -> Option<i64> {
     (x.is_finite() && x.fract() == 0.0 && x.abs() <= 9_007_199_254_740_992.0).then_some(x as i64)
 }
 
+/// Result of evaluating a node in the exact 64-bit integer domain, preserving all 64 bits
+/// across chained shift/bitwise operations without round-tripping through `f64`.
+#[derive(Clone, Copy)]
+enum EvalInt {
+    /// A band operand was absent or `NaN` (nodata propagation).
+    Missing,
+    /// Domain error (non-integral, out-of-range float, negative shift count, or `NaN`).
+    Invalid,
+    /// Exact 64-bit two's-complement integer value.
+    Int(i64),
+}
+
 impl Node {
     fn eval(&self, bands: &[f64]) -> Option<f64> {
         Some(match self {
@@ -184,9 +196,97 @@ impl Node {
             Node::More(more) => return more.eval(bands),
         })
     }
+
+    fn eval_int(&self, bands: &[f64]) -> EvalInt {
+        match self {
+            Node::More(more) => more.eval_int(bands),
+            Node::Neg(a) => match a.eval_int(bands) {
+                EvalInt::Missing => EvalInt::Missing,
+                EvalInt::Invalid => EvalInt::Invalid,
+                EvalInt::Int(v) => v.checked_neg().map_or(EvalInt::Invalid, EvalInt::Int),
+            },
+            _ => match self.eval(bands) {
+                None => EvalInt::Missing,
+                Some(v) => whole(v).map_or(EvalInt::Invalid, EvalInt::Int),
+            },
+        }
+    }
 }
 
 impl More {
+    /// Evaluate integer-producing `More` nodes directly in `i64` so chained shifts and bitwise
+    /// operations preserve bits above `2^53`.
+    fn eval_int(&self, bands: &[f64]) -> EvalInt {
+        match self {
+            More::Bits(op, a, b) => {
+                let a = a.eval_int(bands);
+                if matches!(a, EvalInt::Missing) {
+                    return EvalInt::Missing;
+                }
+                let b = b.eval_int(bands);
+                if matches!(b, EvalInt::Missing) {
+                    return EvalInt::Missing;
+                }
+                match (a, b) {
+                    (EvalInt::Int(a), EvalInt::Int(b)) => EvalInt::Int(match op {
+                        BitOp::And => a & b,
+                        BitOp::Or => a | b,
+                        BitOp::Xor => a ^ b,
+                    }),
+                    _ => EvalInt::Invalid,
+                }
+            }
+            More::Shift(dir, a, b) => {
+                let a = a.eval_int(bands);
+                if matches!(a, EvalInt::Missing) {
+                    return EvalInt::Missing;
+                }
+                let b = b.eval_int(bands);
+                if matches!(b, EvalInt::Missing) {
+                    return EvalInt::Missing;
+                }
+                match (a, b) {
+                    (EvalInt::Int(a), EvalInt::Int(b)) if b >= 0 => {
+                        if b >= 64 {
+                            EvalInt::Int(if matches!(dir, ShiftDir::Left) || a >= 0 {
+                                0
+                            } else {
+                                -1
+                            })
+                        } else {
+                            EvalInt::Int(match dir {
+                                ShiftDir::Left => a.wrapping_shl(b as u32),
+                                ShiftDir::Right => a.wrapping_shr(b as u32),
+                            })
+                        }
+                    }
+                    _ => EvalInt::Invalid,
+                }
+            }
+            More::BitNotInt(a) => match a.eval_int(bands) {
+                EvalInt::Missing => EvalInt::Missing,
+                EvalInt::Invalid => EvalInt::Invalid,
+                EvalInt::Int(v) => EvalInt::Int(!v),
+            },
+            More::Where(c, a, b) => {
+                let Some(c) = c.eval(bands) else {
+                    return EvalInt::Missing;
+                };
+                if c.is_nan() {
+                    EvalInt::Invalid
+                } else if c != 0.0 {
+                    a.eval_int(bands)
+                } else {
+                    b.eval_int(bands)
+                }
+            }
+            _ => match self.eval(bands) {
+                None => EvalInt::Missing,
+                Some(v) => whole(v).map_or(EvalInt::Invalid, EvalInt::Int),
+            },
+        }
+    }
+
     /// [`Node::eval`] for what goes beyond arithmetic and the first functions: worked out
     /// apart, and never folded into that loop.
     #[inline(never)]
@@ -207,41 +307,31 @@ impl More {
                 };
                 f64::from(u8::from(holds))
             }
-            More::Bits(op, a, b) => match (whole(a.eval(bands)?), whole(b.eval(bands)?)) {
-                (Some(a), Some(b)) => {
-                    (match op {
-                        BitOp::And => a & b,
-                        BitOp::Or => a | b,
-                        BitOp::Xor => a ^ b,
-                    }) as f64
-                }
-                _ => f64::NAN,
-            },
-            More::Shift(dir, a, b) => match (whole(a.eval(bands)?), whole(b.eval(bands)?)) {
-                (Some(a), Some(b)) if b >= 0 => match dir {
-                    _ if b >= 64 => {
-                        if matches!(dir, ShiftDir::Left) || a >= 0 {
-                            0.0
-                        } else {
-                            -1.0
-                        }
-                    }
-                    ShiftDir::Left => a.wrapping_shl(b as u32) as f64,
-                    ShiftDir::Right => a.wrapping_shr(b as u32) as f64,
-                },
-                _ => f64::NAN,
+            More::Bits(..) | More::Shift(..) | More::BitNotInt(..) => match self.eval_int(bands) {
+                EvalInt::Missing => return None,
+                EvalInt::Invalid => f64::NAN,
+                EvalInt::Int(v) => v as f64,
             },
             More::LogicalNot(a) => {
                 let v = a.eval(bands)?;
                 if v.is_nan() { v } else { 1.0 - v }
             }
-            More::BitNotInt(a) => whole(a.eval(bands)?).map_or(f64::NAN, |v| !v as f64),
-            More::Bit(x, k) => match (whole(x.eval(bands)?), whole(k.eval(bands)?)) {
-                (Some(x), Some(k)) if (0..32).contains(&k) => {
-                    f64::from(u8::from(((x >> k) & 1) != 0))
+            More::Bit(x, k) => {
+                let x = x.eval_int(bands);
+                if matches!(x, EvalInt::Missing) {
+                    return None;
                 }
-                _ => f64::NAN,
-            },
+                let k = k.eval_int(bands);
+                if matches!(k, EvalInt::Missing) {
+                    return None;
+                }
+                match (x, k) {
+                    (EvalInt::Int(x), EvalInt::Int(k)) if (0..32).contains(&k) => {
+                        f64::from(u8::from(((x >> k) & 1) != 0))
+                    }
+                    _ => f64::NAN,
+                }
+            }
             More::In(x, vals) => {
                 let xv = x.eval(bands)?;
                 if xv.is_nan() {
