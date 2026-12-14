@@ -792,3 +792,38 @@ fn focal_mean_ordinary_rasters_match_high_precision_brute_force() {
         }
     }
 }
+
+#[test]
+fn grad_without_hypot_matches_reference_and_handles_extremes() {
+    for scale in [1.0_f32, 1e-30, 1e30, f32::MAX / 8.0, f32::MIN_POSITIVE] {
+        let patch = [
+            scale,
+            0.0,
+            -scale,
+            2.0 * scale,
+            5.0,
+            0.5 * scale,
+            -scale,
+            scale,
+            0.25 * scale,
+        ];
+        let mut out = [0.0_f32; 1];
+        let (mut dx, mut dy) = ([0.0_f32; 1], [0.0_f32; 1]);
+        sobel(Gradient::Magnitude, &patch, 1, 1, &mut out);
+        sobel(Gradient::Dx, &patch, 1, 1, &mut dx);
+        sobel(Gradient::Dy, &patch, 1, 1, &mut dy);
+        assert!(out[0].is_finite() || scale > 1e38, "scale {scale}");
+        let want = f64::from(dx[0]).hypot(f64::from(dy[0])) as f32;
+        let tol = want.abs() * 1e-6 + f32::MIN_POSITIVE;
+        assert!(
+            (out[0] - want).abs() <= tol,
+            "scale {scale}: {} vs {want}",
+            out[0]
+        );
+    }
+    let mut nan_patch = [1.0_f32; 9];
+    nan_patch[0] = f32::NAN;
+    let mut out = [0.0_f32; 1];
+    sobel(Gradient::Magnitude, &nan_patch, 1, 1, &mut out);
+    assert!(out[0].is_nan());
+}

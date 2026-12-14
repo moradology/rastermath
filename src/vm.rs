@@ -842,6 +842,23 @@ fn fast_exp_f32(x: f32) -> f32 {
     }
 }
 
+/// `f32::floor` without a libm call on baseline SSE2 targets: for `|x| < 2^23` truncate through
+/// `i32`, subtract one when truncation rounded up, and restore the sign (so `-0.0` stays `-0.0`).
+/// NaN, `±Inf`, and `|x| >= 2^23` (already integral) pass through unchanged.
+#[inline(always)]
+pub(crate) fn floor_f32(x: f32) -> f32 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        x.floor()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let t = x as i32 as f32;
+        let r = (t - f32::from(u8::from(x < t))).copysign(x);
+        if x.abs() < 8_388_608.0 { r } else { x }
+    }
+}
+
 /// Fast scalar `tan(x)` for `f32` via 3-part Cody-Waite `pi/2` range reduction and minimax
 /// `sin(r)` / `cos(r)` polynomials on `[-pi/4, pi/4]` (`|x| <= 6400`; `NaN` for non-finite,
 /// `x.tan()` fallback for huge finite angles).
@@ -872,7 +889,7 @@ pub(crate) fn fast_tan_f32(x: f32) -> f32 {
     }
     let r2 = r * r;
 
-    let sp = (-1.983_933_5e-4_f32 * r2 + 8.333_319_e-3_f32) * r2 - 1.666_666_6e-1_f32;
+    let sp = (-1.951_529_6e-4_f32 * r2 + 8.332_161e-3_f32) * r2 - 1.666_665_5e-1_f32;
     let sin_r = r + r * (r2 * sp);
 
     let cp =
@@ -1069,9 +1086,9 @@ fn eval_tan_row_wasm(s: &mut [f32]) {
     let v_one = f32x4_splat(1.0);
     let v_i1 = i32x4_splat(1);
     let v_i0 = i32x4_splat(0);
-    let s3 = f32x4_splat(-1.666_666_6e-1_f32);
-    let s5 = f32x4_splat(8.333_319_e-3_f32);
-    let s7 = f32x4_splat(-1.983_933_5e-4_f32);
+    let s3 = f32x4_splat(-1.666_665_5e-1_f32);
+    let s5 = f32x4_splat(8.332_161e-3_f32);
+    let s7 = f32x4_splat(-1.951_529_6e-4_f32);
     let c2 = f32x4_splat(-0.5_f32);
     let c4 = f32x4_splat(4.166_664_6e-2_f32);
     let c6 = f32x4_splat(-1.388_731_6e-3_f32);
@@ -3736,6 +3753,43 @@ fn eval_ops_row_with_slice<const N: usize>(
                     }
                 }
                 _ => unreachable!(),
+            }
+            pc += 2;
+            continue;
+        }
+        // Peephole 4: PushConst(c), Pow with small integral c -> square-and-multiply in the exact
+        // order of scalar `eval_pow` (bit-identical), without filling a constant row.
+        if let Op::PushConst(c) = op
+            && pc + 1 < len
+            && sp > 0
+            && matches!(ops[pc + 1], Op::Pow)
+            && c.trunc() == c
+            && c.abs() <= 16.0
+        {
+            let lhs = &mut stack[sp - 1];
+            {
+                let neg = c < 0.0;
+                let n0 = c.abs() as u32; // 0 -> acc stays 1.0 (NaN still maps to NaN)
+                for v in lhs.iter_mut() {
+                    let a = *v;
+                    *v = if a.is_nan() || (neg && a == 0.0) {
+                        f32::NAN
+                    } else {
+                        let mut n = n0;
+                        let mut base = if neg { a.recip() } else { a };
+                        let mut acc = 1.0_f32;
+                        while n > 0 {
+                            if (n & 1) != 0 {
+                                acc *= base;
+                            }
+                            n >>= 1;
+                            if n > 0 {
+                                base *= base;
+                            }
+                        }
+                        acc
+                    };
+                }
             }
             pc += 2;
             continue;
