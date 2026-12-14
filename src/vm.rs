@@ -2282,7 +2282,9 @@ impl Program {
     ///
     /// False when the program can see past nodata: through `where`, `in`, `isnan`, `isfinite`,
     /// `isinf`, or a NaN-ignoring window (`focal_max`, `focal_min`, `focal_mean`,
-    /// `focal_std`). Callers may pre-mask nodata only for NaN-strict programs.
+    /// `focal_std`), or when a declared band is never loaded. A program with no bands
+    /// (a constant) is vacuously NaN-strict. Callers may pre-mask nodata only for NaN-strict
+    /// programs.
     ///
     /// ```
     /// use rastermath::Program;
@@ -2293,6 +2295,29 @@ impl Program {
     /// assert!(Program::compile("grad(b1)").unwrap().nan_strict());
     /// ```
     pub fn nan_strict(&self) -> bool {
+        // A declared band the bytecode never loads cannot propagate its NaN.
+        // Sized by `bands()` (not a fixed-width bitmask); slots are range-checked by
+        // `validate_ops`.
+        let mut loaded = vec![false; self.bands().len()];
+        let stage_ops: &[Stage] = match self {
+            Self::Pointwise(_) => &[],
+            Self::Spatial(s) => &s.stages,
+        };
+        let root_ops = match self {
+            Self::Pointwise(p) => &p.ops,
+            Self::Spatial(s) => &s.ops,
+        };
+        for op in root_ops
+            .iter()
+            .chain(stage_ops.iter().flat_map(|st| st.input_ops.iter()))
+        {
+            if let Op::LoadBand(slot) = *op {
+                loaded[usize::from(slot)] = true;
+            }
+        }
+        if !loaded.iter().all(|&l| l) {
+            return false;
+        }
         match self {
             Self::Pointwise(p) => p.ops.iter().all(op_nan_strict),
             Self::Spatial(s) => {
