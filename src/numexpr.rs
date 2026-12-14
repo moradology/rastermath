@@ -517,6 +517,33 @@ fn band_index(ident: &str) -> Option<usize> {
     n.checked_sub(1)
 }
 
+/// The value of a constant whole-number expression (integer literals combined with unary
+/// `-` and binary `+`, `-`, `*`), or `None` if it reads a band, a float or anything else.
+fn const_int(expr: &Expr<'_>) -> Option<i128> {
+    match expr {
+        Expr::Num {
+            value,
+            is_float: false,
+            ..
+        } => (value.fract() == 0.0 && value.abs() <= 9_007_199_254_740_992.0)
+            .then_some(*value as i128),
+        Expr::Unary {
+            op: UnaryOp::Neg,
+            expr,
+        } => const_int(expr).map(|v| -v),
+        Expr::Binary { op, lhs, rhs } => {
+            let (a, b) = (const_int(lhs)?, const_int(rhs)?);
+            match op {
+                BinaryOp::Add => a.checked_add(b),
+                BinaryOp::Sub => a.checked_sub(b),
+                BinaryOp::Mul => a.checked_mul(b),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 struct Lowerer<'s> {
     /// The whole source, for spans.
     src: &'s str,
@@ -572,7 +599,19 @@ impl Lowerer<'_> {
                     BinaryOp::Mul => Some((ArithOp::Mul, jk.max(Kind::Whole))),
                     BinaryOp::Div => Some((ArithOp::Div, Kind::Double)),
                     BinaryOp::Mod => Some((ArithOp::Mod, jk.max(Kind::Whole))),
-                    BinaryOp::Pow => Some((ArithOp::Pow, jk.max(Kind::Whole))),
+                    // A whole base stays whole only under an exponent provably >= 0
+                    // (a nonnegative integer constant, or a boolean); `b1 ** -1` and
+                    // `b1 ** b2` can yield fractions, so they are doubles.
+                    BinaryOp::Pow => {
+                        let nonneg_exp = rk == Kind::Bool
+                            || (rk == Kind::Whole && const_int(rhs).is_some_and(|v| v >= 0));
+                        let kind = if nonneg_exp {
+                            jk.max(Kind::Whole)
+                        } else {
+                            Kind::Double
+                        };
+                        Some((ArithOp::Pow, kind))
+                    }
                     _ => None,
                 };
                 if let Some((arith, kind)) = plain {

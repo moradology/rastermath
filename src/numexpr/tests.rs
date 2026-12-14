@@ -499,3 +499,82 @@ fn chained_64bit_shifts_and_bitwise_intermediates_preserve_bits_above_2_53() {
     let prog_where = NumexprProgram::parse("where(b1 > 0, b1 << 54, b2) >> 54", 2).unwrap();
     assert_eq!(prog_where.eval_all(&[1.0, f64::NAN]), vec![1.0]);
 }
+
+/// Independent oracle for the kind of `lhs ** rhs` over whole-number bands: `rhs_const` is
+/// the exponent's value when it is a constant integer, `None` when it is dynamic.
+fn expected_pow_kind(lhs: Kind, rhs: Kind, rhs_const: Option<i64>) -> Kind {
+    match (lhs, rhs) {
+        (Kind::Double, _) | (_, Kind::Double) => Kind::Double,
+        (_, Kind::Bool) => Kind::Whole,
+        _ => match rhs_const {
+            Some(v) if v >= 0 => Kind::Whole,
+            _ => Kind::Double,
+        },
+    }
+}
+
+#[test]
+fn negative_and_dynamic_integer_powers_are_doubles() {
+    use Kind::{Bool, Double, Whole};
+    // (expr, lhs kind, rhs kind, rhs constant value)
+    let cases: &[(&str, Kind, Kind, Option<i64>)] = &[
+        ("b1 ** 0", Whole, Whole, Some(0)),
+        ("b1 ** 1", Whole, Whole, Some(1)),
+        ("b1 ** 2", Whole, Whole, Some(2)),
+        ("b1 ** +3", Whole, Whole, Some(3)),
+        ("b1 ** (-(-2))", Whole, Whole, Some(2)),
+        ("b1 ** --2", Whole, Whole, Some(2)),
+        ("b1 ** (3 - 1)", Whole, Whole, Some(2)),
+        ("b1 ** -1", Whole, Whole, Some(-1)),
+        ("b1 ** -2", Whole, Whole, Some(-2)),
+        ("b1 ** (-1)", Whole, Whole, Some(-1)),
+        ("b1 ** (0 - 1)", Whole, Whole, Some(-1)),
+        ("b1 ** (1 - 3)", Whole, Whole, Some(-2)),
+        ("b1 ** b2", Whole, Whole, None),
+        ("b1 ** (b2 - 1)", Whole, Whole, None),
+        ("b1 ** -b2", Whole, Whole, None),
+        ("b1 ** 2.0", Whole, Double, None),
+        ("b1 ** 0.5", Whole, Double, None),
+        ("b1 ** (b2 > 0)", Whole, Bool, None),
+        ("(b1 > 0) ** 2", Bool, Whole, Some(2)),
+        ("(b1 > 0) ** -1", Bool, Whole, Some(-1)),
+        ("2 ** 3", Whole, Whole, Some(3)),
+        ("2 ** -1", Whole, Whole, Some(-1)),
+        ("sqrt(b1) ** 2", Double, Whole, Some(2)),
+        ("sqrt(b1) ** -1", Double, Whole, Some(-1)),
+    ];
+    for &(e, lk, rk, c) in cases {
+        assert_eq!(parse(e, 2).kind(), expected_pow_kind(lk, rk, c), "{e}");
+    }
+    // Promotion carries through enclosing expressions.
+    for e in [
+        "(b1 ** -1) + 1",
+        "where(b1 > 0, b1 ** -1, 0)",
+        "b1 ** b2 * 2",
+        "b1 * 2; b1 ** -1",
+    ] {
+        assert_eq!(parse(e, 2).kind(), Double, "{e}");
+    }
+    assert_eq!(parse("where(b1 > 0, b1 ** 2, 0)", 2).kind(), Whole);
+
+    // Values against an independent f64 oracle.
+    let eval = |e: &str, b: [f64; 2]| parse(e, 2).output(0).unwrap().eval(&b);
+    for (e, want) in [
+        ("b1 ** -1", 0.5),
+        ("b1 ** -2", 0.25),
+        ("b1 ** 3", 8.0),
+        ("b1 ** (0 - 1)", 0.5),
+        ("b1 ** (-(-2))", 4.0),
+        ("(b1 ** -1) + 1", 1.5),
+        ("where(b1 > 0, b1 ** -1, 0)", 0.5),
+    ] {
+        assert_eq!(eval(e, [2.0, 0.0]), want, "{e}");
+    }
+    for b2 in [-2_i32, -1, 0, 1, 2] {
+        assert_eq!(
+            eval("b1 ** b2", [2.0, f64::from(b2)]),
+            2f64.powi(b2),
+            "b2={b2}"
+        );
+    }
+}
