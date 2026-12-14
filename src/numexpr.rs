@@ -165,6 +165,66 @@ enum EvalInt {
     Int(i64),
 }
 
+/// Evaluated operand that keeps exact 64-bit integers from bitwise/shift expressions
+/// without rounding through `f64` before comparisons or `in(...)`.
+#[derive(Clone, Copy)]
+enum EvalVal {
+    Int(i64),
+    Float(f64),
+}
+
+fn cmp_i64_f64(op: CmpOp, a: i64, b: f64) -> bool {
+    if b.is_nan() {
+        return op == CmpOp::Ne;
+    }
+    // 2^63 is exact in f64; every finite f64 in [-2^63, 2^63) truncates into i64 losslessly.
+    const TWO_63: f64 = 9_223_372_036_854_775_808.0;
+    let ord = if b < -TWO_63 {
+        std::cmp::Ordering::Greater
+    } else if b >= TWO_63 {
+        std::cmp::Ordering::Less
+    } else {
+        let trunc = b.trunc() as i64;
+        a.cmp(&trunc).then_with(|| {
+            let frac = b.fract();
+            if frac > 0.0 {
+                std::cmp::Ordering::Less
+            } else if frac < 0.0 {
+                std::cmp::Ordering::Greater
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+    };
+    match op {
+        CmpOp::Lt => ord.is_lt(),
+        CmpOp::Le => ord.is_le(),
+        CmpOp::Gt => ord.is_gt(),
+        CmpOp::Ge => ord.is_ge(),
+        CmpOp::Eq => ord.is_eq(),
+        CmpOp::Ne => ord.is_ne(),
+    }
+}
+
+fn cmp_eval_vals(op: CmpOp, a: EvalVal, b: EvalVal) -> bool {
+    match (a, b) {
+        (EvalVal::Int(a), EvalVal::Int(b)) => op.eval(a, b),
+        (EvalVal::Float(a), EvalVal::Float(b)) => op.eval(a, b),
+        (EvalVal::Int(a), EvalVal::Float(b)) => cmp_i64_f64(op, a, b),
+        (EvalVal::Float(a), EvalVal::Int(b)) => {
+            let flipped = match op {
+                CmpOp::Lt => CmpOp::Gt,
+                CmpOp::Le => CmpOp::Ge,
+                CmpOp::Gt => CmpOp::Lt,
+                CmpOp::Ge => CmpOp::Le,
+                CmpOp::Eq => CmpOp::Eq,
+                CmpOp::Ne => CmpOp::Ne,
+            };
+            cmp_i64_f64(flipped, b, a)
+        }
+    }
+}
+
 impl Node {
     fn eval(&self, bands: &[f64]) -> Option<f64> {
         Some(match self {
@@ -217,6 +277,39 @@ impl Node {
                 None => EvalInt::Missing,
                 Some(v) => whole(v).map_or(EvalInt::Invalid, EvalInt::Int),
             },
+        }
+    }
+
+    fn eval_val(&self, bands: &[f64]) -> Option<EvalVal> {
+        match self {
+            Node::Int(v) => Some(EvalVal::Int(*v)),
+            Node::Neg(a) => Some(match a.eval_val(bands)? {
+                EvalVal::Int(v) => v
+                    .checked_neg()
+                    .map_or_else(|| EvalVal::Float(-(v as f64)), EvalVal::Int),
+                EvalVal::Float(v) => EvalVal::Float(-v),
+            }),
+            Node::More(more) => match more.as_ref() {
+                More::Bits(..) | More::Shift(..) | More::BitNotInt(..) => {
+                    match more.eval_int(bands) {
+                        EvalInt::Missing => None,
+                        EvalInt::Invalid => Some(EvalVal::Float(f64::NAN)),
+                        EvalInt::Int(v) => Some(EvalVal::Int(v)),
+                    }
+                }
+                More::Where(c, a, b) => {
+                    let c = c.eval(bands)?;
+                    if c.is_nan() {
+                        Some(EvalVal::Float(f64::NAN))
+                    } else if c != 0.0 {
+                        a.eval_val(bands)
+                    } else {
+                        b.eval_val(bands)
+                    }
+                }
+                _ => more.eval(bands).map(EvalVal::Float),
+            },
+            _ => self.eval(bands).map(EvalVal::Float),
         }
     }
 }
@@ -302,8 +395,8 @@ impl More {
         Some(match self {
             More::Call2(f, a, b) => f(a.eval(bands)?, b.eval(bands)?),
             More::Cmp(op, a, b) => {
-                let (a, b) = (a.eval(bands)?, b.eval(bands)?);
-                f64::from(u8::from(op.eval(a, b)))
+                let (a, b) = (a.eval_val(bands)?, b.eval_val(bands)?);
+                f64::from(u8::from(cmp_eval_vals(*op, a, b)))
             }
             More::Predicate(pred, a) => {
                 let v = a.eval(bands).unwrap_or(f64::NAN);
@@ -340,10 +433,13 @@ impl More {
                 }
             }
             More::In(x, vals) => {
-                let xv = x.eval(bands)?;
-                if xv.is_nan() {
+                let xv = x.eval_val(bands)?;
+                if matches!(xv, EvalVal::Float(v) if v.is_nan()) {
                     f64::NAN
-                } else if vals.iter().any(|v| v.eval(bands) == Some(xv)) {
+                } else if vals.iter().any(|v| {
+                    v.eval_val(bands)
+                        .is_some_and(|vv| cmp_eval_vals(CmpOp::Eq, xv, vv))
+                }) {
                     1.0
                 } else {
                     0.0

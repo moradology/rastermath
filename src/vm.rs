@@ -794,7 +794,8 @@ fn eval_pow_row_wasm(lhs: &mut [f32], rhs: &[f32]) {
                 pow_row_integer(lc, rc[0] as i32);
                 continue;
             }
-            // Mixed small integers must also bypass the approximation.
+            // Mixed small integers and exceptional bases/exponents bypass the
+            // approximation per lane so neighboring lanes never change a lane's result.
             let bad = v128_or(
                 v128_or(f32x4_lt(a, v_min_norm), f32x4_eq(a, v_inf)),
                 v128_or(
@@ -802,28 +803,34 @@ fn eval_pow_row_wasm(lhs: &mut [f32], rhs: &[f32]) {
                     v128_or(f32x4_ne(b, b), f32x4_eq(f32x4_abs(b), v_inf)),
                 ),
             );
-            if v128_any_true(v128_or(small_integer, bad)) {
+            let fallback_pre = v128_or(small_integer, bad);
+            if i32x4_all_true(fallback_pre) {
                 for (l, &r) in lc.iter_mut().zip(rc.iter()) {
                     *l = eval_pow_f32(*l, r);
                 }
                 continue;
             }
-            let adj = i32x4_add(a, v_sqrt_off);
+            let a_safe = v128_bitselect(v_one, a, fallback_pre);
+            let b_safe = v128_bitselect(v_one, b, fallback_pre);
+            let adj = i32x4_add(a_safe, v_sqrt_off);
             let exp_a = f32x4_convert_i32x4(i32x4_sub(u32x4_shr(adj, 23), v_bias));
             let m = i32x4_add(v128_and(adj, v_mant_mask), v_sqrt_half);
-            let (k_lo, r_lo) = reduce(m, exp_a, b);
-            let (k_hi, r_hi) = reduce(high(m), high(exp_a), high(b));
+            let (k_lo, r_lo) = reduce(m, exp_a, b_safe);
+            let (k_hi, r_hi) = reduce(high(m), high(exp_a), high(b_safe));
             let kf = pack(k_lo, k_hi);
             // Constructing 2^k from exponent bits requires a normal finite power of two.
-            if v128_any_true(v128_or(
+            let oob = v128_or(
                 f32x4_gt(kf, f32x4_splat(127.0)),
                 f32x4_lt(kf, f32x4_splat(-126.0)),
-            )) {
+            );
+            let fallback = v128_or(fallback_pre, oob);
+            if i32x4_all_true(fallback) {
                 for (l, &r) in lc.iter_mut().zip(rc.iter()) {
                     *l = eval_pow_f32(*l, r);
                 }
                 continue;
             }
+            let kf_safe = v128_bitselect(f32x4_splat(0.0), kf, oob);
             let r = f32x4_mul(pack(r_lo, r_hi), v_ln2);
             let ep = f32x4_add(f32x4_mul(f32x4_splat(1.0 / 5040.0), r), e6);
             let ep = f32x4_add(f32x4_mul(ep, r), e5);
@@ -832,10 +839,21 @@ fn eval_pow_row_wasm(lhs: &mut [f32], rhs: &[f32]) {
             let ep = f32x4_add(f32x4_mul(ep, r), e2);
             let ep = f32x4_add(f32x4_mul(ep, r), v_one);
             let ep = f32x4_add(f32x4_mul(ep, r), v_one);
-            let ki = i32x4_trunc_sat_f32x4(kf);
+            let ki = i32x4_trunc_sat_f32x4(kf_safe);
             let pow2k = i32x4_shl(i32x4_add(ki, v_bias), 23);
             let val = f32x4_mul(ep, pow2k);
-            v128_store(lc.as_mut_ptr() as *mut v128, val);
+            if v128_any_true(fallback) {
+                let orig = [lc[0], lc[1], lc[2], lc[3]];
+                v128_store(lc.as_mut_ptr() as *mut v128, val);
+                let mask = i32x4_bitmask(fallback);
+                for i in 0..4 {
+                    if (mask & (1 << i)) != 0 {
+                        lc[i] = eval_pow_f32(orig[i], rc[i]);
+                    }
+                }
+            } else {
+                v128_store(lc.as_mut_ptr() as *mut v128, val);
+            }
         }
     }
     for (l, &r) in lchunks.into_remainder().iter_mut().zip(rchunks.remainder()) {
@@ -4179,8 +4197,8 @@ impl VmCompiler<'_> {
 
     fn lower(&mut self, expr: &Expr<'_>) -> Result<bool, CompileError> {
         match expr {
-            Expr::Num { value, .. } => {
-                self.ops.push(Op::PushConst(*value as f32));
+            Expr::Num { value_f32, .. } => {
+                self.ops.push(Op::PushConst(*value_f32));
                 Ok(false)
             }
             Expr::Ident(raw) => {
