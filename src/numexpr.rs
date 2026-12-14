@@ -176,6 +176,20 @@ impl Number {
         }
     }
 
+    fn arithmetic(
+        self,
+        rhs: Self,
+        checked: impl FnOnce(i64, i64) -> Option<i64>,
+        float: impl FnOnce(f64, f64) -> f64,
+    ) -> Self {
+        if let (Self::Int(x), Self::Int(y)) = (self, rhs)
+            && let Some(v) = checked(x, y)
+        {
+            return Self::Int(v);
+        }
+        Self::Float(float(self.as_float(), rhs.as_float()))
+    }
+
     fn compare(self, op: CmpOp, rhs: Self) -> bool {
         // Every float at or beyond 2^53 is integral or infinite. A saturating
         // cast to i128 preserves its order against *all* i64s, even at +2^63.
@@ -237,12 +251,24 @@ impl Node {
         Some(match self {
             Node::Int(v) => Number::Int(*v),
             Node::More(more) => return more.eval(bands),
-            // Preserve negative zero. The negation of i64::MIN is exactly
-            // representable in f64 but outside the signed integer range.
             Node::Neg(a) => match a.eval_number(bands)? {
-                Number::Int(v) if v != 0 && v != i64::MIN => Number::Int(-v),
-                v => Number::Float(-v.as_float()),
+                Number::Int(v) => v
+                    .checked_neg()
+                    .map_or_else(|| Number::Float(-(v as f64)), Number::Int),
+                Number::Float(v) => Number::Float(-v),
             },
+            Node::Arith(ArithOp::Add, a, b) => {
+                a.eval_number(bands)?
+                    .arithmetic(b.eval_number(bands)?, i64::checked_add, |x, y| x + y)
+            }
+            Node::Arith(ArithOp::Sub, a, b) => {
+                a.eval_number(bands)?
+                    .arithmetic(b.eval_number(bands)?, i64::checked_sub, |x, y| x - y)
+            }
+            Node::Arith(ArithOp::Mul, a, b) => {
+                a.eval_number(bands)?
+                    .arithmetic(b.eval_number(bands)?, i64::checked_mul, |x, y| x * y)
+            }
             _ => Number::Float(self.eval(bands)?),
         })
     }

@@ -46,6 +46,7 @@ fn literals_round_once_at_each_precision() {
                 .unwrap();
             assert_eq!(out.map(f32::to_bits), [want.to_bits(); 65], "{expr}");
             let rebuilt = PointwiseProgram::from_ops(p.ops().to_vec(), vec![]).unwrap();
+            assert_eq!(rebuilt, p, "{expr}");
             assert_eq!(rebuilt.eval(&[]).to_bits(), want.to_bits());
             assert_eq!(rebuilt.eval_f64(&[]).to_bits(), f64::from(want).to_bits());
         }

@@ -145,14 +145,20 @@ fn check_program(prog: &Program, s: &str) {
         Program::Pointwise(p) => {
             let rebuilt = PointwiseProgram::from_ops(p.ops().to_vec(), p.bands().to_vec())
                 .unwrap_or_else(|e| panic!("point-wise bytecode rejected for {s:?}: {e}"));
-            // Source-only f64 literals are absent from f32 bytecode. Compare ops
-            // by Debug form because `PushConst(NaN)` is not `==` to itself.
-            assert_eq!(rebuilt.bands(), p.bands(), "{s:?}");
-            assert_eq!(
-                format!("{:?}", rebuilt.ops()),
-                format!("{:?}", p.ops()),
-                "{s:?}"
-            );
+            // PushConst(NaN) is not equal to itself under Op's PartialEq.
+            if p.ops()
+                .iter()
+                .any(|op| matches!(op, rastermath::wire::Op::PushConst(x) if x.is_nan()))
+            {
+                assert_eq!(rebuilt.bands(), p.bands(), "{s:?}");
+                assert_eq!(
+                    format!("{:?}", rebuilt.ops()),
+                    format!("{:?}", p.ops()),
+                    "{s:?}"
+                );
+            } else {
+                assert_eq!(&rebuilt, p, "{s:?}");
+            }
             let bands: Vec<f32> = (0..p.bands().len()).map(|i| BANDS[i % 3]).collect();
             assert!(same_value(p.eval(&bands), rebuilt.eval(&bands)), "{s:?}");
             let rows: Vec<[f32; 5]> = bands.iter().map(|&v| [v; 5]).collect();

@@ -776,9 +776,7 @@ fn eval_pow_row_wasm(lhs: &mut [f32], rhs: &[f32]) {
     let len = lhs.len();
     assert!(rhs.len() >= len, "rhs row shorter than lhs row");
     let rhs = &rhs[..len];
-    let mut lchunks = lhs.chunks_exact_mut(4);
-    let mut rchunks = rhs.chunks_exact(4);
-    for (lc, rc) in (&mut lchunks).zip(&mut rchunks) {
+    let eval_chunk = |lc: &mut [f32; 4], rc: &[f32; 4]| {
         // SAFETY: `lc` and `rc` each have length 4 (16 bytes), so the unaligned 16-byte
         // loads and store stay in bounds. Pointers are derived fresh from `lc`/`rc` and
         // never reused across any scalar fallback access to `lc`. `simd128` is enabled at
@@ -792,7 +790,7 @@ fn eval_pow_row_wasm(lhs: &mut [f32], rhs: &[f32]) {
             );
             if v128_any_true(small_integer) && i32x4_all_true(f32x4_eq(b, f32x4_splat(rc[0]))) {
                 pow_row_integer(lc, rc[0] as i32);
-                continue;
+                return;
             }
             // Mixed small integers must also bypass the approximation.
             let bad = v128_or(
@@ -807,7 +805,7 @@ fn eval_pow_row_wasm(lhs: &mut [f32], rhs: &[f32]) {
                 for (l, &r) in lc.iter_mut().zip(rc.iter()) {
                     *l = eval_pow_f32(*l, r);
                 }
-                continue;
+                return;
             }
             let adj = i32x4_add(a, v_sqrt_off);
             let exp_a = f32x4_convert_i32x4(i32x4_sub(u32x4_shr(adj, 23), v_bias));
@@ -845,9 +843,21 @@ fn eval_pow_row_wasm(lhs: &mut [f32], rhs: &[f32]) {
             }
             v128_store(lc.as_mut_ptr() as *mut v128, val);
         }
+    };
+    let (lchunks, tail) = lhs.as_chunks_mut::<4>();
+    let (rchunks, powers) = rhs.as_chunks::<4>();
+    for (lc, rc) in lchunks.iter_mut().zip(rchunks) {
+        eval_chunk(lc, rc);
     }
-    for (l, &r) in lchunks.into_remainder().iter_mut().zip(rchunks.remainder()) {
-        *l = eval_pow_f32(*l, r);
+    // Keep the same rounding as full chunks even when the row ends mid-vector.
+    if !tail.is_empty() {
+        let n = tail.len();
+        let mut a = [1.0; 4];
+        let mut b = [1.0; 4];
+        a[..n].copy_from_slice(tail);
+        b[..n].copy_from_slice(powers);
+        eval_chunk(&mut a, &b);
+        tail.copy_from_slice(&a[..n]);
     }
 }
 
@@ -2266,13 +2276,23 @@ impl FromStr for PointwiseProgram {
 ///
 /// Built by [`PointwiseProgram::compile`], [`Program::into_pointwise`] or, for hand-built
 /// bytecode, [`PointwiseProgram::from_ops`].
-#[derive(Debug, Clone, PartialEq)]
+///
+/// Equality compares the `f32` bytecode and band slots using [`Op`]'s float semantics.
+/// Equal programs can give different [`Self::eval_f64`] results because the bytecode
+/// omits the extra precision of source literals.
+#[derive(Debug, Clone)]
 pub struct PointwiseProgram {
     ops: Vec<Op>,
     /// Source literals that lose precision in the f32 bytecode, in instruction order.
     wide_literals: Vec<(usize, f64)>,
     bands: Vec<Band>,
     depth: u8,
+}
+
+impl PartialEq for PointwiseProgram {
+    fn eq(&self, other: &Self) -> bool {
+        self.ops == other.ops && self.bands == other.bands
+    }
 }
 
 /// A validated spatial program: a DAG of spatial stages feeding root bytecode.

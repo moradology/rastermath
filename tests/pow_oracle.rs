@@ -359,3 +359,23 @@ fn dynamic_pow_does_not_depend_on_neighboring_lanes() {
         }
     }
 }
+
+#[test]
+fn dynamic_pow_tail_matches_full_chunk() {
+    fn check_tail<const N: usize>(p: &PointwiseProgram) {
+        let mut scratch = RowScratch::new();
+        for (a, b) in [(18.0, 26.5), (6.0, 0.5), (3.0, 1.5), (7.0, -1.0)] {
+            let mut out = [0.0; N];
+            p.eval_row(&[[a; N], [b; N]], &mut scratch, &mut out);
+            assert_eq!(
+                out.map(f32::to_bits),
+                [out[0].to_bits(); N],
+                "{a} ** {b}, N={N}"
+            );
+        }
+    }
+    let p = PointwiseProgram::compile("b1 ** b2").unwrap();
+    check_tail::<5>(&p);
+    check_tail::<6>(&p);
+    check_tail::<7>(&p);
+}
