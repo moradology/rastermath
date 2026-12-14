@@ -94,3 +94,111 @@ fn positive_pow_across_binades() {
         }
     }
 }
+
+const WIDTHS: [usize; 4] = [63, 64, 65, 129];
+
+#[test]
+fn integer_pow_thresholds() {
+    for (base, power, threshold, expected) in [
+        (5.0, "b1 ** 2", "25", 25.0),
+        // Even with f64 log reduction, the approximation rounded one ULP low.
+        (7.0, "b1 ** -1", "0.14285715", 1.0 / 7.0),
+    ] {
+        let comparison = format!("{power} >= {threshold}");
+        for (expr, value) in [
+            (power.to_owned(), expected),
+            (format!("{power} == {threshold}"), 1.0),
+            (comparison.clone(), 1.0),
+            (format!("where({comparison}, 1, 0)"), 1.0),
+        ] {
+            let program = PointwiseProgram::compile(&expr).unwrap();
+            assert_eq!(program.eval(&[base]), value);
+            for width in WIDTHS {
+                let mut out = vec![0.0; width];
+                program
+                    .eval_slices(&[&vec![base; width]], &mut RowScratch::new(), &mut out)
+                    .unwrap();
+                assert_eq!(out, vec![value; width], "{expr}, width {width}");
+            }
+        }
+    }
+}
+
+#[test]
+fn small_integer_pow_bits() {
+    let mut bases: Vec<f32> = (-20..=20).map(|i| i as f32).collect();
+    bases.extend([
+        -0.0,
+        0.5,
+        -0.5,
+        1.1,
+        -1.1,
+        1.0_f32.next_down(),
+        1.0_f32.next_up(),
+        f32::from_bits(1),
+        -f32::from_bits(1),
+        f32::MIN_POSITIVE.next_down(),
+        f32::MIN_POSITIVE,
+        1e-20,
+        -1e-20,
+        f32::MAX.sqrt(),
+        f32::MAX.sqrt().next_up(),
+        f32::MAX,
+        f32::MIN,
+        f32::NAN,
+        f32::from_bits(0xffc01234),
+        f32::from_bits(0x7f800001),
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+    ]);
+    let dynamic = PointwiseProgram::compile("b1 ** b2").unwrap();
+    let mut scratch = RowScratch::new();
+    for k in -16..=16 {
+        let constant = PointwiseProgram::compile(&format!("b1 ** {k}")).unwrap();
+        for width in WIDTHS {
+            let mut out = vec![0.0; width];
+            let mut check = |a: &[f32], b: &[f32], is_constant: bool| {
+                if is_constant {
+                    constant.eval_slices(&[a], &mut scratch, &mut out).unwrap();
+                } else {
+                    dynamic
+                        .eval_slices(&[a, b], &mut scratch, &mut out)
+                        .unwrap();
+                }
+                for (i, &actual) in out.iter().enumerate() {
+                    let expected = dynamic.eval(&[a[i], b[i]]);
+                    assert_eq!(
+                        actual.to_bits(),
+                        expected.to_bits(),
+                        "{} ** {}, width {width}, pixel {i}, constant={is_constant}",
+                        a[i],
+                        b[i]
+                    );
+                }
+            };
+            let a: Vec<_> = bases.iter().copied().cycle().take(width).collect();
+            let mut b = vec![k as f32; width];
+            check(&a, &b, true);
+            check(&a, &b, false);
+
+            // Rotate through all 33 exponents for each base across iterations.
+            for (i, power) in b.iter_mut().enumerate() {
+                *power = ((k + 16 + i as i32) % 33 - 16) as f32;
+            }
+            check(&a, &b, false);
+
+            // One small integer in each quartet, rotating its lane. Keep the
+            // neighbors positive and normal so they don't force a fallback.
+            for batch in bases.chunks(width / 4) {
+                let mut a = vec![3.0; width];
+                let mut b = vec![0.5; width];
+                for (j, &base) in batch.iter().cycle().take(width / 4).enumerate() {
+                    let i = 4 * j + j % 4;
+                    a[i] = base;
+                    b[i] = k as f32;
+                }
+                check(&a, &b, false);
+            }
+        }
+    }
+}

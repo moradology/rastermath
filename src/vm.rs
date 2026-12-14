@@ -663,8 +663,8 @@ fn eval_atan2_row_wasm(lhs: &mut [f32], rhs: &[f32]) {
     }
 }
 
-/// 4-wide `wasm32` `simd128` vectorized `pow(a, b)` for positive finite bases `a > 0` via
-/// `exp2(b * log2(a))` (scalar `eval_pow_f32` fallback for any lane with `a <= 0` or non-finite).
+/// Match scalar squaring for small integer powers. Other powers can use
+/// `exp2(b * log2(a))` for positive normal bases and finite exponents.
 #[cfg(all(
     target_arch = "wasm32",
     target_feature = "simd128",
@@ -680,6 +680,27 @@ fn eval_pow_row_wasm(lhs: &mut [f32], rhs: &[f32]) {
     let v_sqrt_half = i32x4_splat(0x3F35_04F3);
     let v_mant_mask = i32x4_splat(0x007F_FFFF);
     let v_bias = i32x4_splat(127);
+    let integer_pow = |mut base, exponent: f32| {
+        // Mirror eval_pow's operation order and canonical NaN results,
+        // including NaN ** 0 and either signed zero to a negative power.
+        let mut invalid = f32x4_ne(base, base);
+        if exponent < 0.0 {
+            invalid = v128_or(invalid, f32x4_eq(base, f32x4_splat(0.0)));
+            base = f32x4_div(v_one, base);
+        }
+        let mut n = exponent.abs() as u32;
+        let mut acc = v_one;
+        while n > 0 {
+            if n & 1 != 0 {
+                acc = f32x4_mul(acc, base);
+            }
+            n >>= 1;
+            if n > 0 {
+                base = f32x4_mul(base, base);
+            }
+        }
+        v128_bitselect(f32x4_splat(f32::NAN), acc, invalid)
+    };
     // Reduce two lanes at a time. Rounding either log2(a) or its product
     // with b to f32 can lose many ULPs in the result. Narrow only after
     // removing the integer exponent, when the remainder is in [-0.5, 0.5].
@@ -727,7 +748,15 @@ fn eval_pow_row_wasm(lhs: &mut [f32], rhs: &[f32]) {
         unsafe {
             let a = v128_load(lc.as_ptr() as *const v128);
             let b = v128_load(rc.as_ptr() as *const v128);
-            // Fast path requires normal positive finite `a` and finite `b`.
+            let small_integer = v128_and(
+                f32x4_eq(b, f32x4_trunc(b)),
+                f32x4_le(f32x4_abs(b), f32x4_splat(16.0)),
+            );
+            if v128_any_true(small_integer) && i32x4_all_true(f32x4_eq(b, f32x4_splat(rc[0]))) {
+                v128_store(lc.as_mut_ptr() as *mut v128, integer_pow(a, rc[0]));
+                continue;
+            }
+            // Mixed small integers must also bypass the approximation.
             let bad = v128_or(
                 v128_or(f32x4_lt(a, v_min_norm), f32x4_eq(a, v_inf)),
                 v128_or(
@@ -735,7 +764,7 @@ fn eval_pow_row_wasm(lhs: &mut [f32], rhs: &[f32]) {
                     v128_or(f32x4_ne(b, b), f32x4_eq(f32x4_abs(b), v_inf)),
                 ),
             );
-            if v128_any_true(bad) {
+            if v128_any_true(v128_or(small_integer, bad)) {
                 for (l, &r) in lc.iter_mut().zip(rc.iter()) {
                     *l = eval_pow_f32(*l, r);
                 }
