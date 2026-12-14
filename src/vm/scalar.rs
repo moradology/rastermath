@@ -1,3 +1,13 @@
+#[inline(always)]
+pub(super) fn clip(x: Scalar, lo: Scalar, hi: Scalar) -> Scalar {
+    if x.is_nan() || lo.is_nan() || hi.is_nan() {
+        Scalar::NAN
+    } else {
+        let (a, b) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+        x.clamp(a, b)
+    }
+}
+
 #[inline]
 pub(super) fn eval_log2(x: Scalar) -> Scalar {
     if x > 0.0 { x.log2() } else { Scalar::NAN }
@@ -294,12 +304,7 @@ pub(super) fn eval_ops_scalar(
                 let lo = stack[sp - 2];
                 sp -= 2;
                 let x = stack[sp - 1];
-                stack[sp - 1] = if x.is_nan() || lo.is_nan() || hi.is_nan() {
-                    Scalar::NAN
-                } else {
-                    let (a, b) = if lo <= hi { (lo, hi) } else { (hi, lo) };
-                    x.clamp(a, b)
-                };
+                stack[sp - 1] = clip(x, lo, hi);
             }
             Op::Lt | Op::Le | Op::Gt | Op::Ge | Op::Eq | Op::Ne => {
                 let cmp = match op {
