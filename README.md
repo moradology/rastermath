@@ -11,6 +11,49 @@ Status: 0.1, not yet on crates.io. Until then, depend on it via git:
 rastermath = { git = "https://github.com/moradology/rastermath" }
 ```
 
+## Example
+
+```rust
+use rastermath::{Band, PlaneScratch, PlaneSize, Program};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // (a) Named bands: `red` is slot/band 1, `nir` is band 2. NaN is nodata and propagates.
+    let ndvi = Program::compile_named("(nir - red) / (nir + red)", ["red", "nir"])?;
+    let red = [0.1f32, 0.2, f32::NAN, 0.4];
+    let nir = [0.5f32, 0.6, 0.7, 0.8];
+    let mut out = [0.0f32; 4];
+    ndvi.eval_plane(&[&red, &nir], 2, 2, &mut out)?;
+    assert!((out[0] - 2.0 / 3.0).abs() < 1e-6);
+    assert!(out[2].is_nan());
+
+    // (b) Spatial ops need a border of `halo()` pixels; the output is the interior.
+    let smooth = Program::compile("focal_mean(b1, 1)")?;
+    assert_eq!(smooth.halo(), 1);
+    let dem = [1.0f32; 16]; // 4x4 padded input
+    let mut interior = [0.0f32; 4]; // 2x2 output
+    let size = smooth.eval_plane_from(
+        PlaneSize::new(4, 4),
+        |b: Band| (b.number() == 1).then_some(&dem[..]),
+        &mut PlaneScratch::default(),
+        &mut interior,
+    )?;
+    assert_eq!(size, PlaneSize::new(2, 2));
+    assert_eq!(interior, [1.0; 4]);
+    // `eval_plane_from` also lets sparse expressions (`b8 - b4`) skip unused bands.
+
+    // (c) Errors carry a span; `display_in` renders a caret diagnostic.
+    let src = "(b2 - b1) / (b2 + foo)";
+    let err = Program::compile(src).unwrap_err();
+    println!("{}", err.display_in(src));
+    // error: unknown identifier 'foo'
+    //  --> 1:19
+    //   |
+    // 1 | (b2 - b1) / (b2 + foo)
+    //   |                   ^^^
+    Ok(())
+}
+```
+
 ## What it does
 
 - **Compiler (`Program`)**: parses TiTiler / `numexpr`-style band-math expressions (`(b2 - b1) / (b2 + b1)`, `where(...)`, `in(...)`, math functions, comparisons, bitwise ops) into a validated `Program`: either a `PointwiseProgram` or, when focal or gradient operators appear, a `SpatialProgram`. Limits are exact (`CompileOptions`) and failures are a `CompileError` with a `CompileErrorKind` and a byte span.
@@ -18,42 +61,6 @@ rastermath = { git = "https://github.com/moradology/rastermath" }
 - **Spatial ops (`SpatialOp`)**: windows (`focal_max`, `focal_min`, `focal_mean`, `focal_std`; `WindowStat` over a `Radius` of 1–32) and 3×3 Sobel gradients (`dx`, `dy`, `grad`), with `O(1)` per-pixel sliding windows. `Program::halo` says how much border padding to supply.
 - **numexpr evaluator (`NumexprProgram`)**: a strict `f64` evaluator for `;`-separated multi-output expressions, with numexpr's result typing (`numexpr::Kind`).
 - **GPU wire IR (`wire`)**: `Op::wire_opcode()` assigns stable `u32` opcodes for GPU-supported instructions (`wire::GPU_MAX_BANDS = 8`, `wire::GPU_MAX_OPS = 256`), `wire::OPCODES` lists them, and `wire::WGSL_SWITCH_CASES` emits the matching WGSL dispatch table. `PointwiseProgram::check_gpu` says whether a program fits.
-
-## Example
-
-```rust
-use rastermath::{PointwiseProgram, Program};
-
-// Compiled programs sort `bands()` ascending (`[b1, b2]`), so `[red, nir]` works directly.
-let ndvi: PointwiseProgram = "(b2 - b1) / (b2 + b1)".parse().unwrap();
-assert!((ndvi.eval(&[0.1, 0.5]) - 2.0 / 3.0).abs() < 1e-6);
-
-let red = [0.1f32, 0.2, f32::NAN, 0.4];
-let nir = [0.5f32, 0.6, 0.7, 0.8];
-let mut out = [0.0f32; 4];
-ndvi.eval_plane(&[&red, &nir], 2, 2, &mut out).unwrap();
-assert!(out[2].is_nan());
-
-// For sparse expressions (e.g. `b4 - b1`) over a full band stack, remap on the stack:
-let sparse = Program::compile("b3 - b1").unwrap();
-let swir = [0.9f32; 4];
-sparse
-    .eval_plane_by_band_number(&[&red, &nir, &swir], 2, 2, &mut out)
-    .unwrap();
-assert!((out[0] - 0.8).abs() < 1e-6);
-
-// Spatial programs need a border of `halo()` pixels on every side.
-let smooth = Program::compile("focal_mean(b1, 1)").unwrap();
-assert!(smooth.is_spatial());
-assert_eq!(smooth.halo(), 1);
-let padded = [1.0f32; 16]; // 4x4 in, 2x2 out
-smooth.eval_plane(&[&padded], 4, 4, &mut out).unwrap();
-assert_eq!(out, [1.0; 4]);
-
-// Errors are structured and point into the source.
-let err = Program::compile("b1 + nir").unwrap_err();
-assert_eq!(err.span(), Some(5..8));
-```
 
 ## Wire-opcode stability
 
@@ -106,6 +113,10 @@ cargo test --doc
 ```
 
 The `Oracle` workflow compares `NumexprProgram` against pinned numexpr 2.14.1 / NumPy 2.5.5, and spatial programs against NumPy and SciPy (`tools/oracle/`). To regenerate the numexpr fixture locally (needs [`uv`](https://docs.astral.sh/uv/)): `tools/oracle/run.sh`. `cargo test --test spatial_oracle` replays deterministic grids; NaN masks, extrema and directional derivatives must match exactly, while mean, population standard deviation and gradient magnitude allow a relative error of 2 × f32 epsilon.
+
+## Releasing
+
+See [RELEASING.md](RELEASING.md).
 
 ## License
 
