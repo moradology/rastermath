@@ -464,6 +464,8 @@ pub(crate) enum Token<'a> {
     Num {
         /// Parsed value.
         value: f64,
+        /// Parsed single-precision value (avoiding double rounding via `f64`).
+        value_f32: f32,
         /// Whether the literal was written with `.` or an exponent.
         is_float: bool,
         /// The value as `u32` when written as a plain whole number that fits.
@@ -606,6 +608,8 @@ pub(crate) enum Expr<'a> {
     Num {
         /// Parsed value.
         value: f64,
+        /// Parsed single-precision value (avoiding double rounding via `f64`).
+        value_f32: f32,
         /// Whether the literal was written with `.` or an exponent.
         is_float: bool,
         /// The value as `u32` when written as a plain whole number that fits.
@@ -741,6 +745,10 @@ fn tokenize_one<'a>(s: &'a str, bytes: &[u8], i: &mut usize) -> Result<Token<'a>
                 CompileError::syntax(format!("invalid number '{tok_str}'"))
                     .with_span(Some(start..j))
             })?;
+            let value_f32 = tok_str.parse::<f32>().map_err(|_| {
+                CompileError::syntax(format!("invalid number '{tok_str}'"))
+                    .with_span(Some(start..j))
+            })?;
             let is_float = tok_str.bytes().any(|b| matches!(b, b'.' | b'e' | b'E'));
             let int_val = if !is_float
                 && !tok_str.is_empty()
@@ -753,6 +761,7 @@ fn tokenize_one<'a>(s: &'a str, bytes: &[u8], i: &mut usize) -> Result<Token<'a>
             (
                 Token::Num {
                     value,
+                    value_f32,
                     is_float,
                     int_val,
                 },
@@ -1031,6 +1040,7 @@ impl<'a> AstParser<'_, 'a> {
         match tok {
             Token::Num {
                 value,
+                value_f32,
                 is_float,
                 int_val,
             } => {
@@ -1039,6 +1049,7 @@ impl<'a> AstParser<'_, 'a> {
                 Ok((
                     Expr::Num {
                         value,
+                        value_f32,
                         is_float,
                         int_val,
                     },

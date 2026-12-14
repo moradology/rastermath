@@ -2563,3 +2563,95 @@ fn branch_free_floor_is_bit_identical() {
     assert_eq!(row[2], -1.0);
     assert_eq!(row[3], f32::NEG_INFINITY);
 }
+
+#[test]
+fn pow_row_is_lane_independent_and_preserves_nodata() {
+    let p_const = PointwiseProgram::compile("1 / (b1 ** 1 - b1)").unwrap();
+    assert!(p_const.eval(&[6.0]).is_nan());
+    assert!(eval_row4(&p_const, [6.0, 6.0, 6.0, 6.0])[0].is_nan());
+    assert!(eval_row4(&p_const, [6.0, 6.0, 6.0, 0.0])[0].is_nan());
+
+    let mut scratch = RowScratch::<4>::new();
+    let p_dyn = PointwiseProgram::compile("1 / (b1 ** b2 - b1)").unwrap();
+    for (b1, b2) in [
+        ([6.0, 6.0, 6.0, 6.0], [1.0, 1.0, 1.0, 1.0]),
+        ([6.0, 6.0, 6.0, 0.0], [1.0, 1.0, 1.0, 1.0]),
+        ([6.0, 6.0, 6.0, 6.0], [1.0, 1.0, 1.0, 1.5]),
+        ([6.0, 6.0, 6.0, f32::NAN], [1.0, 1.0, 1.0, 1.5]),
+    ] {
+        let mut out = [0.0_f32; 4];
+        p_dyn.eval_row(&[b1, b2], &mut scratch, &mut out);
+        assert!(
+            out[0].is_nan(),
+            "expected NaN in lane 0 for b1={b1:?}, b2={b2:?}, got {}",
+            out[0]
+        );
+    }
+
+    // Non-small-integer powers must not change lane 0 when neighboring lanes trigger
+    // scalar fallbacks (zero, negative, NaN, Inf, overflow, or mixed small integer).
+    let p_pow = PointwiseProgram::compile("b1 ** b2").unwrap();
+    for exp in [0.5_f32, 1.5, 17.0] {
+        let mut baseline = [0.0_f32; 4];
+        p_pow.eval_row(&[[6.0; 4], [exp; 4]], &mut scratch, &mut baseline);
+        let neighbor_cases = [
+            ([6.0, 6.0, 6.0, 0.0], [exp, exp, exp, exp]),
+            ([6.0, 6.0, 6.0, -2.0], [exp, exp, exp, exp]),
+            ([6.0, 6.0, 6.0, f32::NAN], [exp, exp, exp, exp]),
+            ([6.0, 6.0, 6.0, f32::INFINITY], [exp, exp, exp, exp]),
+            ([6.0, 6.0, 6.0, 1e38], [exp, exp, exp, 2.5]),
+            ([6.0, 6.0, 6.0, 6.0], [exp, exp, exp, 2.0]),
+            ([6.0, 6.0, 6.0, 6.0], [exp, exp, exp, f32::NAN]),
+        ];
+        for (b1, b2) in neighbor_cases {
+            let mut out = [0.0_f32; 4];
+            p_pow.eval_row(&[b1, b2], &mut scratch, &mut out);
+            assert_eq!(
+                out[0].to_bits(),
+                baseline[0].to_bits(),
+                "lane 0 drifted for exp={exp}, b1={b1:?}, b2={b2:?}: {} vs {}",
+                out[0],
+                baseline[0]
+            );
+        }
+    }
+}
+
+#[test]
+fn tile_f32_literals_avoid_double_rounding() {
+    // 16777217.000000001 rounds to 16777217.0 in f64, which would then round-to-even
+    // down to 16777216.0f32 if converted via f64 instead of parsed directly as f32.
+    let mut scratch = RowScratch::<4>::new();
+    let cases = [
+        ("16777217.000000001", 16_777_218.0_f32, false),
+        ("-16777217.000000001", -16_777_218.0_f32, false),
+        ("16777217.0", 16_777_216.0_f32, false),
+        ("16777216.999999999", 16_777_216.0_f32, false),
+        ("b1 + 16777217.000000001", 16_777_218.0_f32, true),
+    ];
+    for (expr, want, has_band) in cases {
+        let p = PointwiseProgram::compile(expr).unwrap();
+        let scalar = if has_band {
+            p.eval(&[0.0])
+        } else {
+            p.eval(&[])
+        };
+        assert_eq!(
+            scalar.to_bits(),
+            want.to_bits(),
+            "scalar {expr}: got {scalar:?}, want {want:?}"
+        );
+        let mut row = [0.0_f32; 4];
+        if has_band {
+            p.eval_row(&[[0.0; 4]], &mut scratch, &mut row);
+        } else {
+            p.eval_row(&[], &mut scratch, &mut row);
+        }
+        assert_eq!(
+            row[0].to_bits(),
+            want.to_bits(),
+            "row {expr}: got {:?}, want {want:?}",
+            row[0]
+        );
+    }
+}
