@@ -18,7 +18,7 @@ fn sin_cos_near_axes_and_quadrant_boundaries() {
             let mut below = center;
             let mut above = center;
             let mut row = [center; 12];
-            for pair in row[..8].chunks_exact_mut(2) {
+            for pair in row[..8].as_chunks_mut::<2>().0 {
                 below = below.next_down();
                 above = above.next_up();
                 pair.copy_from_slice(&[below, above]);
