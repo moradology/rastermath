@@ -1,8 +1,9 @@
 //! # rastermath
 //!
 //! Raster band-math expressions: a parser, a chunk-vectorized bytecode VM over `&[f32]` bands
-//! (NEON / AVX2 / wasm `simd128` with scalar fallbacks), focal (neighbourhood) operators, an
-//! `f64` numexpr evaluator, and a **stable wire-opcode IR** for GPU/WGSL backends.
+//! (auto-vectorized `[f32; N]` chunks, explicit wasm `simd128` kernels, scalar fallbacks),
+//! focal (neighbourhood) operators, an `f64` numexpr evaluator, and a **stable wire-opcode
+//! IR** for GPU/WGSL backends.
 //!
 //! - [`Program`] compiles a tile-dialect expression into a validated
 //!   [`PointwiseProgram`] or [`SpatialProgram`].
