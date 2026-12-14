@@ -55,11 +55,11 @@ pub const MAX_EXPR_BANDS: usize = 16;
 /// Both evaluators share one parser and function table, while differing in explicit,
 /// documented ways:
 /// - [`ExprDialect::TileF32`] ([`Program`](crate::Program) / WGSL): `f32` evaluation,
-///   `^` exponentiation alias, `|denom| < 1e-12` -> `NaN`, 32-bit bitwise/shift widths,
-///   and tile-only spatial/reduction functions.
+///   `^` exponentiation alias, `/` and `%` with `|denom| < 1e-12` -> `NaN`, NumPy-style
+///   `//` (CPU only), 32-bit bitwise/shift widths, and tile-only spatial/reduction functions.
 /// - [`ExprDialect::PointF64`] ([`NumexprProgram`](crate::NumexprProgram)): `f64` numexpr evaluation,
-///   no `^` alias, IEEE-754 division + NumPy `nan_to_num`, 64-bit integer shifts
-///   (`1 << 32 == 2^32`), and numexpr-only functions (`fmod`, `arcsinh`, `arccosh`,
+///   no `^` alias, IEEE-754 division + NumPy `nan_to_num`, 64-bit dynamic shifts
+///   (`1 << 32 == 2^32`), and numexpr-only functions (`hypot`, `fmod`, `arcsinh`, `arccosh`,
 ///   `arctanh`, `real`, `ones_like`).
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -197,6 +197,7 @@ impl ExprDialect {
                 // TileF32-only functions & aliases
                 "clip" if self == Self::TileF32 => Some((ResolvedCall::Clip, 3)),
                 // PointF64-only numexpr functions
+                "hypot" if self == Self::PointF64 => Some((ResolvedCall::Hypot, 2)),
                 "fmod" if self == Self::PointF64 => Some((ResolvedCall::Fmod, 2)),
                 "arcsinh" if self == Self::PointF64 => Some((ResolvedCall::Arcsinh, 1)),
                 "arccosh" if self == Self::PointF64 => Some((ResolvedCall::Arccosh, 1)),
@@ -229,6 +230,12 @@ pub(crate) enum ResolvedCall {
     Exp,
     /// `e^x - 1`, accurate near zero.
     Expm1,
+    /// Base-2 logarithm.
+    Log2,
+    /// Sign: `-1`, `0` or `1` (`NaN` stays `NaN`).
+    Sign,
+    /// Round toward zero.
+    Trunc,
     /// Natural logarithm (`log` / `ln`).
     Ln,
     /// Base-10 logarithm.
@@ -293,15 +300,10 @@ pub(crate) enum ResolvedCall {
     /// `in(x, v1, ..., vN)`: payload is the candidate count `N` (`1..=16`).
     In(Arity),
     // --- TileF32-only scalar & multi-band reductions ---
-    /// Base-2 logarithm.
-    Log2,
     /// Decibels from power: `10 * log10(x)`.
     Db,
-    /// Sign: `-1`, `0` or `1` (`NaN` stays `NaN`).
-    Sign,
-    /// Round toward zero.
-    Trunc,
-    /// `clip(x, lo, hi)`: clamp `x` to `[lo, hi]`.
+    /// `clip(x, lo, hi)` intentionally swaps reversed bounds before clamping.
+    /// For `lo > hi`, NumPy's `clip` instead returns `hi`.
     Clip,
     /// Median of the payload count of operands.
     Median(Arity),
@@ -325,6 +327,8 @@ pub(crate) enum ResolvedCall {
     /// 3×3 Sobel gradient magnitude `hypot(dx, dy)`.
     Grad,
     // --- PointF64-only numexpr functions ---
+    /// Euclidean norm of two arguments.
+    Hypot,
     /// C `fmod` remainder (sign of the dividend).
     Fmod,
     /// Inverse hyperbolic sine.
@@ -356,6 +360,9 @@ impl ResolvedCall {
 }
 
 macro_rules! pilot_result_kind_returns_bool {
+    (SignKind, $arg_bools:ident) => {
+        false
+    };
     (AlwaysDouble, $arg_bools:ident) => {
         false
     };

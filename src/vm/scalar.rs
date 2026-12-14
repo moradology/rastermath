@@ -4,7 +4,7 @@ pub(super) fn eval_log2(x: Scalar) -> Scalar {
 }
 
 #[inline]
-pub(super) fn eval_sign(x: Scalar) -> Scalar {
+pub(crate) fn eval_sign(x: Scalar) -> Scalar {
     if x.is_nan() { Scalar::NAN } else if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 }
 }
 
@@ -21,6 +21,41 @@ pub(crate) fn maximum(a: Scalar, b: Scalar) -> Scalar {
 #[inline(always)]
 pub(crate) fn tile_div(n: Scalar, d: Scalar) -> Scalar {
     if d.abs() < Scalar::from(DIV_EPSILON) { Scalar::NAN } else { n / d }
+}
+
+/// NumPy's floating divmod. Subtract the fmod remainder *before* dividing:
+/// a / b alone can round up to the next integer. Correct both results when
+/// the remainder has the wrong sign, then snap the quotient to an integer.
+#[inline]
+fn divmod(a: Scalar, b: Scalar) -> (Scalar, Scalar) {
+    if b == 0.0 {
+        return (a / b, Scalar::NAN);
+    }
+    let mut r = a % b;
+    let mut q = (a - r) / b;
+    if r == 0.0 {
+        r = (0.0 as Scalar).copysign(b);
+    } else if (r < 0.0) != (b < 0.0) {
+        r += b;
+        q -= 1.0;
+    }
+    let quotient = if q == 0.0 {
+        (0.0 as Scalar).copysign(a / b)
+    } else {
+        let floor = q.floor();
+        if q - floor > 0.5 { floor + 1.0 } else { floor }
+    };
+    (quotient, r)
+}
+
+#[inline]
+pub(super) fn floor_div(a: Scalar, b: Scalar) -> Scalar {
+    divmod(a, b).0
+}
+
+#[inline]
+pub(super) fn tile_mod(a: Scalar, b: Scalar) -> Scalar {
+    if b.abs() < Scalar::from(DIV_EPSILON) { Scalar::NAN } else { divmod(a, b).1 }
 }
 
 /// Shared post-quotient `ModPow2` remainder for scalar (`q = a / c`) and row (`q = a * c.recip()`).
@@ -211,22 +246,13 @@ pub(super) fn eval_ops_scalar(
                 let a = stack[sp - 1];
                 stack[sp - 1] = mod_pow2_finish(a, c, a / c);
             }
+            Op::FloorDiv => {
+                sp -= 1;
+                stack[sp - 1] = floor_div(stack[sp - 1], stack[sp]);
+            }
             Op::Mod => {
                 sp -= 1;
-                let a = stack[sp - 1];
-                let b = stack[sp];
-                stack[sp - 1] = if a.is_nan() || b.is_nan() || b.abs() < Scalar::from(DIV_EPSILON) {
-                    Scalar::NAN
-                } else {
-                    let r = a % b;
-                    if r == 0.0 {
-                        (0.0 as Scalar).copysign(b)
-                    } else if (r < 0.0) != (b < 0.0) {
-                        r + b
-                    } else {
-                        r
-                    }
-                };
+                stack[sp - 1] = tile_mod(stack[sp - 1], stack[sp]);
             }
             Op::Pow => {
                 sp -= 1;

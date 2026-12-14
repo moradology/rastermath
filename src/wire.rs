@@ -10,7 +10,7 @@
 //! Wire opcodes are **append-only and frozen across every 0.x release**: a number, once
 //! assigned, is never reused or renumbered, and new opcodes only take the next free number.
 //! [`VERSION`] is bumped whenever the table grows, so a GPU backend built against an older
-//! table can refuse a newer program instead of misreading it. CPU-only ops (`IsFinite`,
+//! table can refuse a newer program instead of misreading it. CPU-only ops (`FloorDiv`, `IsFinite`,
 //! `IsNan`, `IsInf`, `Median`, `Std`, `Var`, `LoadStage`) have no wire opcode.
 
 use std::fmt;
@@ -194,6 +194,8 @@ pub enum Op {
     Mul,
     /// Pop 2, push `a / b` (`NaN` for near-zero `b`).
     Div,
+    /// Pop 2, push NumPy-style `a // b` (CPU only). Zero divisors use IEEE division.
+    FloorDiv,
     /// Pop 2, push the floored remainder `a % b`.
     Mod,
     /// `% c` by a constant positive power of two `c`, the floored remainder worked as

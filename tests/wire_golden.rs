@@ -138,6 +138,7 @@ fn every_golden_opcode_is_reachable_from_its_op() {
     }
     let three = Arity::new(3).unwrap();
     for cpu_only in [
+        Op::FloorDiv,
         Op::IsFinite,
         Op::IsNan,
         Op::IsInf,

@@ -37,17 +37,19 @@
 //! - **Math functions:** `sqrt`, `abs`, `exp`, `expm1`, `log`/`ln`, `log10`, `log2`, `log1p`,
 //!   `db`, `sin`, `cos`, `tan`, `arcsin`/`asin`, `arccos`/`acos`, `arctan`/`atan`,
 //!   `arctan2`/`atan2`, `sinh`, `cosh`, `tanh`, `floor`, `ceil`, `round` (ties to even),
-//!   `trunc`, `sign`, `min`/`minimum`, `max`/`maximum`, `clip(x, lo, hi)`.
+//!   `trunc`, `sign`, `min`/`minimum`, `max`/`maximum`, `clip(x, lo, hi)` (swaps reversed bounds).
 //! - **Logic, bitwise & QA:** `where(cond, a, b)`, `in(x, v1, ..., vN)`, `isfinite`, `isnan`,
 //!   `isinf`, `bit(x, k)`, `bitand`, `bitor`, `xor`/`bitxor`, `bitnot`, `shl`, `shr`.
 //! - **Reductions & spatial (tile dialect only):** `median`/`std`/`var` (1–16 args, ddof=0);
 //!   `focal_max`/`focal_min`/`focal_mean`/`focal_std(expr, r)` (`r` in `1..=32`);
 //!   `dx`/`dy`/`grad(expr)` (3×3 Sobel).
 //! - **`Program` vs `NumexprProgram`:** [`Program`] runs in `f32`, maps `|denom| < 1e-12` to
-//!   `NaN` (nodata), uses 32-bit shifts, and supports `^`, `nan`, reductions, and spatial ops.
+//!   `NaN` for `/` and `%`, uses 32-bit shifts, and supports `^`, `nan`, reductions, and spatial ops.
+//!   Its CPU-only `//` follows NumPy floor division, including IEEE division by zero.
 //!   [`NumexprProgram`] runs `;`-separated outputs in `f64`, uses IEEE-754 division + NumPy
-//!   `nan_to_num` (`0/0 -> 0`, `±1/0 -> ±f64::MAX`), 64-bit shifts, and adds `fmod`,
-//!   `arcsinh`, `arccosh`, `arctanh`, `real`, `ones_like`.
+//!   `nan_to_num` (`0/0 -> 0`, `±1/0 -> ±f64::MAX`), and adds `hypot`, `fmod`, `arcsinh`,
+//!   `arccosh`, `arctanh`, `real`, `ones_like`. Dynamic shifts use 64-bit integers.
+//!   Integer `//` and `%` return zero for a zero divisor.
 //!
 //! # SIMD policy
 //!

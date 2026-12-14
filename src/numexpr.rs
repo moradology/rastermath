@@ -24,7 +24,7 @@
 use crate::ast::{BinaryOp, CmpOp, Expr, ExprDialect, ResolvedCall, UnaryOp, parse_expr, subspan};
 use crate::error::{CompileError, CompileErrorKind, Limit};
 use crate::math_fast::nan_to_num_f64;
-use crate::vm::{maximum, minimum};
+use crate::vm::{eval_sign, maximum, minimum};
 
 /// The longest expression taken, in bytes.
 pub const MAX_EXPRESSION_BYTES: usize = 4096;
@@ -74,7 +74,8 @@ enum ArithOp {
     Sub,
     Mul,
     Div,
-    Mod,
+    Mod { integer: bool },
+    FloorDiv { integer: bool },
     Pow,
 }
 
@@ -87,6 +88,8 @@ enum ShiftDir {
 #[derive(Debug, Clone)]
 enum Node {
     Num(f64),
+    /// Keep folded shifts exact when another bitwise operation consumes them.
+    Int(i64),
     Band(usize),
     Neg(Box<Node>),
     Arith(ArithOp, Box<Node>, Box<Node>),
@@ -129,8 +132,6 @@ enum More {
     Bit(Node, Node),
     /// `in(x, v1, ..., vN)`: `1.0` when `x` equals any candidate, else `0.0`.
     In(Node, Box<[Node]>),
-    /// Python's floor division, which numexpr follows.
-    FloorDiv(Node, Node),
     Where(Node, Node, Node),
 }
 
@@ -168,6 +169,7 @@ impl Node {
     fn eval(&self, bands: &[f64]) -> Option<f64> {
         Some(match self {
             Node::Num(v) => *v,
+            Node::Int(v) => *v as f64,
             // A pixel with fewer bands than the expression was parsed for has no value there.
             Node::Band(i) => return bands.get(*i).copied().filter(|v| !v.is_nan()),
             Node::Neg(a) => -a.eval(bands)?,
@@ -178,11 +180,16 @@ impl Node {
                     ArithOp::Sub => a - b,
                     ArithOp::Mul => a * b,
                     ArithOp::Div => a / b,
+                    // Integer zero division is zero even inside larger expressions.
+                    ArithOp::FloorDiv { integer: true } if a == 0.0 || b == 0.0 => 0.0,
+                    ArithOp::Mod { integer: true } if b == 0.0 => 0.0,
+                    // numexpr's float opcode floors the rounded quotient (unlike NumPy).
+                    ArithOp::FloorDiv { .. } => (a / b).floor(),
                     // numexpr's modulo takes the sign of the divisor: (-2) % 3 is 1.
-                    ArithOp::Mod => {
+                    ArithOp::Mod { integer } => {
                         let r = a % b;
                         if r == 0.0 {
-                            0.0_f64.copysign(b)
+                            if *integer { 0.0 } else { 0.0_f64.copysign(b) }
                         } else if r.is_sign_negative() != b.is_sign_negative() {
                             r + b
                         } else {
@@ -199,6 +206,7 @@ impl Node {
 
     fn eval_int(&self, bands: &[f64]) -> EvalInt {
         match self {
+            Node::Int(v) => EvalInt::Int(*v),
             Node::More(more) => more.eval_int(bands),
             Node::Neg(a) => match a.eval_int(bands) {
                 EvalInt::Missing => EvalInt::Missing,
@@ -292,7 +300,6 @@ impl More {
     #[inline(never)]
     fn eval(&self, bands: &[f64]) -> Option<f64> {
         Some(match self {
-            More::FloorDiv(a, b) => (a.eval(bands)? / b.eval(bands)?).floor(),
             More::Call2(f, a, b) => f(a.eval(bands)?, b.eval(bands)?),
             More::Cmp(op, a, b) => {
                 let (a, b) = (a.eval(bands)?, b.eval(bands)?);
@@ -390,7 +397,7 @@ impl NumexprProgram {
             parts.push(Part {
                 node,
                 source: part.to_string(),
-                kind,
+                kind: kind.output(),
             });
         }
         if parts.is_empty() {
@@ -499,9 +506,10 @@ impl<'a> Output<'a> {
     /// infinite inputs) and arithmetic or a domain error produces a non-finite result
     /// (`1/0`, `-1/0`, `0/0`, `sqrt(-1)`), this evaluator applies NumPy's `nan_to_num`
     /// (`0/0` -> `0.0`, `+inf` -> `f64::MAX`, `-inf` -> `f64::MIN`) for rio-tiler / TiTiler
-    /// parity. By contrast, tile rendering ([`Program`](crate::Program) and GPU WGSL
-    /// backends) returns `NaN` when `|denom| < 1e-12`, so divide-by-zero pixels render as
-    /// transparent/nodata.
+    /// parity. For `//` and `%` between integer expressions (e.g. two `where` calls with
+    /// integer branches), a zero divisor yields zero before any enclosing operation.
+    /// Band values are floating-point inputs even when [`Output::kind`] reports the
+    /// type over whole-number bands as [`Kind::Whole`].
     #[inline]
     pub fn eval(&self, bands: &[f64]) -> f64 {
         let Some(v) = self.0.node.eval(bands) else {
@@ -521,7 +529,7 @@ fn band_index(ident: &str) -> Option<usize> {
 const MAX_EXACT_F64_INT: i64 = 1_i64 << 53;
 
 /// The exact value of a constant whole-number expression (integer literals combined with
-/// unary `-` and binary `+`, `-`, `*`), or `None` if it reads a band, a float, anything
+/// unary `-`, arithmetic and shifts), or `None` if it reads a band, a float, anything
 /// else, or any intermediate result leaves `[-2^53, 2^53]` (where runtime `f64` evaluation
 /// could round and disagree with exact integer arithmetic).
 fn const_int(expr: &Expr<'_>) -> Option<i64> {
@@ -545,12 +553,58 @@ fn const_int(expr: &Expr<'_>) -> Option<i64> {
                 BinaryOp::Add => a.checked_add(b),
                 BinaryOp::Sub => a.checked_sub(b),
                 BinaryOp::Mul => a.checked_mul(b),
+                BinaryOp::Pow => a.checked_pow(u32::try_from(b).ok()?),
+                BinaryOp::Shl if (0..=53).contains(&b) => a.checked_mul(1 << b),
+                BinaryOp::Shr if b >= 0 => Some(a >> b.min(63)),
                 _ => None,
             }?;
             check_exact(res)
         }
         _ => None,
     }
+}
+
+/// Python folds constant shifts before numexpr converts the result to a
+/// float. Keep a chain as a coefficient and a count of trailing zero bits,
+/// so even `1 << 64 >> 64` works without allocating a big integer.
+fn const_shift(left: bool, lhs: &Expr<'_>, rhs: &Expr<'_>) -> Option<(i64, i64)> {
+    let (a, bits) = match lhs {
+        Expr::Binary {
+            op: BinaryOp::Shl,
+            lhs,
+            rhs,
+        } => const_shift(true, lhs, rhs)?,
+        Expr::Binary {
+            op: BinaryOp::Shr,
+            lhs,
+            rhs,
+        } => const_shift(false, lhs, rhs)?,
+        _ => (const_int(lhs)?, 0),
+    };
+    let count = const_int(rhs)?;
+    if count < 0 {
+        return None;
+    }
+    if left {
+        Some((a, bits.checked_add(count)?))
+    } else if count <= bits {
+        Some((a, bits - count))
+    } else {
+        Some((a >> (count - bits).min(63), 0))
+    }
+}
+
+fn shifted_constant(a: i64, bits: i64) -> Node {
+    if a == 0 {
+        return Node::Int(0);
+    }
+    if bits < 64
+        && let Ok(n) = i64::try_from(i128::from(a) << bits)
+    {
+        return Node::Int(n);
+    }
+    // Larger shifts overflow f64 at 1024 bits, independently of the coefficient.
+    Node::Num(a as f64 * 2.0_f64.powi(bits.min(1024) as i32))
 }
 
 struct Lowerer<'s> {
@@ -560,23 +614,57 @@ struct Lowerer<'s> {
     extended: bool,
 }
 
+// Public Kind describes the result *over whole-number bands*. At evaluation
+// time the bands are f64, even when the pixel value happens to be integral.
+// Track this distinction through arithmetic and where's result branches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Dtype {
+    Bool,
+    Whole,
+    Band,
+    Double,
+}
+
+impl Dtype {
+    // Bitwise operations require whole operands even for f64 band reads.
+    fn bitwise(self) -> Self {
+        if self == Self::Band {
+            Self::Whole
+        } else {
+            self
+        }
+    }
+
+    fn output(self) -> Kind {
+        match self {
+            Self::Bool => Kind::Bool,
+            Self::Whole | Self::Band => Kind::Whole,
+            Self::Double => Kind::Double,
+        }
+    }
+}
+
 impl Lowerer<'_> {
     /// Lower an AST node into `(node, kind)`.
     ///
-    /// `kind == Kind::Bool` tracks boolean expressions during lowering (matching
+    /// `kind == Dtype::Bool` tracks boolean expressions during lowering (matching
     /// [`ResolvedCall::returns_bool`] in [`crate::vm`]), resolving unary `~` to
     /// [`More::LogicalNot`] vs [`More::BitNotInt`] at compile time rather than walking the
     /// tree per pixel.
-    fn lower(&mut self, expr: &Expr<'_>) -> Result<(Node, Kind), CompileError> {
+    fn lower(&mut self, expr: &Expr<'_>) -> Result<(Node, Dtype), CompileError> {
         match expr {
             Expr::Num {
                 value, is_float, ..
             } => Ok((
                 Node::Num(*value),
-                if *is_float { Kind::Double } else { Kind::Whole },
+                if *is_float {
+                    Dtype::Double
+                } else {
+                    Dtype::Whole
+                },
             )),
             Expr::Ident(ident) => match band_index(ident).filter(|n| *n < self.bands) {
-                Some(n) => Ok((Node::Band(n), Kind::Whole)),
+                Some(n) => Ok((Node::Band(n), Dtype::Band)),
                 None => Err(CompileError::new(
                     CompileErrorKind::UnknownIdentifier,
                     format!("Invalid band/asset name '{ident}'"),
@@ -586,15 +674,15 @@ impl Lowerer<'_> {
             Expr::Unary { op, expr } => {
                 let (inner, k) = self.lower(expr)?;
                 match op {
-                    UnaryOp::Neg => Ok((Node::Neg(Box::new(inner)), k.max(Kind::Whole))),
+                    UnaryOp::Neg => Ok((Node::Neg(Box::new(inner)), k.max(Dtype::Whole))),
                     UnaryOp::Not => {
                         self.extended = true;
-                        let more = if k == Kind::Bool {
+                        let more = if k == Dtype::Bool {
                             More::LogicalNot(inner)
                         } else {
                             More::BitNotInt(inner)
                         };
-                        Ok((Node::More(Box::new(more)), k))
+                        Ok((Node::More(Box::new(more)), k.bitwise()))
                     }
                 }
             }
@@ -603,21 +691,30 @@ impl Lowerer<'_> {
                 let (r, rk) = self.lower(rhs)?;
                 let jk = lk.max(rk);
                 let plain = match op {
-                    BinaryOp::Add => Some((ArithOp::Add, jk.max(Kind::Whole))),
-                    BinaryOp::Sub => Some((ArithOp::Sub, jk.max(Kind::Whole))),
-                    BinaryOp::Mul => Some((ArithOp::Mul, jk.max(Kind::Whole))),
-                    BinaryOp::Div => Some((ArithOp::Div, Kind::Double)),
-                    BinaryOp::Mod => Some((ArithOp::Mod, jk.max(Kind::Whole))),
+                    BinaryOp::Add => Some((ArithOp::Add, jk.max(Dtype::Whole))),
+                    BinaryOp::Sub => Some((ArithOp::Sub, jk.max(Dtype::Whole))),
+                    BinaryOp::Mul => Some((ArithOp::Mul, jk.max(Dtype::Whole))),
+                    BinaryOp::Div => Some((ArithOp::Div, Dtype::Double)),
+                    BinaryOp::Mod | BinaryOp::FloorDiv => {
+                        let integer = jk <= Dtype::Whole;
+                        let arith = if *op == BinaryOp::FloorDiv {
+                            self.extended = true;
+                            ArithOp::FloorDiv { integer }
+                        } else {
+                            ArithOp::Mod { integer }
+                        };
+                        Some((arith, jk.max(Dtype::Whole)))
+                    }
                     // A whole base stays whole only under an exponent provably >= 0
                     // (a nonnegative integer constant, or a boolean); `b1 ** -1` and
                     // `b1 ** b2` can yield fractions, so they are doubles.
                     BinaryOp::Pow => {
-                        let nonneg_exp = rk == Kind::Bool
-                            || (rk == Kind::Whole && const_int(rhs).is_some_and(|v| v >= 0));
+                        let nonneg_exp = rk == Dtype::Bool
+                            || (rk == Dtype::Whole && const_int(rhs).is_some_and(|v| v >= 0));
                         let kind = if nonneg_exp {
-                            jk.max(Kind::Whole)
+                            jk.max(Dtype::Whole)
                         } else {
-                            Kind::Double
+                            Dtype::Double
                         };
                         Some((ArithOp::Pow, kind))
                     }
@@ -626,60 +723,80 @@ impl Lowerer<'_> {
                 if let Some((arith, kind)) = plain {
                     return Ok((Node::Arith(arith, Box::new(l), Box::new(r)), kind));
                 }
-                if matches!(
-                    op,
-                    BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::Shl | BinaryOp::Shr
-                ) {
-                    let resolved = match op {
-                        BinaryOp::BitAnd => ResolvedCall::BitAnd,
-                        BinaryOp::BitOr => ResolvedCall::BitOr,
-                        BinaryOp::Shl => ResolvedCall::Shl,
-                        BinaryOp::Shr => ResolvedCall::Shr,
-                        _ => unreachable!(),
-                    };
-                    return Ok(lower_pilot_binary(
-                        resolved,
-                        l,
-                        lk,
-                        r,
-                        rk,
-                        &mut self.extended,
-                    ));
-                }
-                self.extended = true;
-                let (more, kind) = match op {
-                    BinaryOp::FloorDiv => (More::FloorDiv(l, r), jk.max(Kind::Whole)),
+                let resolved = match op {
+                    BinaryOp::BitAnd => ResolvedCall::BitAnd,
+                    BinaryOp::BitOr => ResolvedCall::BitOr,
+                    BinaryOp::Shl => ResolvedCall::Shl,
+                    BinaryOp::Shr => ResolvedCall::Shr,
                     _ => unreachable!(),
                 };
-                Ok((Node::More(Box::new(more)), kind))
+                if let Some(folded) = self.fold_shift(resolved, lhs, rhs) {
+                    return Ok(folded);
+                }
+                Ok(lower_pilot_binary(
+                    resolved,
+                    l,
+                    lk,
+                    r,
+                    rk,
+                    &mut self.extended,
+                ))
             }
             Expr::Cmp { op, lhs, rhs } => {
                 let (l, _) = self.lower(lhs)?;
                 let (r, _) = self.lower(rhs)?;
                 self.extended = true;
-                Ok((Node::More(Box::new(More::Cmp(*op, l, r))), Kind::Bool))
+                Ok((Node::More(Box::new(More::Cmp(*op, l, r))), Dtype::Bool))
             }
             Expr::Call { name, args } => self.lower_call(name, args),
         }
+    }
+
+    fn fold_shift(
+        &mut self,
+        call: ResolvedCall,
+        lhs: &Expr<'_>,
+        rhs: &Expr<'_>,
+    ) -> Option<(Node, Dtype)> {
+        let left = match call {
+            ResolvedCall::Shl => true,
+            ResolvedCall::Shr => false,
+            _ => return None,
+        };
+        let (a, bits) = const_shift(left, lhs, rhs)?;
+        self.extended = true;
+        Some((shifted_constant(a, bits), Dtype::Whole))
     }
 
     fn lower_call(
         &mut self,
         ident: &str,
         raw_args: &[Expr<'_>],
-    ) -> Result<(Node, Kind), CompileError> {
+    ) -> Result<(Node, Dtype), CompileError> {
         let resolved = ExprDialect::PointF64
             .resolve_call(ident, raw_args.len())
             .map_err(|e| e.with_span(subspan(self.src, ident)))?;
+        if let [lhs, rhs] = raw_args
+            && let Some(folded) = self.fold_shift(resolved, lhs, rhs)
+        {
+            return Ok(folded);
+        }
+        // numexpr folds trunc(integer constant) with NumPy before array promotion.
+        if resolved == ResolvedCall::Trunc
+            && let Some(n) = const_int(&raw_args[0])
+        {
+            self.extended = true;
+            return Ok((Node::Int(n), Dtype::Whole));
+        }
         let mut args = Vec::with_capacity(raw_args.len());
-        let mut kinds = [Kind::Double; 3];
+        let mut kinds = [Dtype::Double; 3];
         let mut arg_bools = [false; 3];
         for (i, a) in raw_args.iter().enumerate() {
             let (node, kind) = self.lower(a)?;
             args.push(node);
             if i < kinds.len() {
                 kinds[i] = kind;
-                arg_bools[i] = kind == Kind::Bool;
+                arg_bools[i] = kind == Dtype::Bool;
             }
         }
 
@@ -687,7 +804,7 @@ impl Lowerer<'_> {
             lower_pilot_call(resolved, &mut args, &kinds, &mut self.extended)
         {
             debug_assert_eq!(
-                kind == Kind::Bool,
+                kind == Dtype::Bool,
                 resolved.returns_bool(&arg_bools[..raw_args.len().min(3)])
             );
             return Ok((node, kind));
@@ -707,7 +824,7 @@ impl Lowerer<'_> {
         let (node, kind) = if let Some((function, is_extended)) = unary {
             self.extended |= is_extended;
             let arg = args.pop().unwrap_or(Node::Num(f64::NAN));
-            (Node::Call(function, Box::new(arg)), Kind::Double)
+            (Node::Call(function, Box::new(arg)), Dtype::Double)
         } else {
             self.extended = true;
             let (more, kind) = match resolved {
@@ -718,12 +835,17 @@ impl Lowerer<'_> {
                         _ => Predicate::Inf,
                     };
                     let arg = args.pop().unwrap_or(Node::Num(f64::NAN));
-                    (More::Predicate(pred, arg), Kind::Bool)
+                    (More::Predicate(pred, arg), Dtype::Bool)
                 }
-                ResolvedCall::Fmod => {
+                ResolvedCall::Fmod | ResolvedCall::Hypot => {
                     let b = args.pop().unwrap_or(Node::Num(f64::NAN));
                     let a = args.pop().unwrap_or(Node::Num(f64::NAN));
-                    (More::Call2(|a, b| a % b, a, b), Kind::Double)
+                    let f: fn(f64, f64) -> f64 = if resolved == ResolvedCall::Hypot {
+                        f64::hypot
+                    } else {
+                        |a, b| a % b
+                    };
+                    (More::Call2(f, a, b), Dtype::Double)
                 }
                 ResolvedCall::Where => {
                     let b = args.pop().unwrap_or(Node::Num(f64::NAN));
@@ -733,14 +855,14 @@ impl Lowerer<'_> {
                 }
                 ResolvedCall::In(_) => {
                     let x = args.remove(0);
-                    (More::In(x, args.into_boxed_slice()), Kind::Bool)
+                    (More::In(x, args.into_boxed_slice()), Dtype::Bool)
                 }
                 _ => unreachable!("rejected by ExprDialect::PointF64::resolve_call"),
             };
             (Node::More(Box::new(more)), kind)
         };
         debug_assert_eq!(
-            kind == Kind::Bool,
+            kind == Dtype::Bool,
             resolved.returns_bool(&arg_bools[..raw_args.len().min(3)])
         );
         Ok((node, kind))
@@ -748,20 +870,27 @@ impl Lowerer<'_> {
 }
 
 macro_rules! pilot_point_kind {
+    (SignKind, $kinds:ident) => {
+        if $kinds[0] == Dtype::Bool {
+            Dtype::Double
+        } else {
+            $kinds[0]
+        }
+    };
     (AlwaysDouble, $kinds:ident) => {
-        Kind::Double
+        Dtype::Double
     };
     (AlwaysBool, $kinds:ident) => {
-        Kind::Bool
+        Dtype::Bool
     };
     (JoinWhole, $kinds:ident) => {
-        $kinds[0].max($kinds[1]).max(Kind::Whole)
+        $kinds[0].max($kinds[1]).bitwise().max(Dtype::Whole)
     };
     (JoinWhole1, $kinds:ident) => {
-        $kinds[0].max(Kind::Whole)
+        $kinds[0].bitwise().max(Dtype::Whole)
     };
     (JoinOperands, $kinds:ident) => {
-        $kinds[0].max($kinds[1])
+        $kinds[0].max($kinds[1]).bitwise()
     };
 }
 
@@ -852,9 +981,9 @@ macro_rules! define_pilot_point_lowering {
         fn lower_pilot_call(
             resolved: ResolvedCall,
             args: &mut Vec<Node>,
-            kinds: &[Kind; 3],
+            kinds: &[Dtype; 3],
             extended: &mut bool,
-        ) -> Option<(Node, Kind)> {
+        ) -> Option<(Node, Dtype)> {
             match resolved {
                 $(
                     crate::ast::resolved_call!($variant $(as $call)?) => {
@@ -868,12 +997,12 @@ macro_rules! define_pilot_point_lowering {
         fn lower_pilot_binary(
             resolved: ResolvedCall,
             a: Node,
-            lk: Kind,
+            lk: Dtype,
             b: Node,
-            rk: Kind,
+            rk: Dtype,
             extended: &mut bool,
-        ) -> (Node, Kind) {
-            let kinds = [lk, rk, Kind::Double];
+        ) -> (Node, Dtype) {
+            let kinds = [lk, rk, Dtype::Double];
             match resolved {
                 $(
                     crate::ast::resolved_call!($variant $(as $call)?) => pilot_point_binary_arm!(
