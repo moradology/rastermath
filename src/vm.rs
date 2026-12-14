@@ -680,14 +680,34 @@ fn eval_pow_row_wasm(lhs: &mut [f32], rhs: &[f32]) {
     let v_sqrt_half = i32x4_splat(0x3F35_04F3);
     let v_mant_mask = i32x4_splat(0x007F_FFFF);
     let v_bias = i32x4_splat(127);
-    let v_two_log2_e = f32x4_splat(2.0 * core::f32::consts::LOG2_E);
-    let l3 = f32x4_splat(1.0 / 3.0);
-    let l5 = f32x4_splat(1.0 / 5.0);
-    let l7 = f32x4_splat(1.0 / 7.0);
-    let l9 = f32x4_splat(1.0 / 9.0);
+    // Reduce two lanes at a time. Rounding either log2(a) or its product
+    // with b to f32 can lose many ULPs in the result. Narrow only after
+    // removing the integer exponent, when the remainder is in [-0.5, 0.5].
+    let reduce = |m, exp, b| {
+        let m = f64x2_promote_low_f32x4(m);
+        let one = f64x2_splat(1.0);
+        let u = f64x2_div(f64x2_sub(m, one), f64x2_add(m, one));
+        let u2 = f64x2_mul(u, u);
+        // log(m) = 2 atanh(u). With |u| <= 0.172, the omitted terms
+        // after u^13 contribute less than 1.5e-12 relative error.
+        let mut p = f64x2_splat(1.0 / 13.0);
+        for d in [11.0, 9.0, 7.0, 5.0, 3.0, 1.0] {
+            p = f64x2_add(f64x2_mul(p, u2), f64x2_splat(1.0 / d));
+        }
+        let log_m = f64x2_mul(
+            f64x2_splat(2.0 * core::f64::consts::LOG2_E),
+            f64x2_mul(u, p),
+        );
+        let log_a = f64x2_add(f64x2_promote_low_f32x4(exp), log_m);
+        let t = f64x2_mul(f64x2_promote_low_f32x4(b), log_a);
+        let k = f64x2_nearest(t);
+        (k, f64x2_sub(t, k))
+    };
+    let high = |v| i32x4_shuffle::<2, 3, 2, 3>(v, v);
+    let pack = |lo, hi| {
+        i32x4_shuffle::<0, 1, 4, 5>(f32x4_demote_f64x2_zero(lo), f32x4_demote_f64x2_zero(hi))
+    };
     let v_ln2 = f32x4_splat(core::f32::consts::LN_2);
-    let v_max_t = f32x4_splat(127.0);
-    let v_min_t = f32x4_splat(-126.0);
     let e2 = f32x4_splat(0.5);
     let e3 = f32x4_splat(1.0 / 6.0);
     let e4 = f32x4_splat(1.0 / 24.0);
@@ -724,24 +744,22 @@ fn eval_pow_row_wasm(lhs: &mut [f32], rhs: &[f32]) {
             let adj = i32x4_add(a, v_sqrt_off);
             let exp_a = f32x4_convert_i32x4(i32x4_sub(u32x4_shr(adj, 23), v_bias));
             let m = i32x4_add(v128_and(adj, v_mant_mask), v_sqrt_half);
-            let u = f32x4_div(f32x4_sub(m, v_one), f32x4_add(m, v_one));
-            let u2 = f32x4_mul(u, u);
-            let lp = f32x4_add(f32x4_mul(l9, u2), l7);
-            let lp = f32x4_add(f32x4_mul(lp, u2), l5);
-            let lp = f32x4_add(f32x4_mul(lp, u2), l3);
-            let lp = f32x4_add(f32x4_mul(lp, u2), v_one);
-            let log2_a = f32x4_add(exp_a, f32x4_mul(f32x4_mul(v_two_log2_e, u), lp));
-
-            let t = f32x4_mul(b, log2_a);
-            if v128_any_true(v128_or(f32x4_gt(t, v_max_t), f32x4_lt(t, v_min_t))) {
+            let (k_lo, r_lo) = reduce(m, exp_a, b);
+            let (k_hi, r_hi) = reduce(high(m), high(exp_a), high(b));
+            let kf = pack(k_lo, k_hi);
+            // Constructing 2^k from exponent bits requires a normal finite power of two.
+            if v128_any_true(v128_or(
+                f32x4_gt(kf, f32x4_splat(127.0)),
+                f32x4_lt(kf, f32x4_splat(-126.0)),
+            )) {
                 for (l, &r) in lc.iter_mut().zip(rc.iter()) {
                     *l = eval_pow_f32(*l, r);
                 }
                 continue;
             }
-            let kf = f32x4_nearest(t);
-            let r = f32x4_mul(f32x4_sub(t, kf), v_ln2);
-            let ep = f32x4_add(f32x4_mul(e6, r), e5);
+            let r = f32x4_mul(pack(r_lo, r_hi), v_ln2);
+            let ep = f32x4_add(f32x4_mul(f32x4_splat(1.0 / 5040.0), r), e6);
+            let ep = f32x4_add(f32x4_mul(ep, r), e5);
             let ep = f32x4_add(f32x4_mul(ep, r), e4);
             let ep = f32x4_add(f32x4_mul(ep, r), e3);
             let ep = f32x4_add(f32x4_mul(ep, r), e2);
