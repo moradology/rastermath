@@ -149,7 +149,7 @@ macro_rules! with_pilot_expr_ops {
                     [f64::NAN] => f64::NAN, f32::NAN;
                 ];
             Floor: "floor", [], Unary, AlwaysDouble, true,
-                UnaryFn(f64::floor), Scalar::floor, Elementwise(f32::floor), 29, "floor(a)", cases[
+                UnaryFn(f64::floor), Scalar::floor, Elementwise(floor_f32), 29, "floor(a)", cases[
                     [1.7] => 1.0, 1.0;
                     [-1.2] => -2.0, -2.0;
                     [0.0] => 0.0, 0.0;

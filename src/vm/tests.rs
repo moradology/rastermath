@@ -2450,3 +2450,116 @@ fn atan2_scalar_row_and_eval_slices_parity_across_chunk_boundaries() {
         }
     }
 }
+
+fn ulp_dist(a: f32, b: f32) -> u32 {
+    let key = |x: f32| {
+        let i = x.to_bits() as i32;
+        if i < 0 { i32::MIN.wrapping_sub(i) } else { i }
+    };
+    key(a).abs_diff(key(b))
+}
+
+fn eval_row4(p: &PointwiseProgram, xs: [f32; 4]) -> [f32; 4] {
+    let mut out = [0.0; 4];
+    p.eval_row(&[xs], &mut RowScratch::new(), &mut out);
+    out
+}
+
+#[test]
+fn constant_integer_pow_peephole_matches_scalar_bits() {
+    let xs = [
+        0.0,
+        -0.0,
+        1.5,
+        -2.5,
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        2.0_f32.powi(65),
+        1e-20,
+        -3.0,
+        f32::MIN_POSITIVE / 4.0,
+        7.0,
+    ];
+    for expr in [
+        "b1 ** 2",
+        "b1 ** 3",
+        "b1 ** -2",
+        "b1 ** 0",
+        "b1 ** 16",
+        "b1 ** -16",
+    ] {
+        let p = PointwiseProgram::compile(expr).unwrap();
+        for chunk in xs.chunks(4) {
+            let row = eval_row4(&p, [chunk[0], chunk[1], chunk[2], chunk[3]]);
+            for (i, &x) in chunk.iter().enumerate() {
+                let want = p.eval(&[x]);
+                assert_eq!(row[i].to_bits(), want.to_bits(), "{expr} at {x:?}");
+            }
+        }
+    }
+    let n: f32 = 3.0;
+    let p = PointwiseProgram::compile("b1 ** 3").unwrap();
+    assert_eq!(p.eval(&[1.5]).to_bits(), eval_pow_f32(1.5, n).to_bits());
+}
+
+#[test]
+fn tan_stays_within_4_ulp_at_regression_points() {
+    for x in [90.32136_f32, 3.919_855_8] {
+        let want = f64::from(x).tan() as f32;
+        let got = fast_tan_f32(x);
+        assert!(ulp_dist(got, want) <= 4, "tan({x}) = {got}, want {want}");
+        let p = PointwiseProgram::compile("tan(b1)").unwrap();
+        let row = eval_row4(&p, [x; 4]);
+        assert!(ulp_dist(row[0], want) <= 4, "row tan({x}) = {}", row[0]);
+    }
+}
+
+#[test]
+fn branch_free_floor_is_bit_identical() {
+    let b = 8_388_608.0_f32;
+    let mut cases = vec![
+        0.0,
+        -0.0,
+        0.3,
+        -0.3,
+        1.0,
+        -1.0,
+        0.999_999_94,
+        -0.999_999_94,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+        f32::from_bits(1),
+        -f32::from_bits(1),
+        f32::MIN_POSITIVE,
+        b,
+        -b,
+        f32::from_bits(b.to_bits() - 1),
+        -f32::from_bits(b.to_bits() - 1),
+        b + 1.0,
+        f32::MAX,
+        f32::MIN,
+        2.5,
+        -2.5,
+    ];
+    let mut s = 0x1234_5678_u32;
+    for _ in 0..20_000 {
+        s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        cases.push(f32::from_bits(s));
+        cases.push((s >> 8) as f32 / 4096.0 - 2048.0);
+    }
+    for x in cases {
+        let (got, want) = (floor_f32(x), x.floor());
+        assert!(
+            got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan()),
+            "floor({x:?}): {got:?} vs {want:?}"
+        );
+    }
+    let p = PointwiseProgram::compile("floor(b1)").unwrap();
+    let row = eval_row4(&p, [-0.0, f32::NAN, -0.5, f32::NEG_INFINITY]);
+    assert_eq!(row[0].to_bits(), (-0.0_f32).to_bits());
+    assert!(row[1].is_nan());
+    assert_eq!(row[2], -1.0);
+    assert_eq!(row[3], f32::NEG_INFINITY);
+}
