@@ -38,6 +38,33 @@ fn check_tiles(expr: &str, cases: &[[f32; 3]]) {
 }
 
 #[test]
+fn floor_division_near_zero() {
+    // MIN_POSITIVE / 2 is subnormal. The smallest subnormal / 2 rounds to zero.
+    check_tiles(
+        "b1 // b2",
+        &[
+            [-f32::MIN_POSITIVE, 2., -1.],
+            [-f32::from_bits(1), 2., -1.],
+            [f32::MIN_POSITIVE, -f32::MAX, -1.],
+            [-f32::from_bits(1), -2., 0.],
+        ],
+    );
+
+    let tile = PointwiseProgram::compile("b1 // b2").unwrap();
+    let numexpr = rastermath::NumexprProgram::parse("b1 // b2", 2).unwrap();
+    for (bands, want) in [
+        ([-f64::MIN_POSITIVE, 2.], -1.),
+        ([-f64::from_bits(1), 2.], -1.),
+        ([f64::MIN_POSITIVE, -f64::MAX], -1.),
+        ([-f64::from_bits(1), -2.], 0.),
+        ([-0., 2.], -0.),
+    ] {
+        assert_eq!(tile.eval_f64(&bands).to_bits(), f64::to_bits(want));
+        assert_eq!(numexpr.eval_all(&bands)[0].to_bits(), want.to_bits());
+    }
+}
+
+#[test]
 fn floor_divide_numpy() {
     const INF: f32 = f32::INFINITY;
     const NAN: f32 = f32::NAN;

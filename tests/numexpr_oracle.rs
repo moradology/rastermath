@@ -95,10 +95,19 @@ fn numexpr_oracle_fixture_matches() {
         }
         let prog = &cache.as_ref().unwrap().2;
         let got = prog.outputs().next().unwrap().eval(&bands);
+        // Unlike numexpr, follow Python when a negative quotient rounds to -0.
+        let expected = if want.to_bits() == (-0.0_f64).to_bits()
+            && bands[0] != 0.0
+            && (expr == "b1 // 2" || expr == "b1 // b2" && bands[1].is_finite())
+        {
+            -1.0
+        } else {
+            want
+        };
         cases += 1;
-        if !(agrees(expr, got, want) || nodata && got.is_nan()) {
+        if !(agrees(expr, got, expected) || nodata && got.is_nan()) {
             failures.entry(expr).or_default().push(format!(
-                "bands={bands:?} rastermath={got:e} numexpr={want:e}"
+                "bands={bands:?} rastermath={got:e} expected={expected:e} numexpr={want:e}"
             ));
         }
     }
