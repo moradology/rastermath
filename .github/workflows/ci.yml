@@ -4,6 +4,8 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+permissions:
+  contents: read
 env:
   CARGO_TERM_COLOR: always
   RUST_MIN_STACK: 8388608
@@ -15,10 +17,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [thales, arm64-mini]
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -37,9 +41,11 @@ jobs:
 
   msrv:
     name: MSRV (1.88)
-    runs-on: thales
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.88
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --all-targets --features conformance
@@ -47,9 +53,11 @@ jobs:
 
   wasm:
     name: wasm32
-    runs-on: thales
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown, wasm32-wasip1
@@ -73,12 +81,14 @@ jobs:
 
   miri:
     name: Miri (force-scalar)
-    runs-on: thales
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@nightly
         with:
-          components: miri
+          components: miri, rust-src
       - run: cargo miri setup
       - name: cargo miri test (scalar path)
         # Miri deliberately perturbs libm results; exact-float tests need deterministic floats.
@@ -99,9 +109,11 @@ jobs:
 
   docsrs:
     name: docs.rs (nightly)
-    runs-on: thales
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@nightly
       - uses: Swatinem/rust-cache@v2
       - run: cargo doc --no-deps --all-features
@@ -110,9 +122,11 @@ jobs:
 
   fuzz:
     name: fuzz smoke
-    runs-on: thales
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@nightly
       - uses: Swatinem/rust-cache@v2
         with:
