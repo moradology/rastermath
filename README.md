@@ -1,8 +1,15 @@
 # `rastermath`
 
-**A band-math expression compiler and chunk-vectorized bytecode VM over `&[f32]` raster planes, with a shared wire-opcode table for GPU shaders.** Written in Rust with zero dependencies. Extracted from [cogzilla](https://github.com/moradology/cogzilla).
+**A band-math expression compiler and chunk-vectorized bytecode VM over `&[f32]` raster planes, with a shared wire-opcode table for GPU shaders.** Pure Rust, no dependencies, MSRV 1.88.
 
-Not yet published to crates.io. The 0.1 API is in place: opaque validated programs, typed errors with spans, and a frozen wire-opcode table.
+Extracted from [cogzilla](https://github.com/moradology/cogzilla).
+
+Status: 0.1, not yet on crates.io. Until then, depend on it via git:
+
+```toml
+[dependencies]
+rastermath = { git = "https://github.com/moradology/rastermath" }
+```
 
 ## What it does
 
@@ -65,6 +72,15 @@ Not a general-purpose scripting language or scalar expression evaluator (use `ev
 
 CI runs the test suite on `x86_64` and `aarch64` (`ubuntu-24.04-arm`), under Miri with `force-scalar`, and on `wasm32-wasip1` under `wasmtime` both with and without `simd128`. It also checks the MSRV (1.88) and `wasm32-unknown-unknown`.
 
+## Unsafe code
+
+The crate is not `unsafe`-free. `src/` contains 14 `unsafe` blocks, all in `src/vm.rs`:
+
+- 13 are in the wasm32 `simd128` kernels. They do unaligned `v128_load` / `v128_store` on caller slices inside bounds-checked loops, and are compiled only for `target_arch = "wasm32"` with `target_feature = "simd128"` and without `force-scalar`. Native x86_64 and aarch64 builds contain none of them.
+- 1 is `Band::as_u16_slice`, a `#[repr(transparent)]` cast of `&[Band]` to `&[u16]`.
+
+The crate denies `unsafe_op_in_unsafe_fn` and `clippy::undocumented_unsafe_blocks`, so every block has a `SAFETY:` comment. CI runs the scalar paths under Miri, and tests (including the `row_parity` fuzz seeds) run under `wasmtime` with `simd128` enabled to check the kernels against the scalar evaluator.
+
 ## Robustness
 
 Parsing is bounded in tokens, tree nodes and tree height, so oversized or degenerate input (for example, a million-term `a+a+…` chain) returns `CompileErrorKind::LimitExceeded` instead of overflowing the stack. Programs have private fields and are validated once on construction; hand-built bytecode enters only through `PointwiseProgram::from_ops`, which rejects stack underflow and overflow, dangling band slots and duplicate bands. Operand counts and `%` divisors are typed (`wire::Arity`, `wire::Pow2`), so an `Op` cannot carry a nonsense immediate. `Program::eval_plane` and `SpatialOp::eval` check dimensions with checked arithmetic.
@@ -82,20 +98,15 @@ cd fuzz && cargo +nightly fuzz run row_parity seeds/row_parity
 
 `tests/row_parity.rs` replays `fuzz/seeds/row_parity` (and any local corpus) as an ordinary test, which CI also runs on `wasm32-wasip1` with `simd128`.
 
+## Testing
+
+```sh
+cargo test --all-features
+cargo test --doc
+```
+
+The `Oracle` workflow compares `NumexprProgram` against pinned numexpr 2.14.1 / NumPy 2.5.5, and spatial programs against NumPy and SciPy (`tools/oracle/`). To regenerate the numexpr fixture locally (needs [`uv`](https://docs.astral.sh/uv/)): `tools/oracle/run.sh`. `cargo test --test spatial_oracle` replays deterministic grids; NaN masks, extrema and directional derivatives must match exactly, while mean, population standard deviation and gradient magnitude allow a relative error of 2 × f32 epsilon.
+
 ## License
 
 [MIT](LICENSE)
-
-## Release verification
-
-Run the [oracle workflow](https://github.com/moradology/rastermath/actions/workflows/oracle.yml)
-manually on the candidate revision before tagging. Require a successful
-**Verify release candidate** job on that same commit and its `v*` tag before
-publishing. The job requires the independent comparison to pass and runs
-`cargo publish --dry-run`. It does not publish.
-
-Keep reference versions pinned and inputs reproducible. When updating a
-reference, review fixture differences and document any tolerance or intentional
-deviation alongside the comparison.
-
-Run `cargo test --test spatial_oracle` to replay deterministic grids. CI regenerates focal statistics with NumPy and Sobel gradients with SciPy. NaN masks, extrema and directional derivatives must match exactly. Mean, population standard deviation and magnitude allow relative error of twice the f32 machine epsilon. Sobel masks include the center and nonzero taps.
