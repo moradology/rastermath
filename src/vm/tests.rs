@@ -1763,6 +1763,44 @@ fn nan_strict_excludes_nan_observing_ops_and_windows() {
 }
 
 #[test]
+fn nan_strict_requires_every_declared_band_loaded() {
+    let bands = |n: u16| (1..=n).map(|i| Band::new(i).unwrap()).collect::<Vec<_>>();
+    let strict = |ops: Vec<Op>, n| {
+        Program::from(PointwiseProgram::from_ops(ops, bands(n)).unwrap()).nan_strict()
+    };
+
+    // Issue #35: an unused declared band hides its NaN.
+    let p = PointwiseProgram::from_ops(vec![Op::LoadBand(0)], bands(2)).unwrap();
+    assert_eq!(p.eval(&[42.0, f32::NAN]), 42.0);
+    assert!(!Program::from(p).nan_strict());
+    assert!(!strict(vec![Op::LoadBand(1)], 2));
+    assert!(!strict(vec![Op::PushConst(1.0)], 1));
+
+    // Every band loaded, all ops strict.
+    assert!(strict(vec![Op::LoadBand(0), Op::LoadBand(1), Op::Add], 2));
+    assert!(strict(vec![Op::LoadBand(1), Op::LoadBand(0), Op::Sub], 2));
+    // Loaded but through a NaN-observing op.
+    assert!(!strict(vec![Op::LoadBand(0), Op::IsNan], 1));
+
+    // No bands: no NaN input exists, so a constant is vacuously strict.
+    assert!(strict(vec![Op::PushConst(1.0)], 0));
+    assert!(Program::compile("1 + 2").unwrap().nan_strict());
+
+    // Maximum band count (MAX_EXPR_BANDS = 16; slots are u8, and the check is sized by
+    // `bands().len()`, so no fixed-width truncation).
+    let n = crate::ast::MAX_EXPR_BANDS as u16;
+    let mut all = vec![Op::LoadBand(0)];
+    for s in 1..n as u8 {
+        all.extend([Op::LoadBand(s), Op::Add]);
+    }
+    assert!(strict(all.clone(), n));
+    all.truncate(all.len() - 2);
+    all.push(Op::Neg);
+    assert!(!strict(all, n), "last band unused");
+    assert!(PointwiseProgram::from_ops(vec![Op::LoadBand(0)], bands(n + 1)).is_err());
+}
+
+#[test]
 fn compile_options_are_exact() {
     let ops = |n| CompileOptions::new().max_ops(n);
     let limit = |src: &str, opts: &CompileOptions| match Program::compile_with(src, opts)
