@@ -195,11 +195,6 @@ pub(super) fn eval_bitxor_scalar(a: Scalar, b: Scalar) -> Scalar {
 }
 
 #[inline(always)]
-pub(super) fn eval_arctan2_scalar(a: Scalar, b: Scalar) -> Scalar {
-    if a.is_nan() || b.is_nan() { Scalar::NAN } else { a.atan2(b) }
-}
-
-#[inline(always)]
 pub(super) fn eval_ops_scalar(
     ops: &[Op],
     get_band: impl Fn(u8) -> Scalar,
@@ -408,51 +403,82 @@ pub(super) fn eval_ops_scalar(
 }
 
 
+/// Exact power of two `2^exp` for normal `f64` exponents (`-1022..=1023`).
+#[inline]
+fn pow2_f64(exp: i32) -> f64 {
+    debug_assert!((-1022..=1023).contains(&exp));
+    f64::from_bits(((exp + 1023) as u64) << 52)
+}
+
+/// Unbiased base-2 exponent of a positive finite `f64` (`-1074..=1023`).
+#[inline]
+fn f64_exponent(x: f64) -> i32 {
+    debug_assert!(x > 0.0 && x.is_finite());
+    let bits = x.to_bits();
+    let biased = ((bits >> 52) & 0x7ff) as i32;
+    if biased != 0 {
+        biased - 1023
+    } else {
+        // Subnormal: value is mantissa * 2^-1074 with 1 <= mantissa < 2^52.
+        let mantissa = bits & ((1u64 << 52) - 1);
+        -1074 + (63 - mantissa.leading_zeros() as i32)
+    }
+}
+
 /// Population variance of non-NaN `vals` (len >= 2) as `(var, scale)`, where the
 /// true variance is `var * scale * scale`. Computes deviations relative to the
-/// first sample before averaging so constant inputs yield exact `0.0`, and
-/// normalizes centered deviations by their maximum absolute value before
-/// squaring so tiny inputs do not underflow and large inputs do not overflow.
-/// Falls back to input-magnitude scaling if differences overflow `f64`.
+/// first sample so constant and large-offset inputs stay accurate, then scales
+/// by an exact power-of-two factor (`2^-p` in, `2^p` out, with `p` clamped to
+/// normal `f64` exponents `-1022..=1022`) before averaging and squaring so
+/// subnormal deviations never round prematurely, reciprocals never overflow,
+/// and large magnitudes never overflow intermediate sums or squares.
+/// Falls back to exact power-of-two input scaling if differences overflow `f64`.
 pub(super) fn variance_parts(vals: &[Scalar]) -> (f64, f64) {
     if vals.iter().any(|&v| !f64::from(v).is_finite()) {
         return (f64::NAN, 1.0);
     }
     let n = vals.len() as f64;
     let anchor = f64::from(vals[0]);
-    let delta_sum: f64 = vals.iter().map(|&v| f64::from(v) - anchor).sum();
-    if delta_sum.is_finite() {
-        let mean_delta = delta_sum / n;
-        let max_abs = vals.iter().fold(0.0f64, |m, &v| {
-            m.max(((f64::from(v) - anchor) - mean_delta).abs())
-        });
-        if max_abs == 0.0 {
-            return (0.0, 1.0);
-        }
-        if max_abs.is_finite() {
-            let sq: f64 = vals
-                .iter()
-                .map(|&v| {
-                    let q = ((f64::from(v) - anchor) - mean_delta) / max_abs;
-                    q * q
-                })
-                .sum();
-            return (sq / n, max_abs);
-        }
+    let max_delta = vals
+        .iter()
+        .fold(0.0f64, |m, &v| m.max((f64::from(v) - anchor).abs()));
+    if max_delta == 0.0 {
+        return (0.0, 1.0);
     }
-    let scale = vals.iter().fold(0.0f64, |m, &v| m.max(f64::from(v).abs()));
-    let anchor_s = anchor / scale;
+    if max_delta.is_finite() {
+        let p = f64_exponent(max_delta).clamp(-1022, 1022);
+        let scale_in = pow2_f64(-p);
+        let scale_out = pow2_f64(p);
+        let mean_delta_s: f64 = vals
+            .iter()
+            .map(|&v| (f64::from(v) - anchor) * scale_in)
+            .sum::<f64>()
+            / n;
+        let sq: f64 = vals
+            .iter()
+            .map(|&v| {
+                let d = (f64::from(v) - anchor) * scale_in - mean_delta_s;
+                d * d
+            })
+            .sum();
+        return (sq / n, scale_out);
+    }
+    let max_abs = vals.iter().fold(0.0f64, |m, &v| m.max(f64::from(v).abs()));
+    let p = f64_exponent(max_abs).clamp(-1022, 1022);
+    let scale_in = pow2_f64(-p);
+    let scale_out = pow2_f64(p);
+    let anchor_s = anchor * scale_in;
     let mean_delta_s: f64 = vals
         .iter()
-        .map(|&v| f64::from(v) / scale - anchor_s)
+        .map(|&v| f64::from(v) * scale_in - anchor_s)
         .sum::<f64>()
         / n;
     let sq: f64 = vals
         .iter()
         .map(|&v| {
-            let d = (f64::from(v) / scale - anchor_s) - mean_delta_s;
+            let d = (f64::from(v) * scale_in - anchor_s) - mean_delta_s;
             d * d
         })
         .sum();
-    (sq / n, scale)
+    (sq / n, scale_out)
 }

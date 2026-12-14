@@ -2057,6 +2057,75 @@ fn std_and_var_of_constant_and_extreme_magnitude_bands_are_accurate() {
 }
 
 #[test]
+fn eval_f64_std_and_var_conditioned_subnormal_normal_constant_and_large_offset() {
+    let std2 = PointwiseProgram::compile("std(b1, b2)").unwrap();
+    let var2 = PointwiseProgram::compile("var(b1, b2)").unwrap();
+    let std3 = PointwiseProgram::compile("std(b1, b2, b3)").unwrap();
+    let var3 = PointwiseProgram::compile("var(b1, b2, b3)").unwrap();
+    let std4 = PointwiseProgram::compile("std(b1, b2, b3, b4)").unwrap();
+    let var4 = PointwiseProgram::compile("var(b1, b2, b3, b4)").unwrap();
+
+    // Subnormal deviations: must not prematurely round mean_delta or overflow reciprocals.
+    let t = f64::from_bits(1);
+    let t2 = f64::from_bits(2);
+    let t3 = f64::from_bits(3);
+    assert_eq!(std3.eval_f64(&[0.0, 0.0, t]).to_bits(), 0);
+    assert_eq!(var3.eval_f64(&[0.0, 0.0, t]).to_bits(), 0);
+    assert_eq!(std3.eval_f64(&[0.0, 0.0, t2]).to_bits(), 1);
+    assert_eq!(std3.eval_f64(&[0.0, t, t2]).to_bits(), 1);
+    assert_eq!(std2.eval_f64(&[0.0, t]).to_bits(), 0);
+    assert_eq!(std2.eval_f64(&[0.0, t2]).to_bits(), 1);
+    assert_eq!(std2.eval_f64(&[0.0, t3]).to_bits(), 2);
+
+    // Normal inputs whose anchor-relative deviations are subnormal.
+    let min_pos = f64::MIN_POSITIVE;
+    assert_eq!(std3.eval_f64(&[min_pos, min_pos, min_pos + t]).to_bits(), 0);
+    assert_eq!(
+        std3.eval_f64(&[min_pos, min_pos, min_pos + t2]).to_bits(),
+        1
+    );
+
+    // Largest subnormal input.
+    let max_sub = f64::from_bits((1u64 << 52) - 1);
+    let got_sub = std3.eval_f64(&[0.0, 0.0, max_sub]);
+    let want_sub = (2.0 / 9.0_f64).sqrt() * max_sub;
+    assert!((got_sub - want_sub).abs() <= t2);
+
+    // Normal inputs and extreme-but-finite variance boundaries.
+    assert!((var3.eval_f64(&[1.0, 2.0, 3.0]) - 2.0 / 3.0).abs() <= 1e-15);
+    assert!((std3.eval_f64(&[1.0, 2.0, 3.0]) - (2.0 / 3.0_f64).sqrt()).abs() <= 1e-15);
+    assert_eq!(var4.eval_f64(&[2.0, 4.0, 4.0, 4.0]), 0.75);
+    assert_eq!(std4.eval_f64(&[2.0, 4.0, 4.0, 4.0]), 0.75_f64.sqrt());
+    assert_eq!(var2.eval_f64(&[-10.0, 10.0]), 100.0);
+    assert_eq!(std2.eval_f64(&[-10.0, 10.0]), 10.0);
+    let p_neg510 = f64::from_bits(((-510 + 1023) as u64) << 52);
+    assert_eq!(var2.eval_f64(&[0.0, p_neg510]), f64::MIN_POSITIVE);
+    let p_512 = f64::from_bits(((512 + 1023) as u64) << 52);
+    let p_1022 = f64::from_bits(((1022 + 1023) as u64) << 52);
+    assert_eq!(var2.eval_f64(&[0.0, p_512]), p_1022);
+
+    // Constant inputs across subnormal, zero, normal, and max scales must be exact 0.0.
+    for c in [0.0, -0.0, t, max_sub, 1e-300, 1e15, f64::MAX] {
+        assert_eq!(std3.eval_f64(&[c, c, c]), 0.0);
+        assert_eq!(var3.eval_f64(&[c, c, c]), 0.0);
+    }
+    assert_eq!(std3.eval_f64(&[-0.0, 0.0, -0.0]), 0.0);
+    assert_eq!(var3.eval_f64(&[-0.0, 0.0, -0.0]), 0.0);
+
+    // Large-offset inputs must preserve full deviation precision.
+    let base = 1e15_f64;
+    assert!((var3.eval_f64(&[base, base + 1.0, base + 2.0]) - 2.0 / 3.0).abs() <= 1e-15);
+    assert!(
+        (std3.eval_f64(&[base, base + 1.0, base + 2.0]) - (2.0 / 3.0_f64).sqrt()).abs() <= 1e-15
+    );
+    let huge = f64::from_bits(((1000 + 1023) as u64) << 52);
+    let delta = f64::from_bits(((950 + 1023) as u64) << 52);
+    let got_huge = std3.eval_f64(&[huge, huge, huge + delta]);
+    let want_huge = (2.0 / 9.0_f64).sqrt() * delta;
+    assert!((got_huge - want_huge).abs() <= want_huge * 1e-14);
+}
+
+#[test]
 fn band_as_u16_slice_is_zero_cost_transparent_view() {
     let bands = mk_bands(&[1, 3, 7, 16]);
     let view = Band::as_u16_slice(&bands);
@@ -2308,4 +2377,38 @@ fn single_arg_var_std_inf_and_shr_sub_neg1_regression() {
         &mut out,
     );
     assert_eq!(out, [0.0, 0.0, -1.0, -1.0]);
+}
+
+#[test]
+fn atan2_scalar_row_and_eval_slices_parity_across_chunk_boundaries() {
+    let cmp_prog = PointwiseProgram::compile("atan2(b1, b1) < 0.7853982").unwrap();
+    let where_prog = PointwiseProgram::compile("where(atan2(b1, b1) < 0.7853982, 10, 20)").unwrap();
+    let raw_prog = PointwiseProgram::compile("atan2(b1, b2)").unwrap();
+
+    // Scalar f32 matches row f32 bit-for-bit on atan2(1.0, 1.0).
+    let scalar_raw = raw_prog.eval(&[1.0_f32, 1.0_f32]);
+    let mut row_raw = [0.0_f32; 4];
+    raw_prog.eval_row(&[[1.0; 4], [1.0; 4]], &mut RowScratch::new(), &mut row_raw);
+    assert_eq!(scalar_raw.to_bits(), row_raw[0].to_bits());
+
+    // eval_f64 continues to use IEEE f64::atan2.
+    assert_eq!(raw_prog.eval_f64(&[1.0, 1.0]), 1.0_f64.atan2(1.0));
+
+    // eval / eval_row / eval_slices agree at lengths 63, 64, and 65 for comparisons and where().
+    for prog in [&cmp_prog, &where_prog] {
+        let expected = prog.eval(&[1.0_f32]);
+        let mut scratch = RowScratch::<64>::new();
+        for len in [63usize, 64, 65] {
+            let band = vec![1.0_f32; len];
+            let mut out = vec![0.0_f32; len];
+            prog.eval_slices(&[&band[..]], &mut scratch, &mut out)
+                .unwrap();
+            assert!(
+                out.iter().all(|&v| v == expected),
+                "len={len}: expected all {expected}, got first={} last={}",
+                out[0],
+                out[len - 1]
+            );
+        }
+    }
 }

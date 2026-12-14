@@ -210,12 +210,20 @@ macro_rules! dispatch_vm_scalar {
 mod scalar32 {
     use super::{
         CmpOp, DIV_EPSILON, MAX_EXPR_BANDS, MAX_VM_STACK, Op, fast_acos_f32 as eval_arccos_scalar,
-        fast_asin_f32 as eval_arcsin_scalar, fast_atan_f32 as eval_arctan_scalar,
+        fast_asin_f32 as eval_arcsin_scalar, fast_atan_f32 as eval_arctan_scalar, fast_atan2_f32,
         fast_cosh_f32 as eval_cosh_scalar, fast_db_from_power as db_from_power,
         fast_sinh_f32 as eval_sinh_scalar, fast_tan_f32 as eval_tan_scalar,
         fast_tanh_f32 as eval_tanh_scalar,
     };
     type Scalar = f32;
+    #[inline(always)]
+    pub(super) fn eval_arctan2_scalar(a: f32, b: f32) -> f32 {
+        if a.is_nan() || b.is_nan() {
+            f32::NAN
+        } else {
+            fast_atan2_f32(a, b)
+        }
+    }
     include!("vm/scalar.rs");
 }
 
@@ -257,6 +265,14 @@ mod scalar64 {
     }
     fn eval_tanh_scalar(x: f64) -> f64 {
         x.tanh()
+    }
+    #[inline(always)]
+    fn eval_arctan2_scalar(a: f64, b: f64) -> f64 {
+        if a.is_nan() || b.is_nan() {
+            f64::NAN
+        } else {
+            a.atan2(b)
+        }
     }
     include!("vm/scalar.rs");
 }
@@ -1540,14 +1556,7 @@ gpu_wire_ops! {
     target_feature = "simd128",
     not(feature = "force-scalar")
 )))]
-#[inline(always)]
-fn eval_arctan2_row_scalar_f32(a: f32, b: f32) -> f32 {
-    if a.is_nan() || b.is_nan() {
-        f32::NAN
-    } else {
-        fast_atan2_f32(a, b)
-    }
-}
+use scalar32::eval_arctan2_scalar as eval_arctan2_row_scalar_f32;
 
 macro_rules! pilot_row_arm_body {
     (Unary, Elementwise($func:path), $stack:ident, $sp:ident, $n:ident) => {{
