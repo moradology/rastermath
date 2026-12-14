@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Generate the numexpr differential-oracle fixture for `NumexprProgram`.
 
-    uv run --with numexpr==2.14.1 --with numpy==2.3.5 python tools/oracle/numexpr_oracle.py \
+    uv run --with numexpr==2.14.1 --with numpy==2.5.5 python tools/oracle/numexpr_oracle.py \
         tests/fixtures/numexpr_oracle.tsv
 
 Every (expression, input row) pair is evaluated by the pinned `numexpr.evaluate` on float64
@@ -102,14 +102,34 @@ def bits(x):
     return struct.pack(">d", x).hex()
 
 
+def typed_cases():
+    """Small arrays keep both signed zeros and exercise numexpr's integer opcodes."""
+    for name in ("sign", "trunc", "log2"):
+        yield f"{name}(b1)", [(x,) for x in EDGE], np.float64
+    yield "hypot(b1, b2)", [
+        (3., 4.), (-0., 0.), (1e308, 1e308), (1e-308, 1e-308), (5e-324, 5e-324),
+        (np.inf, -np.inf), (np.nan, np.inf), (np.nan, 1.), (1.7e308, 1.7e308),
+    ], np.float64
+    for num, dtype in [("7", np.int32), ("1099511627776", np.int64), ("7.0", np.float64)]:
+        expr = f"where(b1>0, {num}, -{num}) // where(b2>0, 2, 0)"
+        yield expr, list(itertools.product([1., -1.], repeat=2)), dtype
+    for count in (62, 63, 64, 100):
+        yield f"(1 << {count}) + b1", [(1.,), (-1024.,)], np.float64
+
+
 def main(path):
     lines = []
-    for expr, n in exprs():
-        data = np.array(rows(n), dtype=np.float64).reshape(-1, n)
+    standard = ((expr, rows(n), None) for expr, n in exprs())
+    for expr, inputs, dtype in itertools.chain(standard, typed_cases()):
+        data = np.array(inputs, dtype=np.float64)
+        n = data.shape[1]
         env = {f"b{i + 1}": np.ascontiguousarray(data[:, i]) for i in range(n)}
         reads = sorted({int(m) - 1 for m in re.findall(r"b(\d)", expr)})
         with np.errstate(all="ignore"):
-            res = np.asarray(ne.evaluate(expr, local_dict=env)).astype(np.float64)
+            res = np.asarray(ne.evaluate(expr, local_dict=env))
+            if dtype is not None:
+                assert res.dtype == dtype, (expr, res.dtype, dtype)
+            res = res.astype(np.float64)
         skip = mod_quirk(env, expr, res) if "%" in expr else np.zeros(len(res), dtype=bool)
         for row, v, sk in zip(data, res, skip):
             if sk or numexpr_quirk(expr, row):

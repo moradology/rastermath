@@ -8,7 +8,7 @@
 //!
 //! Tolerance (relative to the numexpr result): arithmetic, rounding, `abs`, `sqrt`,
 //! `where` and comparisons are exact (0 ulp, sign of zero included, except for `%`/`**`);
-//! transcendental functions and `**` allow `TRANSCENDENTAL_ULPS`. A pixel with a NaN band read
+//! `hypot` allows one ulp, transcendental functions and `**` allow `TRANSCENDENTAL_ULPS`. A pixel with a NaN band read
 //! is nodata: rastermath may return NaN where numexpr propagates NaN through a comparison.
 
 use rastermath::NumexprProgram;
@@ -45,6 +45,9 @@ fn agrees(expr: &str, got: f64, want: f64) -> bool {
         // (`a - floor(a/b)*b`; `x ** 0.5` as `sqrt`) differ from numpy/C in the sign of zero.
         let sloppy_zero = expr.contains('%') || expr.contains("**");
         return got.to_bits() == want.to_bits() || got == 0.0 && sloppy_zero;
+    }
+    if expr.starts_with("hypot(") {
+        return ulps(got, want) <= 1;
     }
     !is_exact(expr) && ulps(got, want) <= TRANSCENDENTAL_ULPS
 }
@@ -182,5 +185,95 @@ fn where_unselected_branch_nodata_oracle() {
                 want.to_bits()
             );
         }
+    }
+}
+
+#[test]
+fn integer_and_float_floor_division() {
+    // numexpr 2.14.1, float64 input arrays. where's choices determine
+    // its dtype independently of the bands in the condition.
+    for (numerator, want) in [("7", 3.), ("-7", -4.), ("1099511627776", 549755813888.)] {
+        let expr = format!("where(b1>0,{numerator},0) // where(b2>0,2,0)");
+        let prog = NumexprProgram::parse(&expr, 2).unwrap();
+        assert_eq!(prog.eval_all(&[1., -1.]), [0.]);
+        assert_eq!(prog.eval_all(&[1., 1.]), [want]);
+        assert!(prog.eval_all(&[f64::NAN, -1.])[0].is_nan());
+    }
+    let p = NumexprProgram::parse(
+        "where(b1>0,7.,0)//where(b2>0,2,0); b1//b2; (b1+1)//0; -7//(b2+0.); \
+         (where(b1>0,7,0)//0)+1; (where(b1>0,7,0)%0)+1",
+        2,
+    )
+    .unwrap();
+    assert_eq!(
+        p.eval_all(&[1., 0.]),
+        [f64::MAX, f64::MAX, f64::MAX, f64::MIN, 1., 1.]
+    );
+}
+
+#[test]
+fn point_math_promotion_and_extremes() {
+    use rastermath::numexpr::Kind::{Double, Whole};
+    let p =
+        NumexprProgram::parse("sign(b1);sign(b1*1.);trunc(b1);log2(b1);hypot(b1,b2)", 2).unwrap();
+    assert_eq!(
+        p.outputs().map(|o| o.kind()).collect::<Vec<_>>(),
+        [Whole, Double, Double, Double, Double]
+    );
+    let kinds = NumexprProgram::parse("sign(b1>0);trunc(3);trunc(where(b1>0,3,4))", 1).unwrap();
+    assert_eq!(
+        kinds.outputs().map(|o| o.kind()).collect::<Vec<_>>(),
+        [Double, Whole, Double]
+    );
+    let got = p.eval_all(&[-0., -0.]);
+    assert_eq!(
+        got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        [0., 0., -0., f64::MIN, 0.].map(f64::to_bits)
+    );
+    assert!(
+        p.eval_all(&[f64::NAN, f64::INFINITY])
+            .iter()
+            .all(|v| v.is_nan())
+    );
+    for (x, y, want) in [
+        (3., 4., 5.),
+        (1e308, 1e308, 1.4142135623730951e308),
+        (1e-308, 1e-308, 1.414213562373095e-308),
+        (f64::MAX, f64::MAX, f64::MAX),
+    ] {
+        let got = p.output(4).unwrap().eval(&[x, y]);
+        assert!(
+            ulps(got, want) <= 1,
+            "hypot({x:e},{y:e}): {got:e} != {want:e}"
+        );
+    }
+    let p = NumexprProgram::parse(
+        "isnan(sign(sqrt(b1))); isinf(hypot(b1,b2)); isinf(log2(b2))",
+        2,
+    )
+    .unwrap();
+    assert_eq!(p.eval_all(&[-1., 0.]), [1., 0., 1.]);
+    assert_eq!(p.eval_all(&[f64::INFINITY, 1.]), [0., 1., 0.]);
+}
+
+#[test]
+fn constant_shifts_fold_before_float_band_arithmetic() {
+    for (expr, want) in [
+        ("(1 << 63) + b1", 2_f64.powi(63)),
+        ("(1 << 64) + b1", 2_f64.powi(64)),
+        ("(-3 << (60+3)) + b1", -3. * 2_f64.powi(63)),
+        ("(1 << 100) + b1", 2_f64.powi(100)),
+        ("(1 << (2 ** 6)) + b1", 2_f64.powi(64)),
+        ("shl(1,64) + b1", 2_f64.powi(64)),
+        ("(1 << 32 << 32) + b1", 2_f64.powi(64)),
+        ("(0 << 1000000) + b1", 0.),
+        ("((1 << 63) >> 63) + b1", 1.),
+        ("((1 << 62) | 1) & 1", 1.),
+    ] {
+        assert_eq!(
+            NumexprProgram::parse(expr, 1).unwrap().eval_all(&[0.]),
+            [want],
+            "{expr}"
+        );
     }
 }

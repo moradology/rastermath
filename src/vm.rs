@@ -37,7 +37,7 @@ pub enum Precision {
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Arithmetic {
-    /// Tile-rendering policy: near-zero denominators (`|d| < div_epsilon`) yield `NaN`
+    /// Tile-rendering policy for `/` and `%`: near-zero denominators (`|d| < div_epsilon`) yield `NaN`
     /// (transparent/nodata pixel).
     Tile {
         /// Denominators with `|d| <` this yield `NaN`.
@@ -289,7 +289,7 @@ mod scalar64 {
     include!("vm/scalar.rs");
 }
 
-pub(crate) use scalar64::{maximum, minimum};
+pub(crate) use scalar64::{eval_sign, maximum, minimum};
 
 use scalar32::{
     eval_bit, eval_bit_not_int, eval_bitand_scalar as eval_bitand_f32,
@@ -1546,7 +1546,7 @@ macro_rules! gpu_wire_ops_with_pilots {
         impl Op {
             /// Single authoritative wire opcode number shared with GPU WGSL expression evaluators.
             ///
-            /// Returns `None` only for CPU-only ops (`IsFinite`, `IsNan`, `IsInf`, `Median`,
+            /// Returns `None` only for CPU-only ops (`FloorDiv`, `IsFinite`, `IsNan`, `IsInf`, `Median`,
             /// `Std`, `Var`, `LoadStage`). Every other [`Op`] has a dense, stable wire opcode
             /// (see [`crate::wire`]).
             #[inline]
@@ -1554,7 +1554,8 @@ macro_rules! gpu_wire_ops_with_pilots {
                 Some(match self {
                     $( Self::$variant $( ( $($pat)* ) )? => $id, )*
                     $( Self::$p_variant => $p_wire, )*
-                    Self::IsFinite
+                    Self::FloorDiv
+                    | Self::IsFinite
                     | Self::IsNan
                     | Self::IsInf
                     | Self::Median(_)
@@ -1787,6 +1788,7 @@ macro_rules! define_pilot_vm_lowering {
                 | ResolvedCall::Dx
                 | ResolvedCall::Dy
                 | ResolvedCall::Grad
+                | ResolvedCall::Hypot
                 | ResolvedCall::Fmod
                 | ResolvedCall::Arcsinh
                 | ResolvedCall::Arccosh
@@ -1823,6 +1825,7 @@ fn op_stack_effect(op: Op) -> (usize, usize) {
         | Op::Sub
         | Op::Mul
         | Op::Div
+        | Op::FloorDiv
         | Op::Mod
         | Op::Pow
         | Op::Lt
@@ -2298,7 +2301,7 @@ fn ops_nan_strict(ops: &[Op]) -> bool {
 }
 
 impl Program {
-    /// Near-zero denominator guard: tile rendering (CPU and WGSL) maps `|d| < DIV_EPSILON`
+    /// Near-zero denominator guard for `/` and `%`: tile rendering (CPU and WGSL) maps `|d| < DIV_EPSILON`
     /// to `NaN` (a transparent / nodata pixel).
     pub const DIV_EPSILON: f32 = DIV_EPSILON;
 
@@ -3894,27 +3897,11 @@ fn eval_ops_row_with_slice<const N: usize>(
                         *v = mod_pow2_finish(a, c, a * r);
                     }
                 }
+                Op::FloorDiv => {
+                    pilot_row_arm_body!(Binary, Elementwise(scalar32::floor_div), stack, sp, N);
+                }
                 Op::Mod => {
-                    sp -= 1;
-                    let (lo, hi) = stack.split_at_mut(sp);
-                    let lhs = &mut lo[sp - 1];
-                    let rhs = &hi[0];
-                    for i in 0..N {
-                        let a = lhs[i];
-                        let b = rhs[i];
-                        lhs[i] = if a.is_nan() || b.is_nan() || b.abs() < DIV_EPSILON {
-                            f32::NAN
-                        } else {
-                            let r = a % b;
-                            if r == 0.0 {
-                                0.0_f32.copysign(b)
-                            } else if (r < 0.0) != (b < 0.0) {
-                                r + b
-                            } else {
-                                r
-                            }
-                        };
-                    }
+                    pilot_row_arm_body!(Binary, Elementwise(scalar32::tile_mod), stack, sp, N);
                 }
                 Op::Pow => {
                     sp -= 1;
@@ -4252,10 +4239,7 @@ impl VmCompiler<'_> {
                     BinaryOp::Sub => Op::Sub,
                     BinaryOp::Mul => Op::Mul,
                     BinaryOp::Div => Op::Div,
-                    BinaryOp::FloorDiv => {
-                        self.ops.push(Op::Div);
-                        Op::Floor
-                    }
+                    BinaryOp::FloorDiv => Op::FloorDiv,
                     BinaryOp::Mod => {
                         // Fold `% c` into `Op::ModPow2(c)` only for the powers of two `Pow2`
                         // admits (see its range rationale).

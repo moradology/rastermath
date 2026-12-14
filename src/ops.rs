@@ -223,14 +223,14 @@ macro_rules! with_pilot_expr_ops {
                     [f64::NAN, 0.0] => f64::NAN, f32::NAN;
                 ];
             Log2: "log2", [], Unary, AlwaysDouble, false,
-                TileOnly(), eval_log2, Specialized(wasm_simd = eval_log2_row_wasm, fallback = scalar32::eval_log2), 10, "select(nan_f32(), log2(a), a > 0.0)", cases[
-                    [8.0] => 3.0;
-                    [0.5] => -1.0;
-                    [0.0] => f32::NAN;
-                    [-0.0] => f32::NAN;
-                    [-1.0] => f32::NAN;
-                    [f64::INFINITY] => f32::INFINITY;
-                    [f64::NAN] => f32::NAN;
+                UnaryFn(f64::log2), eval_log2, Specialized(wasm_simd = eval_log2_row_wasm, fallback = scalar32::eval_log2), 10, "select(nan_f32(), log2(a), a > 0.0)", cases[
+                    [8.0] => 3.0, 3.0;
+                    [0.5] => -1.0, -1.0;
+                    [0.0] => f64::MIN, f32::NAN;
+                    [-0.0] => f64::MIN, f32::NAN;
+                    [-1.0] => 0.0, f32::NAN;
+                    [f64::INFINITY] => f64::MAX, f32::INFINITY;
+                    [f64::NAN] => f64::NAN, f32::NAN;
                 ];
             Db: "db", [], Unary, AlwaysDouble, false,
                 TileOnly(), db_from_power, Specialized(wasm_simd = eval_db_row_wasm, fallback = fast_db_from_power), 11, "select(nan_f32(), 10.0 * log(a) * INV_LN10, a > 0.0)", cases[
@@ -242,21 +242,21 @@ macro_rules! with_pilot_expr_ops {
                     [f64::INFINITY] => f32::INFINITY;
                     [f64::NAN] => f32::NAN;
                 ];
-            Sign: "sign", [], Unary, AlwaysDouble, false,
-                TileOnly(), eval_sign, Elementwise(scalar32::eval_sign), 38, "select(f32(i32(a > 0.0) - i32(a < 0.0)), nan_f32(), is_nan_f32(a))", cases[
-                    [-3.0] => -1.0;
-                    [2.0] => 1.0;
-                    [f64::NEG_INFINITY] => -1.0;
-                    [-0.0] => 0.0;
-                    [f64::NAN] => f32::NAN;
+            Sign: "sign", [], Unary, SignKind, false,
+                UnaryFn(eval_sign), eval_sign, Elementwise(scalar32::eval_sign), 38, "select(f32(i32(a > 0.0) - i32(a < 0.0)), nan_f32(), is_nan_f32(a))", cases[
+                    [-3.0] => -1.0, -1.0;
+                    [2.0] => 1.0, 1.0;
+                    [f64::NEG_INFINITY] => -1.0, -1.0;
+                    [-0.0] => 0.0, 0.0;
+                    [f64::NAN] => f64::NAN, f32::NAN;
                 ];
             Trunc: "trunc", [], Unary, AlwaysDouble, false,
-                TileOnly(), Scalar::trunc, Elementwise(f32::trunc), 46, "trunc(a)", cases[
-                    [1.9] => 1.0;
-                    [-0.5] => -0.0;
-                    [-0.0] => -0.0;
-                    [f64::INFINITY] => f32::INFINITY;
-                    [f64::NAN] => f32::NAN;
+                UnaryFn(f64::trunc), Scalar::trunc, Elementwise(f32::trunc), 46, "trunc(a)", cases[
+                    [1.9] => 1.0, 1.0;
+                    [-0.5] => -0.0, -0.0;
+                    [-0.0] => -0.0, -0.0;
+                    [f64::INFINITY] => f64::MAX, f32::INFINITY;
+                    [f64::NAN] => f64::NAN, f32::NAN;
                 ];
             Min as Minimum: "minimum", ["min"], Binary, AlwaysDouble, false,
                 BinaryFn(minimum), minimum, Elementwise(scalar32::minimum), 18, "select(min(a, b), nan_f32(), is_nan_f32(a) || is_nan_f32(b))", cases[
