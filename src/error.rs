@@ -85,6 +85,72 @@ impl CompileError {
     pub fn message(&self) -> &str {
         &self.message
     }
+
+    /// Render this error against the `src` it was produced from: the message, the offending
+    /// source line, and a caret underline for [`span`](Self::span).
+    ///
+    /// Falls back to the bare message when the error has no span, or the span does not fit
+    /// `src` (wrong source, or not on a `char` boundary). Only the line holding the start of
+    /// the span is shown; the underline is clipped to that line.
+    ///
+    /// ```
+    /// use rastermath::Program;
+    ///
+    /// let src = "(b2 - b1) / (b2 + foo)";
+    /// let err = Program::compile(src).unwrap_err();
+    /// assert_eq!(
+    ///     err.display_in(src).to_string(),
+    ///     "error: unknown identifier 'foo'\n \
+    ///      --> 1:19\n  \
+    ///      |\n\
+    ///      1 | (b2 - b1) / (b2 + foo)\n  \
+    ///      |                   ^^^\n",
+    /// );
+    /// ```
+    pub fn display_in<'a>(&'a self, src: &'a str) -> impl fmt::Display + 'a {
+        DisplayIn { err: self, src }
+    }
+}
+
+struct DisplayIn<'a> {
+    err: &'a CompileError,
+    src: &'a str,
+}
+
+impl fmt::Display for DisplayIn<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (err, src) = (self.err, self.src);
+        writeln!(f, "error: {}", err.message)?;
+        let Some(span) = &err.span else { return Ok(()) };
+        if span.start > span.end
+            || span.end > src.len()
+            || !src.is_char_boundary(span.start)
+            || !src.is_char_boundary(span.end)
+        {
+            return Ok(());
+        }
+        let line_start = src[..span.start].rfind('\n').map_or(0, |i| i + 1);
+        let line_end = src[span.start..]
+            .find('\n')
+            .map_or(src.len(), |i| span.start + i);
+        let line = src[line_start..line_end].trim_end_matches('\r');
+        let line_no = src[..line_start].matches('\n').count() + 1;
+        let col = src[line_start..span.start].chars().count();
+        let end = span.end.min(line_start + line.len()).max(span.start);
+        let width = src[span.start..end].chars().count().max(1);
+        let gutter = line_no.to_string();
+        let pad = " ".repeat(gutter.len());
+        // Keep tabs in the caret padding so the caret lines up under a tab-indented line.
+        let lead: String = line
+            .chars()
+            .take(col)
+            .map(|c| if c == '\t' { '\t' } else { ' ' })
+            .collect();
+        writeln!(f, "{pad}--> {line_no}:{}", col + 1)?;
+        writeln!(f, "{pad} |")?;
+        writeln!(f, "{gutter} | {line}")?;
+        writeln!(f, "{pad} | {lead}{}", "^".repeat(width))
+    }
 }
 
 impl fmt::Display for CompileError {
@@ -110,6 +176,10 @@ pub enum CompileErrorKind {
     UnknownIdentifier,
     /// A function the dialect does not provide.
     UnknownFunction,
+    /// A band alias passed to [`Program::compile_named`](crate::Program::compile_named) is
+    /// empty, not an identifier, duplicated, or collides with a band (`b1`), constant (`nan`)
+    /// or function name.
+    InvalidBandName,
     /// A known function called with the wrong number of arguments. For variadic functions
     /// `expected` is the bound that was crossed.
     Arity {
@@ -243,6 +313,9 @@ pub enum EvalError {
         /// Samples supplied.
         got: usize,
     },
+    /// A band the program reads got no plane from the resolver given to
+    /// [`Program::eval_plane_from`](crate::Program::eval_plane_from).
+    MissingBand(Band),
     /// A dimension product overflows `usize`.
     DimensionOverflow,
 }
@@ -264,6 +337,7 @@ impl fmt::Display for EvalError {
             Self::BufferLen { role, needed, got } => {
                 write!(f, "{role} holds {got} samples, needs {needed}")
             }
+            Self::MissingBand(band) => write!(f, "no plane supplied for band {band}"),
             Self::DimensionOverflow => f.write_str("plane dimensions overflow usize"),
         }
     }

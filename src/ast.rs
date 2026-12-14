@@ -88,6 +88,17 @@ impl ExprDialect {
         }
     }
 
+    /// Whether `lower` (already ASCII-lowercased) names a function of this dialect.
+    ///
+    /// A known function called with the wrong arity reports `Arity`, never `UnknownFunction`,
+    /// so a single zero-argument probe tells known from unknown.
+    pub(crate) fn is_function_name(self, lower: &str) -> bool {
+        !matches!(
+            self.resolve_call(lower, 0),
+            Err(ref e) if matches!(e.kind(), CompileErrorKind::UnknownFunction)
+        )
+    }
+
     /// Resolve a function call `name` (ASCII case-insensitively) and `arity` for this dialect.
     pub(crate) fn resolve_call(
         self,
