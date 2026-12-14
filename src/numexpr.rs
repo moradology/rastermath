@@ -243,8 +243,16 @@ impl Node {
                     // Integer zero division is zero even inside larger expressions.
                     ArithOp::FloorDiv { integer: true } if a == 0.0 || b == 0.0 => 0.0,
                     ArithOp::Mod { integer: true } if b == 0.0 => 0.0,
-                    // numexpr's float opcode floors the rounded quotient (unlike NumPy).
-                    ArithOp::FloorDiv { .. } => (a / b).floor(),
+                    ArithOp::FloorDiv { .. } => {
+                        let q = a / b;
+                        // Floor the rounded quotient as in numexpr, except when a
+                        // strictly negative quotient underflows to signed zero.
+                        if q == 0.0 && q.is_sign_negative() && a != 0.0 && b.is_finite() {
+                            -1.0
+                        } else {
+                            q.floor()
+                        }
+                    }
                     // numexpr's modulo takes the sign of the divisor: (-2) % 3 is 1.
                     ArithOp::Mod { integer } => {
                         let r = a % b;
