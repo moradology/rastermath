@@ -36,36 +36,6 @@ pub(super) fn mod_pow2_finish(a: Scalar, c: Scalar, q: Scalar) -> Scalar {
 }
 
 #[inline(always)]
-pub(super) fn eval_pow(a: Scalar, b: Scalar) -> Scalar {
-    if a.is_nan() || b.is_nan() {
-        return Scalar::NAN;
-    }
-    if b == 0.0 {
-        return 1.0;
-    }
-    if a == 0.0 && b < 0.0 {
-        return Scalar::NAN;
-    }
-    // Invert first so a representable negative power survives intermediate squaring.
-    if b.trunc() == b && b.abs() <= 16.0 {
-        let mut n = b.abs() as u32;
-        let mut base = if b < 0.0 { a.recip() } else { a };
-        let mut acc = 1.0 as Scalar;
-        while n > 0 {
-            if (n & 1) != 0 {
-                acc *= base;
-            }
-            n >>= 1;
-            if n > 0 {
-                base *= base;
-            }
-        }
-        return acc;
-    }
-    a.powf(b)
-}
-
-#[inline(always)]
 pub(super) fn eval_bit_binary(
     a: Scalar,
     b: Scalar,

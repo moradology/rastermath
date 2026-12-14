@@ -218,6 +218,14 @@ mod scalar32 {
     };
     type Scalar = f32;
     #[inline(always)]
+    pub(super) fn eval_pow(a: f32, b: f32) -> f32 {
+        if b.abs() <= 16.0 && b.trunc() == b {
+            super::small_pow(a, b as i32)
+        } else {
+            a.powf(b)
+        }
+    }
+    #[inline(always)]
     pub(super) fn eval_arctan2_scalar(a: f32, b: f32) -> f32 {
         if a.is_nan() || b.is_nan() {
             f32::NAN
@@ -235,6 +243,9 @@ mod scalar32 {
 mod scalar64 {
     use super::{CmpOp, DIV_EPSILON, MAX_EXPR_BANDS, MAX_VM_STACK, Op};
     type Scalar = f64;
+    fn eval_pow(a: f64, b: f64) -> f64 {
+        a.powf(b)
+    }
     fn db_from_power(x: f64) -> f64 {
         if x > 0.0 { 10.0 * x.log10() } else { f64::NAN }
     }
@@ -357,6 +368,44 @@ fn eval_db_row_wasm(s: &mut [f32]) {
     }
 }
 
+/// Shared by logarithms and pow. Keep the division and base conversion wide
+/// so that rounding errors near one are not amplified by subsequent products.
+#[cfg(all(
+    target_arch = "wasm32",
+    target_feature = "simd128",
+    not(feature = "force-scalar")
+))]
+#[inline]
+fn log2_pair<const FOR_POW: bool>(
+    m: core::arch::wasm32::v128,
+    exp: core::arch::wasm32::v128,
+) -> core::arch::wasm32::v128 {
+    use core::arch::wasm32::*;
+    let m = f64x2_promote_low_f32x4(m);
+    let one = f64x2_splat(1.0);
+    let u = f64x2_div(f64x2_sub(m, one), f64x2_add(m, one));
+    let u2 = f64x2_mul(u, u);
+    // log(m) = 2 atanh(u). For |u| <= 0.172 the relative tail after u^9
+    // is below 2.2e-9. Pow multiplies by an exponent before rounding, so
+    // retain two more terms there (relative tail below 1.5e-12).
+    let mut p = f64x2_splat(1.0 / 9.0);
+    if FOR_POW {
+        let tail = f64x2_add(
+            f64x2_mul(f64x2_splat(1.0 / 13.0), u2),
+            f64x2_splat(1.0 / 11.0),
+        );
+        p = f64x2_add(f64x2_mul(tail, u2), p);
+    }
+    for d in [7.0, 5.0, 3.0, 1.0] {
+        p = f64x2_add(f64x2_mul(p, u2), f64x2_splat(1.0 / d));
+    }
+    let log_m = f64x2_mul(
+        f64x2_splat(2.0 * core::f64::consts::LOG2_E),
+        f64x2_mul(u, p),
+    );
+    f64x2_add(f64x2_promote_low_f32x4(exp), log_m)
+}
+
 /// 4-wide `wasm32` `simd128` vectorized `scale * log2(x)` (`scale = 1.0`, `LN_2`, or `LOG10_2`).
 /// Uses range reduction to `m ∈ [sqrt(0.5), sqrt(2))` and the odd-series `2*u*(1 + u^2/3 + ...)`
 /// in `u = (m - 1) / (m + 1)` (max error <= 2 ULP across all normal and subnormal positive `f32`).
@@ -366,10 +415,9 @@ fn eval_db_row_wasm(s: &mut [f32]) {
     not(feature = "force-scalar")
 ))]
 #[inline]
-fn eval_log_row_wasm(s: &mut [f32], scale: f32) {
+fn eval_log_row_wasm(s: &mut [f32], scale: f64) {
     use core::arch::wasm32::*;
     let v_zero = f32x4_splat(0.0);
-    let v_one = f32x4_splat(1.0);
     let v_inf = f32x4_splat(f32::INFINITY);
     let v_nan = f32x4_splat(f32::NAN);
     let v_min_norm = f32x4_splat(f32::MIN_POSITIVE);
@@ -380,13 +428,9 @@ fn eval_log_row_wasm(s: &mut [f32], scale: f32) {
     let v_sqrt_half = i32x4_splat(0x3F35_04F3);
     let v_mant_mask = i32x4_splat(0x007F_FFFF);
     let v_bias = i32x4_splat(127);
-    let v_two_log2_e = f32x4_splat(2.0 * core::f32::consts::LOG2_E);
-    let c3 = f32x4_splat(1.0 / 3.0);
-    let c5 = f32x4_splat(1.0 / 5.0);
-    let c7 = f32x4_splat(1.0 / 7.0);
-    let c9 = f32x4_splat(1.0 / 9.0);
-    let v_scale = f32x4_splat(scale);
-
+    let v_scale = f64x2_splat(scale);
+    let scaled = |m, exp| f32x4_demote_f64x2_zero(f64x2_mul(v_scale, log2_pair::<false>(m, exp)));
+    let high = |v| i32x4_shuffle::<2, 3, 2, 3>(v, v);
     let len = s.len();
     let ptr = s.as_mut_ptr();
     let mut i = 0usize;
@@ -409,14 +453,7 @@ fn eval_log_row_wasm(s: &mut [f32], scale: f32) {
                 sub_adj,
             );
             let m = i32x4_add(v128_and(adj, v_mant_mask), v_sqrt_half);
-            let u = f32x4_div(f32x4_sub(m, v_one), f32x4_add(m, v_one));
-            let u2 = f32x4_mul(u, u);
-            let p = f32x4_add(f32x4_mul(c9, u2), c7);
-            let p = f32x4_add(f32x4_mul(p, u2), c5);
-            let p = f32x4_add(f32x4_mul(p, u2), c3);
-            let p = f32x4_add(f32x4_mul(p, u2), v_one);
-            let log2_m = f32x4_mul(f32x4_mul(v_two_log2_e, u), p);
-            let val = f32x4_mul(v_scale, f32x4_add(exp, log2_m));
+            let val = i32x4_shuffle::<0, 1, 4, 5>(scaled(m, exp), scaled(high(m), high(exp)));
             let res = v128_bitselect(v_inf, val, is_inf);
             let res = v128_bitselect(res, v_nan, is_pos);
             v128_store(ptr.add(i) as *mut v128, res);
@@ -425,13 +462,17 @@ fn eval_log_row_wasm(s: &mut [f32], scale: f32) {
     }
     while i < len {
         let x = s[i];
-        s[i] = if x > 0.0 { x.log2() * scale } else { f32::NAN };
+        s[i] = if x > 0.0 {
+            (f64::from(x).log2() * scale) as f32
+        } else {
+            f32::NAN
+        };
         i += 1;
     }
 }
 
 /// 4-wide `wasm32` `simd128` vectorized `exp(x)` via Cody-Waite range reduction `x = k*ln(2) + r`
-/// (`|r| <= ln(2)/2`) and degree-6 Taylor polynomial (<= 2 ULP across normal `f32` outputs).
+/// (`|r| <= ln(2)/2`) and degree-7 Taylor polynomial (<= 2 ULP across normal `f32` outputs).
 #[cfg(all(
     target_arch = "wasm32",
     target_feature = "simd128",
@@ -450,6 +491,7 @@ fn eval_exp_row_wasm(s: &mut [f32]) {
     let c3 = f32x4_splat(1.0 / 6.0);
     let c4 = f32x4_splat(1.0 / 24.0);
     let c5 = f32x4_splat(1.0 / 120.0);
+    let c7 = f32x4_splat(1.0 / 5040.0);
     let c6 = f32x4_splat(1.0 / 720.0);
 
     let mut chunks = s.chunks_exact_mut(4);
@@ -475,7 +517,8 @@ fn eval_exp_row_wasm(s: &mut [f32]) {
                 f32x4_sub(x, f32x4_mul(kf, v_ln2_hi)),
                 f32x4_mul(kf, v_ln2_lo),
             );
-            let p = f32x4_add(f32x4_mul(c6, r), c5);
+            let p = f32x4_add(f32x4_mul(c7, r), c6);
+            let p = f32x4_add(f32x4_mul(p, r), c5);
             let p = f32x4_add(f32x4_mul(p, r), c4);
             let p = f32x4_add(f32x4_mul(p, r), c3);
             let p = f32x4_add(f32x4_mul(p, r), c2);
@@ -491,6 +534,11 @@ fn eval_exp_row_wasm(s: &mut [f32]) {
         *v = v.exp();
     }
 }
+
+// Cephes sinf on [-pi/4, pi/4], shared by sin, cos and both tan paths.
+const SIN_C3: f32 = -1.666_665_5e-1;
+const SIN_C5: f32 = 8.332_161e-3;
+const SIN_C7: f32 = -1.951_529_6e-4;
 
 /// 4-wide `wasm32` `simd128` vectorized `sin(x)` / `cos(x)` via Cody-Waite `pi/2` range reduction
 /// and minimax polynomials on `[-pi/4, pi/4]` (max error <= 2 ULP for `|x| <= 6400`; scalar
@@ -516,10 +564,9 @@ fn eval_sin_cos_row_wasm(s: &mut [f32], is_cos: bool) {
     let v_sign_bit = i32x4_splat(i32::MIN);
     let v_i1 = i32x4_splat(1);
     let v_i0 = i32x4_splat(0);
-    // Cephes sinf coefficients keep the degree-7 approximation accurate out to pi/4.
-    let s3 = f32x4_splat(-1.666_665_5e-1_f32);
-    let s5 = f32x4_splat(8.332_161e-3_f32);
-    let s7 = f32x4_splat(-1.951_529_6e-4_f32);
+    let s3 = f32x4_splat(SIN_C3);
+    let s5 = f32x4_splat(SIN_C5);
+    let s7 = f32x4_splat(SIN_C7);
     let c2 = f32x4_splat(-0.5_f32);
     let c4 = f32x4_splat(4.166_664_6e-2_f32);
     let c6 = f32x4_splat(-1.388_731_6e-3_f32);
@@ -663,6 +710,32 @@ fn eval_atan2_row_wasm(lhs: &mut [f32], rhs: &[f32]) {
     }
 }
 
+/// A binary32 square is rounded just once. For larger powers accumulate in
+/// binary64 and take the reciprocal before narrowing, preserving subnormals
+/// even when the positive power would overflow binary32.
+#[inline(always)]
+fn small_pow(x: f32, n: i32) -> f32 {
+    if n == 0 {
+        return 1.0;
+    }
+    if x.is_nan() {
+        return f32::NAN;
+    }
+    if n == 2 {
+        return x * x;
+    }
+    f64::from(x).powi(n) as f32
+}
+
+#[inline]
+fn pow_row_integer(row: &mut [f32], n: i32) {
+    match n {
+        0 => row.fill(1.0),
+        2 => row.iter_mut().for_each(|x| *x = small_pow(*x, 2)),
+        _ => row.iter_mut().for_each(|x| *x = small_pow(*x, n)),
+    }
+}
+
 /// Match scalar squaring for small integer powers. Other powers can use
 /// `exp2(b * log2(a))` for positive normal bases and finite exponents.
 #[cfg(all(
@@ -680,46 +753,11 @@ fn eval_pow_row_wasm(lhs: &mut [f32], rhs: &[f32]) {
     let v_sqrt_half = i32x4_splat(0x3F35_04F3);
     let v_mant_mask = i32x4_splat(0x007F_FFFF);
     let v_bias = i32x4_splat(127);
-    let integer_pow = |mut base, exponent: f32| {
-        // Mirror eval_pow's operation order and canonical NaN results,
-        // including NaN ** 0 and either signed zero to a negative power.
-        let mut invalid = f32x4_ne(base, base);
-        if exponent < 0.0 {
-            invalid = v128_or(invalid, f32x4_eq(base, f32x4_splat(0.0)));
-            base = f32x4_div(v_one, base);
-        }
-        let mut n = exponent.abs() as u32;
-        let mut acc = v_one;
-        while n > 0 {
-            if n & 1 != 0 {
-                acc = f32x4_mul(acc, base);
-            }
-            n >>= 1;
-            if n > 0 {
-                base = f32x4_mul(base, base);
-            }
-        }
-        v128_bitselect(f32x4_splat(f32::NAN), acc, invalid)
-    };
     // Reduce two lanes at a time. Rounding either log2(a) or its product
     // with b to f32 can lose many ULPs in the result. Narrow only after
     // removing the integer exponent, when the remainder is in [-0.5, 0.5].
     let reduce = |m, exp, b| {
-        let m = f64x2_promote_low_f32x4(m);
-        let one = f64x2_splat(1.0);
-        let u = f64x2_div(f64x2_sub(m, one), f64x2_add(m, one));
-        let u2 = f64x2_mul(u, u);
-        // log(m) = 2 atanh(u). With |u| <= 0.172, the omitted terms
-        // after u^13 contribute less than 1.5e-12 relative error.
-        let mut p = f64x2_splat(1.0 / 13.0);
-        for d in [11.0, 9.0, 7.0, 5.0, 3.0, 1.0] {
-            p = f64x2_add(f64x2_mul(p, u2), f64x2_splat(1.0 / d));
-        }
-        let log_m = f64x2_mul(
-            f64x2_splat(2.0 * core::f64::consts::LOG2_E),
-            f64x2_mul(u, p),
-        );
-        let log_a = f64x2_add(f64x2_promote_low_f32x4(exp), log_m);
+        let log_a = log2_pair::<true>(m, exp);
         let t = f64x2_mul(f64x2_promote_low_f32x4(b), log_a);
         let k = f64x2_nearest(t);
         (k, f64x2_sub(t, k))
@@ -753,7 +791,7 @@ fn eval_pow_row_wasm(lhs: &mut [f32], rhs: &[f32]) {
                 f32x4_le(f32x4_abs(b), f32x4_splat(16.0)),
             );
             if v128_any_true(small_integer) && i32x4_all_true(f32x4_eq(b, f32x4_splat(rc[0]))) {
-                v128_store(lc.as_mut_ptr() as *mut v128, integer_pow(a, rc[0]));
+                pow_row_integer(lc, rc[0] as i32);
                 continue;
             }
             // Mixed small integers must also bypass the approximation.
@@ -847,11 +885,11 @@ fn fast_exp_f32(x: f32) -> f32 {
 /// NaN, `±Inf`, and `|x| >= 2^23` (already integral) pass through unchanged.
 #[inline(always)]
 pub(crate) fn floor_f32(x: f32) -> f32 {
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(not(all(target_arch = "x86_64", not(target_feature = "sse4.1"))))]
     {
         x.floor()
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "sse4.1")))]
     {
         let t = x as i32 as f32;
         let r = (t - f32::from(u8::from(x < t))).copysign(x);
@@ -889,7 +927,7 @@ pub(crate) fn fast_tan_f32(x: f32) -> f32 {
     }
     let r2 = r * r;
 
-    let sp = (-1.951_529_6e-4_f32 * r2 + 8.332_161e-3_f32) * r2 - 1.666_665_5e-1_f32;
+    let sp = (SIN_C7 * r2 + SIN_C5) * r2 + SIN_C3;
     let sin_r = r + r * (r2 * sp);
 
     let cp =
@@ -1086,9 +1124,9 @@ fn eval_tan_row_wasm(s: &mut [f32]) {
     let v_one = f32x4_splat(1.0);
     let v_i1 = i32x4_splat(1);
     let v_i0 = i32x4_splat(0);
-    let s3 = f32x4_splat(-1.666_665_5e-1_f32);
-    let s5 = f32x4_splat(8.332_161e-3_f32);
-    let s7 = f32x4_splat(-1.951_529_6e-4_f32);
+    let s3 = f32x4_splat(SIN_C3);
+    let s5 = f32x4_splat(SIN_C5);
+    let s7 = f32x4_splat(SIN_C7);
     let c2 = f32x4_splat(-0.5_f32);
     let c4 = f32x4_splat(4.166_664_6e-2_f32);
     let c6 = f32x4_splat(-1.388_731_6e-3_f32);
@@ -1564,7 +1602,7 @@ fn eval_log2_row_wasm(s: &mut [f32]) {
 ))]
 #[inline(always)]
 fn eval_ln_row_wasm(s: &mut [f32]) {
-    eval_log_row_wasm(s, core::f32::consts::LN_2);
+    eval_log_row_wasm(s, core::f64::consts::LN_2);
 }
 
 #[cfg(all(
@@ -1574,7 +1612,7 @@ fn eval_ln_row_wasm(s: &mut [f32]) {
 ))]
 #[inline(always)]
 fn eval_log10_row_wasm(s: &mut [f32]) {
-    eval_log_row_wasm(s, core::f32::consts::LOG10_2);
+    eval_log_row_wasm(s, core::f64::consts::LOG10_2);
 }
 
 #[cfg(all(
@@ -2249,11 +2287,14 @@ impl<const N: usize> RowScratch<N> {
 }
 
 /// Whether `op` maps every `NaN` input to a `NaN` output.
-fn op_nan_strict(op: &Op) -> bool {
-    !matches!(
-        op,
-        Op::Where | Op::IsNan | Op::IsFinite | Op::IsInf | Op::In(_)
-    )
+fn ops_nan_strict(ops: &[Op]) -> bool {
+    ops.iter().enumerate().all(|(i, op)| match op {
+        Op::Where | Op::IsNan | Op::IsFinite | Op::IsInf | Op::In(_) => false,
+        // A dynamic exponent can be zero even when its base is nodata.
+        Op::Pow => matches!(&ops[..i],
+            [.., Op::PushConst(c)] | [.., Op::PushConst(c), Op::Neg] if *c != 0.0),
+        _ => true,
+    })
 }
 
 impl Program {
@@ -2388,7 +2429,8 @@ impl Program {
 
     /// Whether any `NaN` input pixel gives a `NaN` output pixel.
     ///
-    /// False when the program can see past nodata: through `where`, `in`, `isnan`, `isfinite`,
+    /// Conservatively false for powers without a known nonzero literal exponent
+    /// (`NaN ** 0` is one), and for `where`, `in`, `isnan`, `isfinite`,
     /// `isinf`, or a NaN-ignoring window (`focal_max`, `focal_min`, `focal_mean`,
     /// `focal_std`), or when a declared band is never loaded. A program with no bands
     /// (a constant) is vacuously NaN-strict. Callers may pre-mask nodata only for NaN-strict
@@ -2403,6 +2445,9 @@ impl Program {
     /// assert!(Program::compile("grad(b1)").unwrap().nan_strict());
     /// ```
     pub fn nan_strict(&self) -> bool {
+        if self.bands().is_empty() {
+            return true;
+        }
         // A declared band the bytecode never loads cannot propagate its NaN.
         // Sized by `bands()` (not a fixed-width bitmask); slots are range-checked by
         // `validate_ops`.
@@ -2427,12 +2472,11 @@ impl Program {
             return false;
         }
         match self {
-            Self::Pointwise(p) => p.ops.iter().all(op_nan_strict),
+            Self::Pointwise(p) => ops_nan_strict(&p.ops),
             Self::Spatial(s) => {
-                s.ops.iter().all(op_nan_strict)
+                ops_nan_strict(&s.ops)
                     && s.stages.iter().all(|st| {
-                        matches!(st.op, SpatialOp::Gradient(_))
-                            && st.input_ops.iter().all(op_nan_strict)
+                        matches!(st.op, SpatialOp::Gradient(_)) && ops_nan_strict(&st.input_ops)
                     })
             }
         }
@@ -3757,41 +3801,20 @@ fn eval_ops_row_with_slice<const N: usize>(
             pc += 2;
             continue;
         }
-        // Peephole 4: PushConst(c), Pow with small integral c -> square-and-multiply in the exact
-        // order of scalar `eval_pow` (bit-identical), without filling a constant row.
+        // Negative literals are lowered as PushConst, Neg. Consume either
+        // spelling without filling a constant row or changing wire bytecode.
         if let Op::PushConst(c) = op
-            && pc + 1 < len
             && sp > 0
-            && matches!(ops[pc + 1], Op::Pow)
-            && c.trunc() == c
-            && c.abs() <= 16.0
-        {
-            let lhs = &mut stack[sp - 1];
-            {
-                let neg = c < 0.0;
-                let n0 = c.abs() as u32; // 0 -> acc stays 1.0 (NaN still maps to NaN)
-                for v in lhs.iter_mut() {
-                    let a = *v;
-                    *v = if a.is_nan() || (neg && a == 0.0) {
-                        f32::NAN
-                    } else {
-                        let mut n = n0;
-                        let mut base = if neg { a.recip() } else { a };
-                        let mut acc = 1.0_f32;
-                        while n > 0 {
-                            if (n & 1) != 0 {
-                                acc *= base;
-                            }
-                            n >>= 1;
-                            if n > 0 {
-                                base *= base;
-                            }
-                        }
-                        acc
-                    };
-                }
+            && let Some((power, consumed)) = match ops[pc + 1..] {
+                [Op::Pow, ..] => Some((c, 2)),
+                [Op::Neg, Op::Pow, ..] => Some((-c, 3)),
+                _ => None,
             }
-            pc += 2;
+            && power.abs() <= 16.0
+            && power.trunc() == power
+        {
+            pow_row_integer(&mut stack[sp - 1], power as i32);
+            pc += consumed;
             continue;
         }
         pc += 1;

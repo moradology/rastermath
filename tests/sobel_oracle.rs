@@ -46,3 +46,32 @@ fn sobel_preserves_small_taps_across_cancelling_rows_and_columns() {
     }
     assert_eq!(errors, [0; 3], "{cases} windows, first failure {first:?}");
 }
+
+#[test]
+fn magnitude_across_binary32_range() {
+    let p = Program::compile("grad(b1)").unwrap();
+    // With only E and S populated the exact derivatives are E/4 and S/4.
+    let values = [
+        0.0,
+        f32::from_bits(1),
+        f32::from_bits(4),
+        f32::MIN_POSITIVE,
+        1e-30,
+        -3.0,
+        4.0,
+        1e30,
+        f32::MAX,
+        f32::MIN,
+    ];
+    for e in values {
+        for s in values {
+            let mut patch = [0.0; 9];
+            patch[5] = e;
+            patch[7] = s;
+            let mut out = [0.0];
+            p.eval_plane(&[&patch], 3, 3, &mut out).unwrap();
+            let want = (f64::from(e).hypot(f64::from(s)) / 4.0) as f32;
+            assert_eq!(out[0].to_bits(), want.to_bits(), "E={e}, S={s}");
+        }
+    }
+}

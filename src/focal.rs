@@ -917,6 +917,8 @@ fn sobel_grad_2d(src: &[f32], out_w: usize, out_h: usize, g: Gradient, out: &mut
                     if gx.is_nan() || gy.is_nan() {
                         f32::NAN
                     } else {
+                        // Finite Sobel components are multiples of 2^-152
+                        // bounded by f32::MAX. Their squares fit in f64.
                         (gx * gx + gy * gy).sqrt() as f32
                     }
                 }
