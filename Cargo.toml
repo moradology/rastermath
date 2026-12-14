@@ -48,3 +48,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(docsrs)"] }
 undocumented_unsafe_blocks = "deny"
 # Index-based tight loops are intentional in SIMD/stack kernels.
 needless_range_loop = "allow"
+
+[[bench]]
+name = "ndvi"
+harness = false

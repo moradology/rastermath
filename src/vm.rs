@@ -207,6 +207,8 @@ macro_rules! dispatch_vm_scalar {
     };
 }
 
+mod fused;
+
 // Keep scalar raster expressions on the same opcodes and nodata rules at both precisions.
 mod scalar32 {
     use super::{
@@ -2278,6 +2280,7 @@ impl FromStr for PointwiseProgram {
 /// bytecode, [`PointwiseProgram::from_ops`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct PointwiseProgram {
+    plan: Option<fused::Plan>,
     ops: Vec<Op>,
     bands: Vec<Band>,
     depth: u8,
@@ -2787,7 +2790,12 @@ impl PointwiseProgram {
             )));
         }
         let depth = validate_ops(&ops, bands.len(), 0)?;
-        Ok(Self { ops, bands, depth })
+        Ok(Self {
+            plan: fused::Plan::recognize(&ops),
+            ops,
+            bands,
+            depth,
+        })
     }
 
     /// The bytecode.
@@ -2908,6 +2916,17 @@ impl PointwiseProgram {
         scratch: &mut RowScratch<N>,
         out: &mut [f32; N],
     ) {
+        if let Some(plan) = self.plan {
+            let mut bands: [&[f32]; MAX_EXPR_BANDS] = [&[]; MAX_EXPR_BANDS];
+            let bands = &mut bands[..self.bands.len()];
+            for (slot, b) in bands.iter_mut().enumerate() {
+                let Some(row) = row_source_band(&src, slot as u8) else {
+                    unreachable!("validated row slot")
+                };
+                *b = row;
+            }
+            return plan.run(&self.ops, bands, None, out);
+        }
         let needed = usize::from(self.depth).max(1);
         if scratch.0.len() < needed {
             scratch.0.resize(needed, [0.0f32; N]);
@@ -2923,9 +2942,9 @@ impl PointwiseProgram {
     /// Evaluate arbitrary-length planar slices in slot order without copying into `[f32; N]`
     /// buffers.
     ///
-    /// Each slice in `bands` must hold at least `out.len()` samples. Full 64-pixel chunks run
-    /// through the vectorized row interpreter directly into `out`; any remainder runs through
-    /// the scalar evaluator.
+    /// Each slice in `bands` must hold at least `out.len()` samples.
+    /// Arithmetic programs fuse loads and evaluation over small vectors. Other programs
+    /// use the 64-pixel row interpreter with a scalar remainder.
     ///
     /// ```
     /// use rastermath::{PointwiseProgram, RowScratch};
@@ -2944,23 +2963,12 @@ impl PointwiseProgram {
         scratch: &mut RowScratch<64>,
         out: &mut [f32],
     ) -> Result<(), EvalError> {
-        if bands.len() != self.bands.len() {
-            return Err(EvalError::BandCount {
-                expected: self.bands.len(),
-                got: bands.len(),
-            });
+        self.check_slices(bands, out.len())?;
+        if let Some(plan) = self.plan {
+            plan.run(&self.ops, bands, None, out);
+            return Ok(());
         }
         let len = out.len();
-        if let Some((slot, short)) = bands.iter().enumerate().find(|(_, b)| b.len() < len) {
-            return Err(EvalError::BufferLen {
-                role: BufferRole::Input {
-                    slot,
-                    band: Some(self.bands[slot]),
-                },
-                needed: len,
-                got: short.len(),
-            });
-        }
         if len == 0 {
             return Ok(());
         }
@@ -2988,6 +2996,59 @@ impl PointwiseProgram {
         for (i, dst) in out_tail.iter_mut().enumerate() {
             let x = tail_start + i;
             *dst = eval_ops_scalar(&self.ops, |slot| bands[usize::from(slot)][x], |_| f32::NAN);
+        }
+        Ok(())
+    }
+
+    fn check_slices(&self, bands: &[&[f32]], len: usize) -> Result<(), EvalError> {
+        if bands.len() != self.bands.len() {
+            return Err(EvalError::BandCount {
+                expected: self.bands.len(),
+                got: bands.len(),
+            });
+        }
+
+        if let Some((slot, short)) = bands.iter().enumerate().find(|(_, b)| b.len() < len) {
+            return Err(EvalError::BufferLen {
+                role: BufferRole::Input {
+                    slot,
+                    band: Some(self.bands[slot]),
+                },
+                needed: len,
+                got: short.len(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Evaluate slot-ordered slices with a shared pixel validity mask.
+    /// Zero bytes force NaN even for expressions that can recover from NaN.
+    /// Nonzero bytes retain ordinary [`Self::eval`] semantics, including infinities.
+    /// Each input and the mask must cover at least `out.len()` pixels.
+    pub fn eval_slices_masked(
+        &self,
+        bands: &[&[f32]],
+        valid: &[u8],
+        out: &mut [f32],
+    ) -> Result<(), EvalError> {
+        self.check_slices(bands, out.len())?;
+        if valid.len() < out.len() {
+            return Err(EvalError::BufferLen {
+                role: BufferRole::Mask,
+                needed: out.len(),
+                got: valid.len(),
+            });
+        }
+        if let Some(plan) = self.plan {
+            plan.run(&self.ops, bands, Some(valid), out);
+        } else {
+            for (i, x) in out.iter_mut().enumerate() {
+                *x = if valid[i] == 0 {
+                    f32::NAN
+                } else {
+                    eval_ops_scalar(&self.ops, |s| bands[s as usize][i], |_| f32::NAN)
+                };
+            }
         }
         Ok(())
     }
@@ -3101,6 +3162,9 @@ impl PointwiseProgram {
         row_stack: &mut Vec<[f32; 64]>,
         out: &mut [f32],
     ) {
+        if let Some(plan) = self.plan {
+            return plan.run(&self.ops, bands, None, &mut out[..out_w * out_h]);
+        }
         eval_ops_rect(
             &self.ops,
             self.depth,
@@ -3449,7 +3513,12 @@ fn compile_impl(
     }
     let depth = validate_ops(&ops, bands.len(), stages.len())?;
     if stages.is_empty() {
-        return Ok(Program::Pointwise(PointwiseProgram { ops, bands, depth }));
+        return Ok(Program::Pointwise(PointwiseProgram {
+            plan: fused::Plan::recognize(&ops),
+            ops,
+            bands,
+            depth,
+        }));
     }
     for i in 0..stages.len() {
         stages[i].input_depth = validate_ops(&stages[i].input_ops, bands.len(), i)?;
@@ -3983,12 +4052,7 @@ fn eval_ops_row_with_slice<const N: usize>(
                         let x = target[i];
                         let a = lo_v[i];
                         let b = hi_v[i];
-                        target[i] = if x.is_nan() || a.is_nan() || b.is_nan() {
-                            f32::NAN
-                        } else {
-                            let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
-                            x.clamp(lo, hi)
-                        };
+                        target[i] = scalar32::clip(x,a,b);
                     }
                     sp -= 2;
                 }

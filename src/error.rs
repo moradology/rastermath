@@ -260,6 +260,8 @@ impl fmt::Display for Limit {
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BufferRole {
+    /// Pixel validity mask.
+    Mask,
     /// An input band plane.
     Input {
         /// Zero-based slot index in the supplied input slice.
@@ -279,6 +281,7 @@ impl fmt::Display for BufferRole {
                 band: Some(band),
             } => write!(f, "input buffer for slot {slot} ({band})"),
             Self::Input { slot, band: None } => write!(f, "input buffer at slot {slot}"),
+            Self::Mask => f.write_str("validity mask"),
             Self::Output => f.write_str("output buffer"),
         }
     }
