@@ -10,6 +10,7 @@
 //! meets malformed bytecode.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::num::NonZeroU16;
 use std::ops::Range;
 use std::str::FromStr;
@@ -2202,7 +2203,46 @@ impl Program {
 
     /// Parse and compile a tile-dialect expression with exact limits.
     pub fn compile_with(src: &str, opts: &CompileOptions) -> Result<Self, CompileError> {
-        compile_impl(src, opts, true)
+        compile_impl(src, opts, true, &HashMap::new())
+    }
+
+    /// Compile an expression whose bands are written by name.
+    ///
+    /// Names bind **by declaration order**: `names[i]` is an alias for `b(i + 1)`, so
+    /// `["red", "nir"]` makes `red` mean `b1` and `nir` mean `b2`. Order matters; the
+    /// literal `bN` spelling still works alongside the names (`b2` is `nir` above).
+    ///
+    /// Aliases are resolved while lowering, so the result is identical (bytecode,
+    /// [`bands`](Self::bands), wire IR) to compiling the same expression written with `bN`.
+    /// Names are ASCII case-insensitive like `bN`, and the literal `bN` spelling stays valid
+    /// alongside them. Declared names that the expression never mentions are fine.
+    ///
+    /// Each name must be an identifier (`[A-Za-z_][A-Za-z0-9_]*`), unique, and not `nan`,
+    /// a function name, or band-shaped (`b` followed by digits); otherwise the error is
+    /// [`CompileErrorKind::InvalidBandName`] with no span (the name is not in `src`).
+    ///
+    /// ```
+    /// use rastermath::Program;
+    ///
+    /// let named = Program::compile_named("(nir - red) / (nir + red)", ["red", "nir"]).unwrap();
+    /// let plain = Program::compile("(b2 - b1) / (b2 + b1)").unwrap();
+    /// assert_eq!(named, plain);
+    /// ```
+    pub fn compile_named<S: AsRef<str>>(
+        src: &str,
+        names: impl IntoIterator<Item = S>,
+    ) -> Result<Self, CompileError> {
+        Self::compile_named_with(src, names, &CompileOptions::default())
+    }
+
+    /// [`compile_named`](Self::compile_named) with exact limits.
+    pub fn compile_named_with<S: AsRef<str>>(
+        src: &str,
+        names: impl IntoIterator<Item = S>,
+        opts: &CompileOptions,
+    ) -> Result<Self, CompileError> {
+        let aliases = validate_aliases(names.into_iter().map(|n| n.as_ref().to_owned()))?;
+        compile_impl(src, opts, true, &aliases)
     }
 
     /// Unique input bands in slot order: `LoadBand(i)` reads `bands()[i]`.
@@ -2376,6 +2416,57 @@ impl Program {
         }
     }
 
+    /// Evaluate over a padded `size` plane, asking `plane` for each band the program reads
+    /// (in [`bands`](Self::bands) order, once each), so callers need not build a slot-ordered
+    /// slice or pad it with unused bands. Returns the interior size written to `out`
+    /// (`size` shrunk by the halo on every side).
+    ///
+    /// A band `plane` returns `None` for is [`EvalError::MissingBand`]; every other size is
+    /// checked as in [`eval_plane_with_scratch`](Self::eval_plane_with_scratch).
+    ///
+    /// ```
+    /// use rastermath::{Band, PlaneScratch, PlaneSize, Program};
+    ///
+    /// let prog = Program::compile("b8 - b4").unwrap();
+    /// let (b4, b8) = ([1.0f32, 2.0], [4.0f32, 8.0]);
+    /// let mut out = [0.0f32; 2];
+    /// let size = prog
+    ///     .eval_plane_from(
+    ///         PlaneSize::new(2, 1),
+    ///         |b: Band| match b.number() {
+    ///             4 => Some(&b4[..]),
+    ///             8 => Some(&b8[..]),
+    ///             _ => None,
+    ///         },
+    ///         &mut PlaneScratch::default(),
+    ///         &mut out,
+    ///     )
+    ///     .unwrap();
+    /// assert_eq!(size, PlaneSize::new(2, 1));
+    /// assert_eq!(out, [3.0, 6.0]);
+    /// ```
+    pub fn eval_plane_from<'a>(
+        &self,
+        size: PlaneSize,
+        mut plane: impl FnMut(Band) -> Option<&'a [f32]>,
+        scratch: &mut PlaneScratch,
+        out: &mut [f32],
+    ) -> Result<PlaneSize, EvalError> {
+        let mut slot_planes: [&[f32]; MAX_EXPR_BANDS] = [&[]; MAX_EXPR_BANDS];
+        let bands = self.bands();
+        for (dst, &band) in slot_planes.iter_mut().zip(bands) {
+            *dst = plane(band).ok_or(EvalError::MissingBand(band))?;
+        }
+        self.eval_plane_with_scratch(
+            &slot_planes[..bands.len()],
+            size.width,
+            size.height,
+            scratch,
+            out,
+        )?;
+        self.output_size(size)
+    }
+
     /// Evaluate over padded `padded_w x padded_h` band planes indexed by **1-based band number**
     /// (`b1 -> bands_1based[0]`), remapping onto the stack without heap allocation.
     ///
@@ -2522,7 +2613,7 @@ impl PointwiseProgram {
 
     /// Parse and compile a point-wise tile-dialect expression with exact limits.
     pub fn compile_with(src: &str, opts: &CompileOptions) -> Result<Self, CompileError> {
-        match compile_impl(src, opts, false)? {
+        match compile_impl(src, opts, false, &HashMap::new())? {
             Program::Pointwise(p) => Ok(p),
             Program::Spatial(s) => Err(spatial_not_allowed(s.stages[0].op.name())),
         }
@@ -3117,11 +3208,58 @@ impl SpatialProgram {
     }
 }
 
+/// Lowercase and validate band aliases (see [`Program::compile_named`]).
+fn validate_aliases(
+    names: impl Iterator<Item = String>,
+) -> Result<HashMap<String, u16>, CompileError> {
+    let bad = |msg: String| CompileError::new(CompileErrorKind::InvalidBandName, msg);
+    let mut out: HashMap<String, u16> = HashMap::new();
+    for raw in names {
+        if out.len() >= usize::from(u16::MAX) {
+            return Err(bad(format!("more than {} band aliases", u16::MAX)));
+        }
+        let mut chars = raw.chars();
+        let ident = matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !ident {
+            return Err(bad(format!(
+                "invalid band alias {raw:?}: expected an identifier ([A-Za-z_][A-Za-z0-9_]*)"
+            )));
+        }
+        let lower = raw.to_ascii_lowercase();
+        if lower == "nan" {
+            return Err(bad(format!(
+                "band alias '{raw}' collides with the constant nan"
+            )));
+        }
+        if lower
+            .strip_prefix('b')
+            .is_some_and(|r| !r.is_empty() && r.bytes().all(|c| c.is_ascii_digit()))
+        {
+            return Err(bad(format!(
+                "band alias '{raw}' collides with the band syntax (b1, b2, ...)"
+            )));
+        }
+        if ExprDialect::TileF32.is_function_name(&lower) {
+            return Err(bad(format!(
+                "band alias '{raw}' collides with a function name"
+            )));
+        }
+        // Band numbers are 1-based; the length check above keeps `len + 1` within `u16`.
+        let band = out.len() as u16 + 1;
+        if out.insert(lower, band).is_some() {
+            return Err(bad(format!("duplicate band alias '{raw}'")));
+        }
+    }
+    Ok(out)
+}
+
 /// Parse, lower, check limits and validate once.
 fn compile_impl(
     src: &str,
     opts: &CompileOptions,
     allow_spatial: bool,
+    aliases: &HashMap<String, u16>,
 ) -> Result<Program, CompileError> {
     if src.len() > opts.max_source_bytes {
         return Err(CompileError::limit(
@@ -3137,6 +3275,7 @@ fn compile_impl(
         bands: Vec::new(),
         stages: Vec::new(),
         allow_spatial,
+        aliases,
     };
     c.lower(&ast)?;
     let VmCompiler {
@@ -3903,6 +4042,8 @@ struct VmCompiler<'s> {
     bands: Vec<Band>,
     stages: Vec<Stage>,
     allow_spatial: bool,
+    /// Lowercased band alias -> 1-based band number.
+    aliases: &'s HashMap<String, u16>,
 }
 
 impl VmCompiler<'_> {
@@ -3937,6 +4078,13 @@ impl VmCompiler<'_> {
                     CompileError::new(CompileErrorKind::UnknownIdentifier, msg)
                         .with_span(self.span(raw))
                 };
+                if let Some(&n) = self.aliases.get(&name) {
+                    let band = Band::new(n)
+                        .ok_or_else(|| unknown(format!("invalid band alias '{raw}'")))?;
+                    let slot = self.band_slot(band, raw)?;
+                    self.ops.push(Op::LoadBand(slot));
+                    return Ok(false);
+                }
                 let Some(rest) = name.strip_prefix('b') else {
                     return Err(unknown(format!("unknown identifier '{raw}'")));
                 };
