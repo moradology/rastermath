@@ -54,6 +54,10 @@ fn agrees(expr: &str, got: f64, want: f64) -> bool {
 
 #[test]
 fn numexpr_oracle_fixture_matches() {
+    // Bare WASM has no filesystem. Embed the checkout fixture for Node runs.
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    let fixture = include_str!("fixtures/numexpr_oracle.tsv");
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     let fixture = if let Some(path) = std::env::var_os("NUMEXPR_ORACLE_FIXTURE") {
         std::fs::read_to_string(&path).expect("read NUMEXPR_ORACLE_FIXTURE")
     } else {

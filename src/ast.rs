@@ -464,10 +464,8 @@ pub(crate) enum Token<'a> {
     Num {
         /// Parsed value.
         value: f64,
-        /// Whether the literal was written with `.` or an exponent.
-        is_float: bool,
-        /// The value as `u32` when written as a plain whole number that fits.
-        int_val: Option<u32>,
+        /// Original digits for direct conversion to the target precision.
+        raw: &'a str,
     },
     /// Identifier (band name, `nan`, or function name).
     Ident(&'a str),
@@ -606,10 +604,8 @@ pub(crate) enum Expr<'a> {
     Num {
         /// Parsed value.
         value: f64,
-        /// Whether the literal was written with `.` or an exponent.
-        is_float: bool,
-        /// The value as `u32` when written as a plain whole number that fits.
-        int_val: Option<u32>,
+        /// Original digits for direct conversion to the target precision.
+        raw: &'a str,
     },
     /// Identifier: a band (`b1`..), or `nan`.
     Ident(&'a str),
@@ -741,20 +737,10 @@ fn tokenize_one<'a>(s: &'a str, bytes: &[u8], i: &mut usize) -> Result<Token<'a>
                 CompileError::syntax(format!("invalid number '{tok_str}'"))
                     .with_span(Some(start..j))
             })?;
-            let is_float = tok_str.bytes().any(|b| matches!(b, b'.' | b'e' | b'E'));
-            let int_val = if !is_float
-                && !tok_str.is_empty()
-                && tok_str.bytes().all(|b| b.is_ascii_digit())
-            {
-                tok_str.parse::<u32>().ok()
-            } else {
-                None
-            };
             (
                 Token::Num {
                     value,
-                    is_float,
-                    int_val,
+                    raw: tok_str,
                 },
                 j - start,
             )
@@ -1029,21 +1015,10 @@ impl<'a> AstParser<'_, 'a> {
             .peek()
             .ok_or_else(|| self.error_here("unexpected end of expression".to_string()))?;
         match tok {
-            Token::Num {
-                value,
-                is_float,
-                int_val,
-            } => {
+            Token::Num { value, raw } => {
                 self.pos += 1;
                 let h = self.node(0)?;
-                Ok((
-                    Expr::Num {
-                        value,
-                        is_float,
-                        int_val,
-                    },
-                    h,
-                ))
+                Ok((Expr::Num { value, raw }, h))
             }
             Token::LParen => {
                 self.pos += 1;

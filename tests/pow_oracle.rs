@@ -286,3 +286,76 @@ fn powers_and_nodata() {
         assert!(!rastermath::Program::compile(expr).unwrap().nan_strict());
     }
 }
+
+#[test]
+fn power_identity_preserves_nodata() {
+    let p = PointwiseProgram::compile("1 / (b1 ** 1 - b1)").unwrap();
+    assert!(p.eval(&[6.0]).is_nan());
+    for neighbor in [6.0, 0.0, -1.0, f32::NAN, f32::INFINITY] {
+        let mut out = [0.0; 4];
+        p.eval_row(
+            &[[6.0, 6.0, 6.0, neighbor]],
+            &mut RowScratch::new(),
+            &mut out,
+        );
+        assert!(out[..3].iter().all(|x| x.is_nan()), "{neighbor}: {out:?}");
+    }
+}
+
+#[test]
+fn dynamic_pow_does_not_depend_on_neighboring_lanes() {
+    let p = PointwiseProgram::compile("b1 ** b2").unwrap();
+    let mut scratch = RowScratch::new();
+    let mut eval = |a, b| {
+        let mut out = [0.0_f32; 8];
+        p.eval_row(&[a, b], &mut scratch, &mut out);
+        out
+    };
+    // Include ordinary powers where the WASM polynomial and powf differ by one ULP,
+    // plus every reason for bypassing the polynomial, including exponent range.
+    let cases = [
+        (18.0, 26.5),
+        (6.0, 0.5),
+        (3.0, 1.5),
+        (1.0001, 100000.0),
+        (6.0, 1.0),
+        (7.0, -1.0),
+        (5.0, 2.0),
+        (f32::NAN, 0.0),
+        (-0.0, 3.0),
+        (0.0, -1.0),
+        (-3.0, 0.5),
+        (f32::from_bits(1), 0.5),
+        (f32::NAN, 0.5),
+        (f32::INFINITY, 1.5),
+        (2.0, f32::INFINITY),
+        (1.0, f32::NAN),
+        (2.0, 140.0),
+        (2.0, -149.0),
+    ];
+    for (x, y) in cases {
+        let expected = eval([x; 8], [y; 8])[0];
+        let oracle = f64::from(x).powf(f64::from(y)) as f32;
+        if oracle.is_nan() {
+            assert!(expected.is_nan());
+        } else if !oracle.is_normal() || (y.fract() == 0.0 && y.abs() <= 16.0) {
+            assert_eq!(expected.to_bits(), oracle.to_bits(), "{x} ** {y}");
+        } else {
+            assert!(expected.to_bits().abs_diff(oracle.to_bits()) <= 4);
+        }
+        for (u, v) in cases {
+            for lane in 0..8 {
+                let mut a = [u; 8];
+                let mut b = [v; 8];
+                a[lane] = x;
+                b[lane] = y;
+                let got = eval(a, b)[lane];
+                assert_eq!(
+                    got.to_bits(),
+                    expected.to_bits(),
+                    "lane {lane}: {x} ** {y} surrounded by {u} ** {v}"
+                );
+            }
+        }
+    }
+}

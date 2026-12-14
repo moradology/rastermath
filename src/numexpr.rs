@@ -7,6 +7,10 @@
 //! [`NumexprProgram::arithmetic_only`] says whether a program stays within plain arithmetic
 //! and the first math functions.
 //!
+//! Comparisons and membership (`in` and `~in`) retain exact `i64` literals and
+//! shift or bitwise results, including when compared to floating-point values.
+//! Arithmetic and the public output remain `f64`.
+//!
 //! Parsing shares the tile dialect's tokenizer and precedence grammar.
 //!
 //! ```
@@ -88,7 +92,7 @@ enum ShiftDir {
 #[derive(Debug, Clone)]
 enum Node {
     Num(f64),
-    /// Keep folded shifts exact when another bitwise operation consumes them.
+    /// Integer literals and folded shifts kept exact for comparison and bit operations.
     Int(i64),
     Band(usize),
     Neg(Box<Node>),
@@ -147,22 +151,47 @@ pub enum Kind {
     Double,
 }
 
-/// `x` as a whole number for numexpr's bit operations, which take no fractions.
-/// Exact integer range of IEEE-754 `f64` (`|x| <= 2^53`).
-fn whole(x: f64) -> Option<i64> {
-    (x.is_finite() && x.fract() == 0.0 && x.abs() <= 9_007_199_254_740_992.0).then_some(x as i64)
+/// Keep exact bits until an operation actually needs a float. Missing bands
+/// are still None, while a domain error is Some(Float(NaN)).
+#[derive(Clone, Copy)]
+enum Number {
+    Int(i64),
+    Float(f64),
 }
 
-/// Result of evaluating a node in the exact 64-bit integer domain, preserving all 64 bits
-/// across chained shift/bitwise operations without round-tripping through `f64`.
-#[derive(Clone, Copy)]
-enum EvalInt {
-    /// A band operand was absent or `NaN` (nodata propagation).
-    Missing,
-    /// Domain error (non-integral, out-of-range float, negative shift count, or `NaN`).
-    Invalid,
-    /// Exact 64-bit two's-complement integer value.
-    Int(i64),
+impl Number {
+    fn as_float(self) -> f64 {
+        match self {
+            Self::Int(v) => v as f64,
+            Self::Float(v) => v,
+        }
+    }
+
+    fn whole(self) -> Option<i64> {
+        match self {
+            Self::Int(v) => Some(v),
+            Self::Float(v) => {
+                (v.abs() <= MAX_EXACT_F64_INT as f64 && v.fract() == 0.0).then_some(v as i64)
+            }
+        }
+    }
+
+    fn compare(self, op: CmpOp, rhs: Self) -> bool {
+        // Every float at or beyond 2^53 is integral or infinite. A saturating
+        // cast to i128 preserves its order against *all* i64s, even at +2^63.
+        // For |float| < 2^53, even a rounded large integer is strictly
+        // outside that interval. NaNs and fractions keep IEEE comparisons.
+        match (self, rhs) {
+            (Self::Int(a), Self::Int(b)) => op.eval(a, b),
+            (Self::Int(a), Self::Float(b)) if b.abs() >= MAX_EXACT_F64_INT as f64 => {
+                op.eval(i128::from(a), b as i128)
+            }
+            (Self::Float(a), Self::Int(b)) if a.abs() >= MAX_EXACT_F64_INT as f64 => {
+                op.eval(a as i128, i128::from(b))
+            }
+            _ => op.eval(self.as_float(), rhs.as_float()),
+        }
+    }
 }
 
 impl Node {
@@ -200,110 +229,34 @@ impl Node {
                 }
             }
             Node::Call(f, a) => f(a.eval(bands)?),
-            Node::More(more) => return more.eval(bands),
+            Node::More(more) => more.eval(bands)?.as_float(),
         })
     }
 
-    fn eval_int(&self, bands: &[f64]) -> EvalInt {
-        match self {
-            Node::Int(v) => EvalInt::Int(*v),
-            Node::More(more) => more.eval_int(bands),
-            Node::Neg(a) => match a.eval_int(bands) {
-                EvalInt::Missing => EvalInt::Missing,
-                EvalInt::Invalid => EvalInt::Invalid,
-                EvalInt::Int(v) => v.checked_neg().map_or(EvalInt::Invalid, EvalInt::Int),
+    fn eval_number(&self, bands: &[f64]) -> Option<Number> {
+        Some(match self {
+            Node::Int(v) => Number::Int(*v),
+            Node::More(more) => return more.eval(bands),
+            // Preserve negative zero. The negation of i64::MIN is exactly
+            // representable in f64 but outside the signed integer range.
+            Node::Neg(a) => match a.eval_number(bands)? {
+                Number::Int(v) if v != 0 && v != i64::MIN => Number::Int(-v),
+                v => Number::Float(-v.as_float()),
             },
-            _ => match self.eval(bands) {
-                None => EvalInt::Missing,
-                Some(v) => whole(v).map_or(EvalInt::Invalid, EvalInt::Int),
-            },
-        }
+            _ => Number::Float(self.eval(bands)?),
+        })
     }
 }
 
 impl More {
-    /// Evaluate integer-producing `More` nodes directly in `i64` so chained shifts and bitwise
-    /// operations preserve bits above `2^53`.
-    fn eval_int(&self, bands: &[f64]) -> EvalInt {
-        match self {
-            More::Bits(op, a, b) => {
-                let a = a.eval_int(bands);
-                if matches!(a, EvalInt::Missing) {
-                    return EvalInt::Missing;
-                }
-                let b = b.eval_int(bands);
-                if matches!(b, EvalInt::Missing) {
-                    return EvalInt::Missing;
-                }
-                match (a, b) {
-                    (EvalInt::Int(a), EvalInt::Int(b)) => EvalInt::Int(match op {
-                        BitOp::And => a & b,
-                        BitOp::Or => a | b,
-                        BitOp::Xor => a ^ b,
-                    }),
-                    _ => EvalInt::Invalid,
-                }
-            }
-            More::Shift(dir, a, b) => {
-                let a = a.eval_int(bands);
-                if matches!(a, EvalInt::Missing) {
-                    return EvalInt::Missing;
-                }
-                let b = b.eval_int(bands);
-                if matches!(b, EvalInt::Missing) {
-                    return EvalInt::Missing;
-                }
-                match (a, b) {
-                    (EvalInt::Int(a), EvalInt::Int(b)) if b >= 0 => {
-                        if b >= 64 {
-                            EvalInt::Int(if matches!(dir, ShiftDir::Left) || a >= 0 {
-                                0
-                            } else {
-                                -1
-                            })
-                        } else {
-                            EvalInt::Int(match dir {
-                                ShiftDir::Left => a.wrapping_shl(b as u32),
-                                ShiftDir::Right => a.wrapping_shr(b as u32),
-                            })
-                        }
-                    }
-                    _ => EvalInt::Invalid,
-                }
-            }
-            More::BitNotInt(a) => match a.eval_int(bands) {
-                EvalInt::Missing => EvalInt::Missing,
-                EvalInt::Invalid => EvalInt::Invalid,
-                EvalInt::Int(v) => EvalInt::Int(!v),
-            },
-            More::Where(c, a, b) => {
-                let Some(c) = c.eval(bands) else {
-                    return EvalInt::Missing;
-                };
-                if c.is_nan() {
-                    EvalInt::Invalid
-                } else if c != 0.0 {
-                    a.eval_int(bands)
-                } else {
-                    b.eval_int(bands)
-                }
-            }
-            _ => match self.eval(bands) {
-                None => EvalInt::Missing,
-                Some(v) => whole(v).map_or(EvalInt::Invalid, EvalInt::Int),
-            },
-        }
-    }
-
-    /// [`Node::eval`] for what goes beyond arithmetic and the first functions: worked out
-    /// apart, and never folded into that loop.
+    /// Keep extended operations out of the plain arithmetic loop.
     #[inline(never)]
-    fn eval(&self, bands: &[f64]) -> Option<f64> {
-        Some(match self {
+    fn eval(&self, bands: &[f64]) -> Option<Number> {
+        let value = match self {
             More::Call2(f, a, b) => f(a.eval(bands)?, b.eval(bands)?),
             More::Cmp(op, a, b) => {
-                let (a, b) = (a.eval(bands)?, b.eval(bands)?);
-                f64::from(u8::from(op.eval(a, b)))
+                let (a, b) = (a.eval_number(bands)?, b.eval_number(bands)?);
+                f64::from(u8::from(a.compare(*op, b)))
             }
             More::Predicate(pred, a) => {
                 let v = a.eval(bands).unwrap_or(f64::NAN);
@@ -314,36 +267,56 @@ impl More {
                 };
                 f64::from(u8::from(holds))
             }
-            More::Bits(..) | More::Shift(..) | More::BitNotInt(..) => match self.eval_int(bands) {
-                EvalInt::Missing => return None,
-                EvalInt::Invalid => f64::NAN,
-                EvalInt::Int(v) => v as f64,
-            },
+            More::Bits(op, a, b) => {
+                if let (Some(a), Some(b)) =
+                    (a.eval_number(bands)?.whole(), b.eval_number(bands)?.whole())
+                {
+                    return Some(Number::Int(match op {
+                        BitOp::And => a & b,
+                        BitOp::Or => a | b,
+                        BitOp::Xor => a ^ b,
+                    }));
+                }
+                f64::NAN
+            }
+            More::Shift(dir, a, b) => {
+                if let (Some(a), Some(b)) =
+                    (a.eval_number(bands)?.whole(), b.eval_number(bands)?.whole())
+                    && b >= 0
+                {
+                    return Some(Number::Int(match dir {
+                        ShiftDir::Left if b >= 64 => 0,
+                        ShiftDir::Left => a.wrapping_shl(b as u32),
+                        ShiftDir::Right => a >> b.min(63),
+                    }));
+                }
+                f64::NAN
+            }
+            More::BitNotInt(a) => {
+                if let Some(v) = a.eval_number(bands)?.whole() {
+                    return Some(Number::Int(!v));
+                }
+                f64::NAN
+            }
             More::LogicalNot(a) => {
                 let v = a.eval(bands)?;
                 if v.is_nan() { v } else { 1.0 - v }
             }
-            More::Bit(x, k) => {
-                let x = x.eval_int(bands);
-                if matches!(x, EvalInt::Missing) {
-                    return None;
+            More::Bit(x, k) => match (x.eval_number(bands)?.whole(), k.eval_number(bands)?.whole())
+            {
+                (Some(x), Some(k)) if (0..32).contains(&k) => {
+                    f64::from(u8::from(((x >> k) & 1) != 0))
                 }
-                let k = k.eval_int(bands);
-                if matches!(k, EvalInt::Missing) {
-                    return None;
-                }
-                match (x, k) {
-                    (EvalInt::Int(x), EvalInt::Int(k)) if (0..32).contains(&k) => {
-                        f64::from(u8::from(((x >> k) & 1) != 0))
-                    }
-                    _ => f64::NAN,
-                }
-            }
+                _ => f64::NAN,
+            },
             More::In(x, vals) => {
-                let xv = x.eval(bands)?;
-                if xv.is_nan() {
+                let x = x.eval_number(bands)?;
+                if matches!(x, Number::Float(v) if v.is_nan()) {
                     f64::NAN
-                } else if vals.iter().any(|v| v.eval(bands) == Some(xv)) {
+                } else if vals.iter().any(|v| {
+                    v.eval_number(bands)
+                        .is_some_and(|v| x.compare(CmpOp::Eq, v))
+                }) {
                     1.0
                 } else {
                     0.0
@@ -353,13 +326,12 @@ impl More {
                 let c = c.eval(bands)?;
                 if c.is_nan() {
                     f64::NAN
-                } else if c != 0.0 {
-                    a.eval(bands)?
                 } else {
-                    b.eval(bands)?
+                    return if c != 0.0 { a } else { b }.eval_number(bands);
                 }
             }
-        })
+        };
+        Some(Number::Float(value))
     }
 }
 
@@ -535,12 +507,7 @@ const MAX_EXACT_F64_INT: i64 = 1_i64 << 53;
 fn const_int(expr: &Expr<'_>) -> Option<i64> {
     let check_exact = |v: i64| (v.unsigned_abs() <= MAX_EXACT_F64_INT as u64).then_some(v);
     match expr {
-        Expr::Num {
-            value,
-            is_float: false,
-            ..
-        } => (value.fract() == 0.0 && value.abs() <= MAX_EXACT_F64_INT as f64)
-            .then_some(*value as i64),
+        Expr::Num { raw, .. } => raw.parse::<i64>().ok().and_then(check_exact),
         Expr::Unary {
             op: UnaryOp::Neg,
             expr,
@@ -653,16 +620,13 @@ impl Lowerer<'_> {
     /// tree per pixel.
     fn lower(&mut self, expr: &Expr<'_>) -> Result<(Node, Dtype), CompileError> {
         match expr {
-            Expr::Num {
-                value, is_float, ..
-            } => Ok((
-                Node::Num(*value),
-                if *is_float {
-                    Dtype::Double
-                } else {
-                    Dtype::Whole
-                },
-            )),
+            Expr::Num { value, raw } => {
+                if raw.bytes().any(|b| matches!(b, b'.' | b'e' | b'E')) {
+                    return Ok((Node::Num(*value), Dtype::Double));
+                }
+                let node = raw.parse::<i64>().map_or(Node::Num(*value), Node::Int);
+                Ok((node, Dtype::Whole))
+            }
             Expr::Ident(ident) => match band_index(ident).filter(|n| *n < self.bands) {
                 Some(n) => Ok((Node::Band(n), Dtype::Band)),
                 None => Err(CompileError::new(
@@ -672,6 +636,14 @@ impl Lowerer<'_> {
                 .with_span(subspan(self.src, ident))),
             },
             Expr::Unary { op, expr } => {
+                // The sign is a separate token, so the magnitude of i64::MIN
+                // cannot be lowered as a positive i64 first.
+                if *op == UnaryOp::Neg
+                    && let Expr::Num { raw, .. } = expr.as_ref()
+                    && raw.parse::<u64>() == Ok(i64::MIN.unsigned_abs())
+                {
+                    return Ok((Node::Int(i64::MIN), Dtype::Whole));
+                }
                 let (inner, k) = self.lower(expr)?;
                 match op {
                     UnaryOp::Neg => Ok((Node::Neg(Box::new(inner)), k.max(Dtype::Whole))),

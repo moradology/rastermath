@@ -802,7 +802,8 @@ fn eval_pow_row_wasm(lhs: &mut [f32], rhs: &[f32]) {
                     v128_or(f32x4_ne(b, b), f32x4_eq(f32x4_abs(b), v_inf)),
                 ),
             );
-            if v128_any_true(v128_or(small_integer, bad)) {
+            let fallback = v128_or(small_integer, bad);
+            if i32x4_all_true(fallback) {
                 for (l, &r) in lc.iter_mut().zip(rc.iter()) {
                     *l = eval_pow_f32(*l, r);
                 }
@@ -815,15 +816,11 @@ fn eval_pow_row_wasm(lhs: &mut [f32], rhs: &[f32]) {
             let (k_hi, r_hi) = reduce(high(m), high(exp_a), high(b));
             let kf = pack(k_lo, k_hi);
             // Constructing 2^k from exponent bits requires a normal finite power of two.
-            if v128_any_true(v128_or(
+            let out_of_range = v128_or(
                 f32x4_gt(kf, f32x4_splat(127.0)),
                 f32x4_lt(kf, f32x4_splat(-126.0)),
-            )) {
-                for (l, &r) in lc.iter_mut().zip(rc.iter()) {
-                    *l = eval_pow_f32(*l, r);
-                }
-                continue;
-            }
+            );
+            let fallback = v128_or(fallback, out_of_range);
             let r = f32x4_mul(pack(r_lo, r_hi), v_ln2);
             let ep = f32x4_add(f32x4_mul(f32x4_splat(1.0 / 5040.0), r), e6);
             let ep = f32x4_add(f32x4_mul(ep, r), e5);
@@ -834,7 +831,18 @@ fn eval_pow_row_wasm(lhs: &mut [f32], rhs: &[f32]) {
             let ep = f32x4_add(f32x4_mul(ep, r), v_one);
             let ki = i32x4_trunc_sat_f32x4(kf);
             let pow2k = i32x4_shl(i32x4_add(ki, v_bias), 23);
-            let val = f32x4_mul(ep, pow2k);
+            let mut val = f32x4_mul(ep, pow2k);
+            // The approximation can differ from powf by an ULP. Only replace
+            // lanes that need scalar semantics, even at the exponent limits.
+            let mask = i32x4_bitmask(fallback);
+            if mask != 0 {
+                for i in 0..4 {
+                    if mask & (1 << i) != 0 {
+                        lc[i] = eval_pow_f32(lc[i], rc[i]);
+                    }
+                }
+                val = v128_bitselect(v128_load(lc.as_ptr().cast()), val, fallback);
+            }
             v128_store(lc.as_mut_ptr() as *mut v128, val);
         }
     }
@@ -2261,6 +2269,8 @@ impl FromStr for PointwiseProgram {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PointwiseProgram {
     ops: Vec<Op>,
+    /// Source literals that lose precision in the f32 bytecode, in instruction order.
+    wide_literals: Vec<(usize, f64)>,
     bands: Vec<Band>,
     depth: u8,
 }
@@ -2769,7 +2779,12 @@ impl PointwiseProgram {
             )));
         }
         let depth = validate_ops(&ops, bands.len(), 0)?;
-        Ok(Self { ops, bands, depth })
+        Ok(Self {
+            ops,
+            bands,
+            depth,
+            wide_literals: Vec::new(),
+        })
     }
 
     /// The bytecode.
@@ -2803,10 +2818,18 @@ impl PointwiseProgram {
             self.bands.len(),
             "PointwiseProgram::eval: one value per band slot"
         );
-        eval_ops_scalar(&self.ops, |slot| slots[usize::from(slot)], |_| f32::NAN)
+        eval_ops_scalar(
+            &self.ops,
+            &[],
+            |slot| slots[usize::from(slot)],
+            |_| f32::NAN,
+        )
     }
 
     /// [`Self::eval`] in `f64`, for wide raster values.
+    ///
+    /// Source literals are rounded directly to `f64`. Programs built with
+    /// [`Self::from_ops`] widen the `f32` constants supplied in the bytecode.
     ///
     /// # Panics
     ///
@@ -2818,7 +2841,12 @@ impl PointwiseProgram {
             self.bands.len(),
             "PointwiseProgram::eval_f64: one value per band slot"
         );
-        scalar64::eval_ops_scalar(&self.ops, |slot| slots[usize::from(slot)], |_| f64::NAN)
+        scalar64::eval_ops_scalar(
+            &self.ops,
+            &self.wide_literals,
+            |slot| slots[usize::from(slot)],
+            |_| f64::NAN,
+        )
     }
 
     /// Evaluate one pixel from values indexed by **1-based band number**
@@ -2835,6 +2863,7 @@ impl PointwiseProgram {
     pub fn eval_by_band_number(&self, bands_1based: &[f32]) -> f32 {
         eval_ops_scalar(
             &self.ops,
+            &[],
             |slot| {
                 bands_1based
                     .get(self.bands[usize::from(slot)].index0())
@@ -2969,7 +2998,12 @@ impl PointwiseProgram {
         let tail_start = out_chunks.len() * 64;
         for (i, dst) in out_tail.iter_mut().enumerate() {
             let x = tail_start + i;
-            *dst = eval_ops_scalar(&self.ops, |slot| bands[usize::from(slot)][x], |_| f32::NAN);
+            *dst = eval_ops_scalar(
+                &self.ops,
+                &[],
+                |slot| bands[usize::from(slot)][x],
+                |_| f32::NAN,
+            );
         }
         Ok(())
     }
@@ -3386,6 +3420,7 @@ fn compile_impl(
     let ast = parse_expr(src, ExprDialect::TileF32.parse_options())?;
     let mut c = VmCompiler {
         src,
+        wide_literals: Vec::new(),
         ops: Vec::new(),
         bands: Vec::new(),
         stages: Vec::new(),
@@ -3394,6 +3429,7 @@ fn compile_impl(
     };
     c.lower(&ast)?;
     let VmCompiler {
+        wide_literals,
         mut ops,
         mut bands,
         mut stages,
@@ -3431,7 +3467,12 @@ fn compile_impl(
     }
     let depth = validate_ops(&ops, bands.len(), stages.len())?;
     if stages.is_empty() {
-        return Ok(Program::Pointwise(PointwiseProgram { ops, bands, depth }));
+        return Ok(Program::Pointwise(PointwiseProgram {
+            ops,
+            wide_literals,
+            bands,
+            depth,
+        }));
     }
     for i in 0..stages.len() {
         stages[i].input_depth = validate_ops(&stages[i].input_ops, bands.len(), i)?;
@@ -3558,6 +3599,7 @@ fn eval_ops_rect(
             let x = tail_start + i;
             *dst = eval_ops_scalar(
                 ops,
+                &[],
                 |slot| band_row_slices[usize::from(slot)][x],
                 |idx| {
                     stage_row_slices[usize::from(idx)]
@@ -4153,6 +4195,7 @@ enum SpatialCall {
 
 struct VmCompiler<'s> {
     src: &'s str,
+    wide_literals: Vec<(usize, f64)>,
     ops: Vec<Op>,
     bands: Vec<Band>,
     stages: Vec<Stage>,
@@ -4179,8 +4222,16 @@ impl VmCompiler<'_> {
 
     fn lower(&mut self, expr: &Expr<'_>) -> Result<bool, CompileError> {
         match expr {
-            Expr::Num { value, .. } => {
-                self.ops.push(Op::PushConst(*value as f32));
+            Expr::Num { value, raw } => {
+                // Narrowing the parsed f64 can round twice at an f32 midpoint.
+                let tile = raw.parse::<f32>().map_err(|_| {
+                    CompileError::syntax(format!("invalid number '{raw}'"))
+                        .with_span(self.span(raw))
+                })?;
+                if f64::from(tile) != *value {
+                    self.wide_literals.push((self.ops.len(), *value));
+                }
+                self.ops.push(Op::PushConst(tile));
                 Ok(false)
             }
             Expr::Ident(raw) => {
@@ -4249,6 +4300,8 @@ impl VmCompiler<'_> {
                         };
                         match divisor {
                             Some(c) => {
+                                // ModPow2 takes the PushConst slot, so any wide
+                                // divisor stays at the same instruction index.
                                 self.ops.pop();
                                 Op::ModPow2(c)
                             }
@@ -4331,9 +4384,7 @@ impl VmCompiler<'_> {
         let op = match call {
             SpatialCall::Window(stat) => {
                 let radius = match args[1] {
-                    Expr::Num {
-                        int_val: Some(r), ..
-                    } => u8::try_from(r).ok().and_then(Radius::new),
+                    Expr::Num { raw, .. } => raw.parse::<u8>().ok().and_then(Radius::new),
                     _ => None,
                 };
                 let Some(radius) = radius else {
