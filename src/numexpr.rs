@@ -517,6 +517,42 @@ fn band_index(ident: &str) -> Option<usize> {
     n.checked_sub(1)
 }
 
+/// Exact integer range of IEEE-754 `f64` (`[-2^53, 2^53]`).
+const MAX_EXACT_F64_INT: i64 = 1_i64 << 53;
+
+/// The exact value of a constant whole-number expression (integer literals combined with
+/// unary `-` and binary `+`, `-`, `*`), or `None` if it reads a band, a float, anything
+/// else, or any intermediate result leaves `[-2^53, 2^53]` (where runtime `f64` evaluation
+/// could round and disagree with exact integer arithmetic).
+fn const_int(expr: &Expr<'_>) -> Option<i64> {
+    let check_exact = |v: i64| (v.unsigned_abs() <= MAX_EXACT_F64_INT as u64).then_some(v);
+    match expr {
+        Expr::Num {
+            value,
+            is_float: false,
+            ..
+        } => (value.fract() == 0.0 && value.abs() <= MAX_EXACT_F64_INT as f64)
+            .then_some(*value as i64),
+        Expr::Unary {
+            op: UnaryOp::Neg,
+            expr,
+        } => const_int(expr)
+            .and_then(i64::checked_neg)
+            .and_then(check_exact),
+        Expr::Binary { op, lhs, rhs } => {
+            let (a, b) = (const_int(lhs)?, const_int(rhs)?);
+            let res = match op {
+                BinaryOp::Add => a.checked_add(b),
+                BinaryOp::Sub => a.checked_sub(b),
+                BinaryOp::Mul => a.checked_mul(b),
+                _ => None,
+            }?;
+            check_exact(res)
+        }
+        _ => None,
+    }
+}
+
 struct Lowerer<'s> {
     /// The whole source, for spans.
     src: &'s str,
@@ -572,7 +608,19 @@ impl Lowerer<'_> {
                     BinaryOp::Mul => Some((ArithOp::Mul, jk.max(Kind::Whole))),
                     BinaryOp::Div => Some((ArithOp::Div, Kind::Double)),
                     BinaryOp::Mod => Some((ArithOp::Mod, jk.max(Kind::Whole))),
-                    BinaryOp::Pow => Some((ArithOp::Pow, jk.max(Kind::Whole))),
+                    // A whole base stays whole only under an exponent provably >= 0
+                    // (a nonnegative integer constant, or a boolean); `b1 ** -1` and
+                    // `b1 ** b2` can yield fractions, so they are doubles.
+                    BinaryOp::Pow => {
+                        let nonneg_exp = rk == Kind::Bool
+                            || (rk == Kind::Whole && const_int(rhs).is_some_and(|v| v >= 0));
+                        let kind = if nonneg_exp {
+                            jk.max(Kind::Whole)
+                        } else {
+                            Kind::Double
+                        };
+                        Some((ArithOp::Pow, kind))
+                    }
                     _ => None,
                 };
                 if let Some((arith, kind)) = plain {
