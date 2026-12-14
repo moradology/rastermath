@@ -542,6 +542,20 @@ fn negative_and_dynamic_integer_powers_are_doubles() {
         ("2 ** -1", Whole, Whole, Some(-1)),
         ("sqrt(b1) ** 2", Double, Whole, Some(2)),
         ("sqrt(b1) ** -1", Double, Whole, Some(-1)),
+        // Intermediate arithmetic leaving [-2^53, 2^53] must not overflow or
+        // disagree with runtime f64 rounding (which turns 2^53 + 1 into 2^53).
+        (
+            "b1 ** -(-4398046511104 * 4398046511104 * 8796093022208)",
+            Whole,
+            Whole,
+            None,
+        ),
+        (
+            "b1 ** (9007199254740992 + 1 - 9007199254740992 - 1)",
+            Whole,
+            Whole,
+            None,
+        ),
     ];
     for &(e, lk, rk, c) in cases {
         assert_eq!(parse(e, 2).kind(), expected_pow_kind(lk, rk, c), "{e}");
@@ -567,6 +581,7 @@ fn negative_and_dynamic_integer_powers_are_doubles() {
         ("b1 ** (-(-2))", 4.0),
         ("(b1 ** -1) + 1", 1.5),
         ("where(b1 > 0, b1 ** -1, 0)", 0.5),
+        ("b1 ** (9007199254740992 + 1 - 9007199254740992 - 1)", 0.5),
     ] {
         assert_eq!(eval(e, [2.0, 0.0]), want, "{e}");
     }

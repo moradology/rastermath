@@ -517,28 +517,37 @@ fn band_index(ident: &str) -> Option<usize> {
     n.checked_sub(1)
 }
 
-/// The value of a constant whole-number expression (integer literals combined with unary
-/// `-` and binary `+`, `-`, `*`), or `None` if it reads a band, a float or anything else.
-fn const_int(expr: &Expr<'_>) -> Option<i128> {
+/// Exact integer range of IEEE-754 `f64` (`[-2^53, 2^53]`).
+const MAX_EXACT_F64_INT: i64 = 1_i64 << 53;
+
+/// The exact value of a constant whole-number expression (integer literals combined with
+/// unary `-` and binary `+`, `-`, `*`), or `None` if it reads a band, a float, anything
+/// else, or any intermediate result leaves `[-2^53, 2^53]` (where runtime `f64` evaluation
+/// could round and disagree with exact integer arithmetic).
+fn const_int(expr: &Expr<'_>) -> Option<i64> {
+    let check_exact = |v: i64| (v.unsigned_abs() <= MAX_EXACT_F64_INT as u64).then_some(v);
     match expr {
         Expr::Num {
             value,
             is_float: false,
             ..
-        } => (value.fract() == 0.0 && value.abs() <= 9_007_199_254_740_992.0)
-            .then_some(*value as i128),
+        } => (value.fract() == 0.0 && value.abs() <= MAX_EXACT_F64_INT as f64)
+            .then_some(*value as i64),
         Expr::Unary {
             op: UnaryOp::Neg,
             expr,
-        } => const_int(expr).map(|v| -v),
+        } => const_int(expr)
+            .and_then(i64::checked_neg)
+            .and_then(check_exact),
         Expr::Binary { op, lhs, rhs } => {
             let (a, b) = (const_int(lhs)?, const_int(rhs)?);
-            match op {
+            let res = match op {
                 BinaryOp::Add => a.checked_add(b),
                 BinaryOp::Sub => a.checked_sub(b),
                 BinaryOp::Mul => a.checked_mul(b),
                 _ => None,
-            }
+            }?;
+            check_exact(res)
         }
         _ => None,
     }
