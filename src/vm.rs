@@ -492,7 +492,7 @@ fn eval_exp_row_wasm(s: &mut [f32]) {
 }
 
 /// 4-wide `wasm32` `simd128` vectorized `sin(x)` / `cos(x)` via Cody-Waite `pi/2` range reduction
-/// and minimax polynomials on `[-pi/4, pi/4]` (max error <= 2 ULP for `|x| <= 16384`; scalar
+/// and minimax polynomials on `[-pi/4, pi/4]` (max error <= 2 ULP for `|x| <= 6400`; scalar
 /// fallback for non-finite or huge arguments).
 #[cfg(all(
     target_arch = "wasm32",
@@ -503,20 +503,22 @@ fn eval_exp_row_wasm(s: &mut [f32]) {
 fn eval_sin_cos_row_wasm(s: &mut [f32], is_cos: bool) {
     use core::arch::wasm32::*;
     let v_two_over_pi = f32x4_splat(core::f32::consts::FRAC_2_PI);
-    // 3-part 12-bit-mantissa Cody-Waite split of pi/2 (exact `kf * hi` and `kf * mid` for |kf| <= 4096;
-    // sum matches pi/2 to 5.3e-15).
+    // Split pi/2 so the first three products are exact for |kf| <= 4096.
+    // A single rounded low product can miss by 3.62e-11 near either function's
+    // zeros. Splitting it keeps the tail error below 8e-16 without a lane check.
     let v_pio2_hi = f32x4_splat(f32::from_bits(0x3fc9_0000));
     let v_pio2_mid = f32x4_splat(f32::from_bits(0x39fd_a000));
-    let v_pio2_lo = f32x4_splat(f32::from_bits(0x33a2_2168));
+    let v_pio2_lo = f32x4_splat(f32::from_bits(0x33a2_2000));
+    let v_pio2_tail = f32x4_splat(f32::from_bits(0x2c34_611a));
     let v_max_x = f32x4_splat(6_400.0_f32);
     let v_one = f32x4_splat(1.0);
     let v_sign_bit = i32x4_splat(i32::MIN);
     let v_i1 = i32x4_splat(1);
-    let v_i2 = i32x4_splat(2);
     let v_i0 = i32x4_splat(0);
-    let s3 = f32x4_splat(-1.666_666_6e-1_f32);
-    let s5 = f32x4_splat(8.333_319_e-3_f32);
-    let s7 = f32x4_splat(-1.983_933_5e-4_f32);
+    // Cephes sinf coefficients keep the degree-7 approximation accurate out to pi/4.
+    let s3 = f32x4_splat(-1.666_665_5e-1_f32);
+    let s5 = f32x4_splat(8.332_161e-3_f32);
+    let s7 = f32x4_splat(-1.951_529_6e-4_f32);
     let c2 = f32x4_splat(-0.5_f32);
     let c4 = f32x4_splat(4.166_664_6e-2_f32);
     let c6 = f32x4_splat(-1.388_731_6e-3_f32);
@@ -531,7 +533,8 @@ fn eval_sin_cos_row_wasm(s: &mut [f32], is_cos: bool) {
         // time by the enclosing `cfg`.
         unsafe {
             let x = v128_load(chunk.as_ptr() as *const v128);
-            let bad = v128_or(f32x4_ne(x, x), f32x4_gt(f32x4_abs(x), v_max_x));
+            // Absolute f32 bit patterns sort NaNs and infinity above all finite values.
+            let bad = i32x4_gt(f32x4_abs(x), v_max_x);
             if v128_any_true(bad) {
                 for v in chunk.iter_mut() {
                     *v = if is_cos { v.cos() } else { v.sin() };
@@ -542,6 +545,7 @@ fn eval_sin_cos_row_wasm(s: &mut [f32], is_cos: bool) {
             let r = f32x4_sub(x, f32x4_mul(kf, v_pio2_hi));
             let r = f32x4_sub(r, f32x4_mul(kf, v_pio2_mid));
             let r = f32x4_sub(r, f32x4_mul(kf, v_pio2_lo));
+            let r = f32x4_sub(r, f32x4_mul(kf, v_pio2_tail));
             let r2 = f32x4_mul(r, r);
 
             // sin(r) = r * (1 + r^2 * (s3 + r^2 * (s5 + r^2 * s7)))
@@ -557,9 +561,9 @@ fn eval_sin_cos_row_wasm(s: &mut [f32], is_cos: bool) {
 
             let q = i32x4_add(i32x4_trunc_sat_f32x4(kf), q_off);
             let use_cos = i32x4_ne(v128_and(q, v_i1), v_i0);
-            let neg_mask = i32x4_ne(v128_and(q, v_i2), v_i0);
+            let sign = v128_and(i32x4_shl(q, 30), v_sign_bit); // quadrant bit 1
             let val = v128_bitselect(cos_r, sin_r, use_cos);
-            let res = v128_xor(val, v128_and(neg_mask, v_sign_bit));
+            let res = v128_xor(val, sign);
             // `sin(±0) == ±0`: Cody-Waite reduction turns `-0 - (-0 * hi)` into `+0`, so pass
             // exact zeros through unchanged to keep the sign (scalar parity).
             let res = if is_cos {
