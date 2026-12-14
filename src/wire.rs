@@ -169,7 +169,7 @@ impl TryFrom<u8> for Arity {
 /// One stack-VM instruction.
 ///
 /// Operands are popped from and results pushed to an `f32` stack of at most 32 slots. `NaN`
-/// is nodata and propagates through arithmetic. Every GPU-supported opcode has a stable wire
+/// is nodata and generally propagates through arithmetic. Every GPU-supported opcode has a stable wire
 /// number ([`Op::wire_opcode`]). Immediates that need validating are typed ([`Pow2`],
 /// [`Arity`]), so an `Op` is always eight bytes and never carries a nonsense operand count.
 ///
@@ -201,7 +201,8 @@ pub enum Op {
     /// `c` is held, not its reciprocal too, so that an op stays eight bytes:
     /// `a / c` and `a * (1 / c)` are the same number when `c` is a power of two.
     ModPow2(Pow2),
-    /// Pop 2, push `a ** b`.
+    /// Pop 2, push `a ** b`. CPU evaluation follows `powf` for special values,
+    /// including `NaN ** 0 == 1` and `1 ** NaN == 1`.
     Pow,
     /// Pop 2, push bitwise / logical AND.
     BitAnd,

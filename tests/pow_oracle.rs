@@ -202,3 +202,87 @@ fn small_integer_pow_bits() {
         }
     }
 }
+
+#[test]
+fn constant_powers_against_powf() {
+    let mut bases = vec![
+        0.0,
+        -0.0,
+        1.0,
+        -1.0,
+        2.0,
+        -2.0,
+        -1.25,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+        f32::from_bits(1),
+        -f32::from_bits(1),
+        f32::MIN_POSITIVE,
+        -f32::MIN_POSITIVE,
+        f32::MAX,
+        f32::MIN,
+        2.0_f32.powi(65),
+    ];
+    let mut seed = 61_u32;
+    for _ in 0..4096 {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        let x = f32::from_bits(seed);
+        if x.is_finite() {
+            bases.push(x);
+        }
+        // Keep half the cases in a range with finite, nonzero powers.
+        bases.push((seed as i32) as f32 / 268435456.0);
+    }
+    for b in (-17..=17).map(|n| n as f32).chain([0.5, -1.25, 16.5]) {
+        let p = PointwiseProgram::compile(&format!("b1 ** {b}")).unwrap();
+        let mut out = vec![0.0; bases.len()];
+        p.eval_slices(&[&bases], &mut RowScratch::new(), &mut out)
+            .unwrap();
+        for (&a, row) in bases.iter().zip(out) {
+            let wide = f64::from(a).powf(f64::from(b));
+            let scalar = p.eval(&[a]);
+            let double = p.eval_f64(&[f64::from(a)]);
+            assert!(
+                double.to_bits() == wide.to_bits() || (wide.is_nan() && double.is_nan()),
+                "{a} ** {b}: {double} vs {wide}"
+            );
+            let integer = b.fract() == 0.0 && b.abs() <= 16.0;
+            if integer {
+                assert_eq!(row.to_bits(), scalar.to_bits(), "{a} ** {b}");
+            }
+            for (got, want, limit) in [
+                (scalar, wide as f32, 1),
+                (scalar, a.powf(b), 1),
+                (row, wide as f32, if integer { 1 } else { 4 }),
+            ] {
+                if want.is_nan() {
+                    assert!(got.is_nan(), "{a} ** {b} = {got}");
+                } else if !want.is_finite() || want == 0.0 {
+                    assert_eq!(got.to_bits(), want.to_bits(), "{a} ** {b}");
+                } else {
+                    assert!(
+                        got.is_finite() && got.to_bits().abs_diff(want.to_bits()) <= limit,
+                        "{a} ** {b}: {got} vs {want}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn powers_and_nodata() {
+    for expr in ["b1 ** 2", "b1 ** -2", "2 ** 0"] {
+        assert!(rastermath::Program::compile(expr).unwrap().nan_strict());
+    }
+    for expr in [
+        "b1 ** 0",
+        "b1 ** -0",
+        "b1 ** b2",
+        "grad(b1 ** 0)",
+        "1 ** b1",
+    ] {
+        assert!(!rastermath::Program::compile(expr).unwrap().nan_strict());
+    }
+}
