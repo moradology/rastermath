@@ -55,7 +55,6 @@ fn kani_fused_avx2_matches_scalar() {
     let mut scalar = [0.; 8];
     let mut avx = [1.; 8];
 
-    assert!(std::is_x86_feature_detected!("avx2"));
     let map = Map {
         lhs: None,
         rhs: None,
@@ -69,7 +68,9 @@ fn kani_fused_avx2_matches_scalar() {
     };
     let rows: [&[f32]; 4] = [&a, &a, &b, &b];
     map.kernel(rows, &mut scalar, None);
-    // SAFETY: The verification target supports AVX2 as checked above.
+    // SAFETY: Kani verifies the Rust/MIR semantics of `Map::avx2` without executing
+    // AVX2 machine instructions; calling `is_x86_feature_detected!` would invoke
+    // `cpuid` inline assembly, which Kani does not support.
     unsafe { map.avx2(rows, &mut avx, None) };
     for i in 0..8 {
         // Arithmetic may choose different NaN payloads.
