@@ -16,8 +16,10 @@ fn source_literals_keep_each_precision() {
             .eval_all(&[0.1]),
         [1.0]
     );
-    // Raw bytecode only carries f32 literals.
+    // Raw bytecode only carries f32 literals, while keeping program identity.
     let raw = PointwiseProgram::from_ops(p.ops().to_vec(), p.bands().to_vec()).unwrap();
+    assert_eq!(raw, p);
+    assert_eq!(format!("{raw:?}"), format!("{p:?}"));
     assert_eq!(raw.eval_f64(&[0.1]), 0.0);
     assert_eq!(raw.eval_f64(&[f64::from(0.1_f32)]), 1.0);
     for (src, expected) in [("1e60", 1e60), ("1e-60", 1e-60), ("16777217", 16777217.0)] {
@@ -61,6 +63,23 @@ fn literal_half_is_sqrt_but_band_exponent_is_pow() {
             assert_eq!(row.map(f32::to_bits), [bits; 67]);
         }
     }
+    // Literal ** 0.5 compiles to sqrt, so (-inf) ** 0.5 yields NaN (matching NumPy/numexpr;
+    // NumexprProgram::eval_all applies nan_to_num so NaN becomes 0.0 instead of f64::MAX).
+    let neg_inf_sqrt = PointwiseProgram::compile("b1 ** 0.5").unwrap();
+    assert!(neg_inf_sqrt.eval_f64(&[f64::NEG_INFINITY]).is_nan());
+    assert!(neg_inf_sqrt.eval(&[f32::NEG_INFINITY]).is_nan());
+    assert_eq!(
+        NumexprProgram::parse("isnan(b1 ** 0.5)", 1)
+            .unwrap()
+            .eval_all(&[f64::NEG_INFINITY]),
+        [1.0]
+    );
+    assert_eq!(
+        NumexprProgram::parse("b1 ** 0.5", 1)
+            .unwrap()
+            .eval_all(&[f64::NEG_INFINITY]),
+        [0.0]
+    );
 }
 
 #[test]

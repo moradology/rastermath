@@ -2178,7 +2178,7 @@ impl FromStr for PointwiseProgram {
 ///
 /// Built by [`PointwiseProgram::compile`], [`Program::into_pointwise`] or, for hand-built
 /// bytecode, [`PointwiseProgram::from_ops`].
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone)]
 pub struct PointwiseProgram {
     plan: fused::Plan,
     ops: Vec<Op>,
@@ -2186,6 +2186,26 @@ pub struct PointwiseProgram {
     literals: Box<[f64]>,
     bands: Vec<Band>,
     depth: u8,
+}
+
+impl core::fmt::Debug for PointwiseProgram {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PointwiseProgram")
+            .field("plan", &self.plan)
+            .field("ops", &self.ops)
+            .field("bands", &self.bands)
+            .field("depth", &self.depth)
+            .finish()
+    }
+}
+
+impl PartialEq for PointwiseProgram {
+    fn eq(&self, other: &Self) -> bool {
+        self.plan == other.plan
+            && self.ops == other.ops
+            && self.bands == other.bands
+            && self.depth == other.depth
+    }
 }
 
 /// A validated spatial program: a DAG of spatial stages feeding root bytecode.
