@@ -24,8 +24,8 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 default = []
-# Disable every explicit SIMD kernel (today: `wasm32` `simd128`) and use the portable scalar /
-# auto-vectorized paths. Used to run Miri and to A/B-test SIMD kernels against scalar.
+# Disable explicit SIMD kernels and runtime AVX2 dispatch. Portable loops may
+# still auto-vectorize. Used for Miri and scalar comparisons.
 force-scalar = []
 # Expose `rastermath::conformance`: the declared cross-backend cases and parser probes used by
 # differential tests and the fuzz targets. Not part of the evaluation API.
@@ -42,7 +42,7 @@ missing_docs = "warn"
 missing_debug_implementations = "warn"
 unreachable_pub = "warn"
 unsafe_op_in_unsafe_fn = "deny"
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(docsrs)"] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(docsrs)", "cfg(bench_pair)"] }
 
 [lints.clippy]
 undocumented_unsafe_blocks = "deny"
@@ -51,4 +51,8 @@ needless_range_loop = "allow"
 
 [[bench]]
 name = "ndvi"
+harness = false
+
+[[bench]]
+name = "expressions"
 harness = false

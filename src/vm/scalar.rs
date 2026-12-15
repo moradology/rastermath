@@ -1,11 +1,15 @@
 #[inline(always)]
 pub(super) fn clip(x: Scalar, lo: Scalar, hi: Scalar) -> Scalar {
-    if x.is_nan() || lo.is_nan() || hi.is_nan() {
-        Scalar::NAN
-    } else {
-        let (a, b) = if lo <= hi { (lo, hi) } else { (hi, lo) };
-        x.clamp(a, b)
-    }
+    // Select the original bounds (including the sign of zero) and avoid
+    // the redundant bounds assertion in clamp in each SIMD lane.
+    let swap = lo > hi;
+    let a = if swap { hi.to_bits() } else { lo.to_bits() };
+    let b = if swap { lo.to_bits() } else { hi.to_bits() };
+    let a = Scalar::from_bits(a);
+    let b = Scalar::from_bits(b);
+    let v = if x < a { a } else { x };
+    let v = if v > b { b } else { v };
+    if x.is_nan() | lo.is_nan() | hi.is_nan() { Scalar::NAN } else { v }
 }
 
 #[inline]
@@ -347,62 +351,37 @@ pub(super) fn eval_ops_scalar(
             Op::IsInf => {
                 stack[sp - 1] = if stack[sp - 1].is_infinite() { 1.0 } else { 0.0 };
             }
-            Op::Median(n) => {
-                let k = n.usize();
-                let base = sp - k;
-                let mut tmp = [0.0 as Scalar; MAX_EXPR_BANDS];
-                let mut has_nan = false;
-                for i in 0..k {
-                    let v = stack[base + i];
-                    if v.is_nan() {
-                        has_nan = true;
-                        break;
-                    }
-                    tmp[i] = v;
-                }
+            Op::Median(n) | Op::Var(n) | Op::Std(n) => {
+                let base = sp - n.usize();
+                stack[base] = reduce(op, &mut stack[base..sp]);
                 sp = base + 1;
-                stack[base] = if has_nan || k == 0 {
-                    Scalar::NAN
-                } else {
-                    let slice = &mut tmp[..k];
-                    slice.sort_unstable_by(Scalar::total_cmp);
-                    if k % 2 == 1 {
-                        slice[k / 2]
-                    } else {
-                        slice[k / 2 - 1].midpoint(slice[k / 2])
-                    }
-                };
-            }
-            Op::Var(n) | Op::Std(n) => {
-                let k = n.usize();
-                let base = sp - k;
-                let mut has_nan = false;
-                for i in 0..k {
-                    if stack[base + i].is_nan() {
-                        has_nan = true;
-                        break;
-                    }
-                }
-                let vals = &stack[base..base + k];
-                sp = base + 1;
-                stack[base] = if has_nan || k == 0 {
-                    Scalar::NAN
-                } else if k == 1 {
-                    if vals[0].is_finite() { 0.0 } else { Scalar::NAN }
-                } else {
-                    let (var, scale) = variance_parts(vals);
-                    if matches!(op, Op::Std(_)) {
-                        (var.sqrt() * scale) as Scalar
-                    } else {
-                        (var * scale * scale) as Scalar
-                    }
-                };
             }
         });
     }
     if sp > 0 { stack[sp - 1] } else { Scalar::NAN }
 }
 
+/// Shared scalar and tiled reduction of a validated, nonempty operand list.
+pub(super) fn reduce(op: Op, values: &mut [Scalar]) -> Scalar {
+    if values.iter().any(|v| v.is_nan()) {
+        return Scalar::NAN;
+    }
+    if matches!(op, Op::Median(_)) {
+        values.sort_unstable_by(Scalar::total_cmp);
+        let mid = values.len() / 2;
+        return if values.len() % 2 == 1 {
+            values[mid]
+        } else {
+            values[mid - 1].midpoint(values[mid])
+        };
+    }
+    let (var, scale) = variance_parts(values);
+    if matches!(op, Op::Std(_)) {
+        (var.sqrt() * scale) as Scalar
+    } else {
+        (var * scale * scale) as Scalar
+    }
+}
 
 /// Exact power of two `2^exp` for normal `f64` exponents (`-1022..=1023`).
 #[inline]
@@ -426,7 +405,7 @@ fn f64_exponent(x: f64) -> i32 {
     }
 }
 
-/// Population variance of non-NaN `vals` (len >= 2) as `(var, scale)`, where the
+/// Population variance of non-NaN `vals` (len >= 1) as `(var, scale)`, where the
 /// true variance is `var * scale * scale`. Computes deviations relative to the
 /// first sample so constant and large-offset inputs stay accurate, then scales
 /// by an exact power-of-two factor (`2^-p` in, `2^p` out, with `p` clamped to
@@ -434,7 +413,7 @@ fn f64_exponent(x: f64) -> i32 {
 /// subnormal deviations never round prematurely, reciprocals never overflow,
 /// and large magnitudes never overflow intermediate sums or squares.
 /// Falls back to exact power-of-two input scaling if differences overflow `f64`.
-pub(super) fn variance_parts(vals: &[Scalar]) -> (f64, f64) {
+fn variance_parts(vals: &[Scalar]) -> (f64, f64) {
     if vals.iter().any(|&v| !f64::from(v).is_finite()) {
         return (f64::NAN, 1.0);
     }

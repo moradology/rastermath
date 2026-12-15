@@ -53,10 +53,9 @@
 //!
 //! # SIMD policy
 //!
-//! - `x86_64` / `aarch64`: there are no hand-written AVX2 / NEON intrinsics. Row evaluation
-//!   works on fixed-width `[f32; N]` chunks that LLVM auto-vectorizes for the *compile-time*
-//!   target. There is no runtime detection: build with `-C target-cpu=native` (or
-//!   `-C target-feature=+avx2,+fma`) to get AVX2. NEON is the aarch64 baseline.
+//! - `x86_64` / `aarch64`: LLVM auto-vectorizes the tiled register kernels.
+//!   x86_64 selects AVX2 at runtime when available and uses the baseline target
+//!   otherwise. NEON is the aarch64 baseline.
 //! - `wasm32`: explicit `simd128` kernels are compiled only with
 //!   `RUSTFLAGS="-C target-feature=+simd128"`; otherwise the scalar fallbacks are used.
 //! - The `force-scalar` feature disables every explicit SIMD kernel (useful for Miri and for

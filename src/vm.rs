@@ -207,12 +207,10 @@ macro_rules! dispatch_vm_scalar {
     };
 }
 
-mod fused;
-
 // Keep scalar raster expressions on the same opcodes and nodata rules at both precisions.
 mod scalar32 {
     use super::{
-        CmpOp, DIV_EPSILON, MAX_EXPR_BANDS, MAX_VM_STACK, Op, fast_acos_f32 as eval_arccos_scalar,
+        CmpOp, DIV_EPSILON, MAX_VM_STACK, Op, fast_acos_f32 as eval_arccos_scalar,
         fast_asin_f32 as eval_arcsin_scalar, fast_atan_f32 as eval_arctan_scalar, fast_atan2_f32,
         fast_cosh_f32 as eval_cosh_scalar, fast_db_from_power as db_from_power,
         fast_sinh_f32 as eval_sinh_scalar, fast_tan_f32 as eval_tan_scalar,
@@ -243,7 +241,7 @@ mod scalar32 {
     reason = "shared scalar VM widens f32 or retains f64 for variance"
 )]
 mod scalar64 {
-    use super::{CmpOp, DIV_EPSILON, MAX_EXPR_BANDS, MAX_VM_STACK, Op};
+    use super::{CmpOp, DIV_EPSILON, MAX_VM_STACK, Op};
     type Scalar = f64;
     fn eval_pow(a: f64, b: f64) -> f64 {
         a.powf(b)
@@ -1686,102 +1684,7 @@ gpu_wire_ops! {
 )))]
 use scalar32::eval_arctan2_scalar as eval_arctan2_row_scalar_f32;
 
-macro_rules! pilot_row_arm_body {
-    (Unary, Elementwise($func:path), $stack:ident, $sp:ident, $n:ident) => {{
-        let s = &mut $stack[$sp - 1];
-        for i in 0..$n {
-            s[i] = $func(s[i]);
-        }
-    }};
-    (Binary, Elementwise($func:path), $stack:ident, $sp:ident, $n:ident) => {{
-        $sp -= 1;
-        let (lo, hi) = $stack.split_at_mut($sp);
-        let lhs = &mut lo[$sp - 1];
-        let rhs = &hi[0];
-        for i in 0..$n {
-            lhs[i] = $func(lhs[i], rhs[i]);
-        }
-    }};
-    (
-        Unary,
-        Specialized(wasm_simd = $wasm_fn:ident, fallback = $fallback_fn:path $(,)?),
-        $stack:ident,
-        $sp:ident,
-        $n:ident
-    ) => {{
-        let s = &mut $stack[$sp - 1];
-        #[cfg(all(
-            target_arch = "wasm32",
-            target_feature = "simd128",
-            not(feature = "force-scalar")
-        ))]
-        $wasm_fn(s);
-        #[cfg(not(all(
-            target_arch = "wasm32",
-            target_feature = "simd128",
-            not(feature = "force-scalar")
-        )))]
-        for i in 0..$n {
-            s[i] = $fallback_fn(s[i]);
-        }
-    }};
-    (
-        Binary,
-        Specialized(wasm_simd = $wasm_fn:ident, fallback = $fallback_fn:path $(,)?),
-        $stack:ident,
-        $sp:ident,
-        $n:ident
-    ) => {{
-        $sp -= 1;
-        let (lo, hi) = $stack.split_at_mut($sp);
-        let lhs = &mut lo[$sp - 1];
-        let rhs = &hi[0];
-        #[cfg(all(
-            target_arch = "wasm32",
-            target_feature = "simd128",
-            not(feature = "force-scalar")
-        ))]
-        $wasm_fn(lhs, rhs);
-        #[cfg(not(all(
-            target_arch = "wasm32",
-            target_feature = "simd128",
-            not(feature = "force-scalar")
-        )))]
-        for i in 0..$n {
-            lhs[i] = $fallback_fn(lhs[i], rhs[i]);
-        }
-    }};
-}
-
-macro_rules! dispatch_vm_row_inner {
-    (
-        [ $op:expr, $stack:ident, $sp:ident, $n:ident, { $($rest:tt)* } ]
-        $($variant:ident $(as $call:ident)?: $name:literal, [$($alias:literal),*], $arity:ident, $result_kind:ident, $point_plain:literal,
-            $point_kind:ident($($point_arg:tt)*), $vm_scalar:path, $vm_row_kind:ident($($vm_row_arg:tt)*), $wire:literal, $wgsl_fn:literal, cases $cases:tt;)*
-    ) => {
-        match $op {
-            $(
-                Op::$variant => pilot_row_arm_body!(
-                    $arity,
-                    $vm_row_kind($($vm_row_arg)*),
-                    $stack,
-                    $sp,
-                    $n
-                ),
-            )*
-            $($rest)*
-        }
-    };
-}
-
-macro_rules! dispatch_vm_row {
-    ($op:expr, $stack:ident, $sp:ident, $n:ident, { $($rest:tt)* }) => {
-        crate::ops::with_pilot_expr_ops!(
-            dispatch_vm_row_inner,
-            $op, $stack, $sp, $n, { $($rest)* }
-        )
-    };
-}
+mod fused;
 
 macro_rules! define_pilot_vm_lowering {
     (
@@ -1907,7 +1810,7 @@ fn validate_ops(ops: &[Op], n_bands: usize, n_stages: usize) -> Result<u8, Compi
 }
 
 /// Maximum aggregate retained byte capacity for thread-local `STAGE_SCRATCH` across all stage
-/// planes, `in_buf`, `row_stack`, and the outer `stage_planes` vector (8 MiB). Keeps typical
+/// planes, `in_buf`, and the outer `stage_planes` vector (8 MiB). Keeps typical
 /// `256×256` and `512×512` multi-stage focal evaluations zero-allocation while releasing
 /// oversized buffers from large focal requests on exit.
 const MAX_STAGE_SCRATCH_BYTES: usize = 8 * 1024 * 1024;
@@ -1915,7 +1818,6 @@ const MAX_STAGE_SCRATCH_BYTES: usize = 8 * 1024 * 1024;
 struct StageEvalScratch {
     stage_planes: Vec<Vec<f32>>,
     in_buf: Vec<f32>,
-    row_stack: Vec<[f32; 64]>,
 }
 
 impl Default for StageEvalScratch {
@@ -1929,7 +1831,6 @@ impl StageEvalScratch {
         Self {
             stage_planes: Vec::new(),
             in_buf: Vec::new(),
-            row_stack: Vec::new(),
         }
     }
 
@@ -1942,13 +1843,11 @@ impl StageEvalScratch {
         planes_bytes
             + self.stage_planes.capacity() * std::mem::size_of::<Vec<f32>>()
             + self.in_buf.capacity() * std::mem::size_of::<f32>()
-            + self.row_stack.capacity() * std::mem::size_of::<[f32; 64]>()
     }
 
     fn release(&mut self) {
         self.stage_planes = Vec::new();
         self.in_buf = Vec::new();
-        self.row_stack = Vec::new();
     }
 
     fn trim_to_budget(&mut self) {
@@ -2211,6 +2110,7 @@ struct Stage {
     op: SpatialOp,
     /// Bytecode producing the stage input plane.
     input_ops: Vec<Op>,
+    plan: fused::Plan,
     /// Peak VM stack depth of `input_ops`.
     input_depth: u8,
     /// Halo (pixels) this stage must produce around the output domain for downstream stages.
@@ -2280,7 +2180,7 @@ impl FromStr for PointwiseProgram {
 /// bytecode, [`PointwiseProgram::from_ops`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct PointwiseProgram {
-    plan: Option<fused::Plan>,
+    plan: fused::Plan,
     ops: Vec<Op>,
     bands: Vec<Band>,
     depth: u8,
@@ -2289,6 +2189,7 @@ pub struct PointwiseProgram {
 /// A validated spatial program: a DAG of spatial stages feeding root bytecode.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpatialProgram {
+    plan: fused::Plan,
     ops: Vec<Op>,
     bands: Vec<Band>,
     depth: u8,
@@ -2298,15 +2199,16 @@ pub struct SpatialProgram {
     halo: u8,
 }
 
-/// Reusable stack for [`PointwiseProgram::eval_row`], so rows don't re-zero a stack each call.
+/// Scratch handle for the row APIs. Evaluation now uses bounded local storage
+/// independent of the caller's row width.
 #[derive(Debug, Clone, Default)]
-pub struct RowScratch<const N: usize>(Vec<[f32; N]>);
+pub struct RowScratch<const N: usize>(());
 
 impl<const N: usize> RowScratch<N> {
-    /// An empty scratch; it grows to the deepest program it is used with.
+    /// An empty scratch handle.
     #[inline]
     pub const fn new() -> Self {
-        Self(Vec::new())
+        Self(())
     }
 }
 
@@ -2791,7 +2693,7 @@ impl PointwiseProgram {
         }
         let depth = validate_ops(&ops, bands.len(), 0)?;
         Ok(Self {
-            plan: fused::Plan::recognize(&ops),
+            plan: fused::Plan::compile(&ops),
             ops,
             bands,
             depth,
@@ -2879,7 +2781,7 @@ impl PointwiseProgram {
     pub fn eval_row<const N: usize>(
         &self,
         rows: &[[f32; N]],
-        scratch: &mut RowScratch<N>,
+        _scratch: &mut RowScratch<N>,
         out: &mut [f32; N],
     ) {
         assert_eq!(
@@ -2887,7 +2789,7 @@ impl PointwiseProgram {
             self.bands.len(),
             "PointwiseProgram::eval_row: one row per band slot"
         );
-        self.eval_row_source(RowSource::Array(rows), scratch, out);
+        self.eval_row_source(rows.iter().map(|r| r.as_slice()), out);
     }
 
     /// Evaluate `N` contiguous pixels from borrowed `&[f32; N]` band rows without copying.
@@ -2898,7 +2800,7 @@ impl PointwiseProgram {
     pub fn eval_row_slices<const N: usize>(
         &self,
         rows: &[&[f32; N]],
-        scratch: &mut RowScratch<N>,
+        _scratch: &mut RowScratch<N>,
         out: &mut [f32; N],
     ) {
         assert_eq!(
@@ -2906,45 +2808,24 @@ impl PointwiseProgram {
             self.bands.len(),
             "PointwiseProgram::eval_row_slices: one row per band slot"
         );
-        self.eval_row_source(RowSource::SliceRefs(rows), scratch, out);
+        self.eval_row_source(rows.iter().map(|r| r.as_slice()), out);
     }
 
     #[inline(always)]
-    fn eval_row_source<const N: usize>(
-        &self,
-        src: RowSource<'_, N>,
-        scratch: &mut RowScratch<N>,
-        out: &mut [f32; N],
-    ) {
-        if let Some(plan) = self.plan {
-            let mut bands: [&[f32]; MAX_EXPR_BANDS] = [&[]; MAX_EXPR_BANDS];
-            let bands = &mut bands[..self.bands.len()];
-            for (slot, b) in bands.iter_mut().enumerate() {
-                let Some(row) = row_source_band(&src, slot as u8) else {
-                    unreachable!("validated row slot")
-                };
-                *b = row;
-            }
-            return plan.run(&self.ops, bands, None, out);
+    fn eval_row_source<'a>(&self, rows: impl Iterator<Item = &'a [f32]>, out: &mut [f32]) {
+        let mut bands: [&[f32]; MAX_EXPR_BANDS] = [&[]; MAX_EXPR_BANDS];
+        let bands = &mut bands[..self.bands.len()];
+        for (dst, row) in bands.iter_mut().zip(rows) {
+            *dst = row;
         }
-        let needed = usize::from(self.depth).max(1);
-        if scratch.0.len() < needed {
-            scratch.0.resize(needed, [0.0f32; N]);
-        }
-        let stack = &mut scratch.0[..needed];
-        #[cfg(target_arch = "wasm32")]
-        if N == 64 {
-            return eval_ops_chunk_64(&self.ops, src, stack, out);
-        }
-        eval_ops_row_with_slice(&self.ops, src, stack, out);
+        self.plan.run(bands, &[], None, out);
     }
 
     /// Evaluate arbitrary-length planar slices in slot order without copying into `[f32; N]`
     /// buffers.
     ///
     /// Each slice in `bands` must hold at least `out.len()` samples.
-    /// Arithmetic programs fuse loads and evaluation over small vectors. Other programs
-    /// use the 64-pixel row interpreter with a scalar remainder.
+    /// All operations run in bounded chunks, including partial final vectors.
     ///
     /// ```
     /// use rastermath::{PointwiseProgram, RowScratch};
@@ -2960,43 +2841,11 @@ impl PointwiseProgram {
     pub fn eval_slices(
         &self,
         bands: &[&[f32]],
-        scratch: &mut RowScratch<64>,
+        _scratch: &mut RowScratch<64>,
         out: &mut [f32],
     ) -> Result<(), EvalError> {
         self.check_slices(bands, out.len())?;
-        if let Some(plan) = self.plan {
-            plan.run(&self.ops, bands, None, out);
-            return Ok(());
-        }
-        let len = out.len();
-        if len == 0 {
-            return Ok(());
-        }
-        let (out_chunks, out_tail) = out.as_chunks_mut::<64>();
-        if !out_chunks.is_empty() {
-            let needed = usize::from(self.depth).max(1);
-            if scratch.0.len() < needed {
-                scratch.0.resize(needed, [0.0f32; 64]);
-            }
-            let stack = &mut scratch.0[..needed];
-            for (c, out_chunk) in out_chunks.iter_mut().enumerate() {
-                eval_ops_chunk_64::<64>(
-                    &self.ops,
-                    RowSource::Slices {
-                        bands,
-                        stages: &[],
-                        x_off: c * 64,
-                    },
-                    stack,
-                    out_chunk,
-                );
-            }
-        }
-        let tail_start = out_chunks.len() * 64;
-        for (i, dst) in out_tail.iter_mut().enumerate() {
-            let x = tail_start + i;
-            *dst = eval_ops_scalar(&self.ops, |slot| bands[usize::from(slot)][x], |_| f32::NAN);
-        }
+        self.plan.run(bands, &[], None, out);
         Ok(())
     }
 
@@ -3039,17 +2888,7 @@ impl PointwiseProgram {
                 got: valid.len(),
             });
         }
-        if let Some(plan) = self.plan {
-            plan.run(&self.ops, bands, Some(valid), out);
-        } else {
-            for (i, x) in out.iter_mut().enumerate() {
-                *x = if valid[i] == 0 {
-                    f32::NAN
-                } else {
-                    eval_ops_scalar(&self.ops, |s| bands[s as usize][i], |_| f32::NAN)
-                };
-            }
-        }
+        self.plan.run(bands, &[], Some(valid), out);
         Ok(())
     }
 
@@ -3097,32 +2936,20 @@ impl PointwiseProgram {
         out: &mut [f32],
     ) -> Result<(), EvalError> {
         let (out_w, out_h) = check_plane(&self.bands, 0, bands, w, h, out)?;
-        if out_w == 0 || out_h == 0 {
-            return Ok(());
-        }
-        STAGE_SCRATCH.with(|cell| {
-            let mut guard = StageScratchGuard(cell.borrow_mut());
-            self.eval_plane_checked(bands, w, out_w, out_h, &mut guard.0.row_stack, out);
-        });
+        self.plan.run(bands, &[], None, &mut out[..out_w * out_h]);
         Ok(())
     }
 
-    /// Like [`Self::eval_plane`], using caller-owned [`PlaneScratch`] instead of thread-local
-    /// scratch buffers.
+    /// Like [`Self::eval_plane`]. Pointwise evaluation needs no plane scratch.
     pub fn eval_plane_with_scratch(
         &self,
         bands: &[&[f32]],
         w: usize,
         h: usize,
-        scratch: &mut PlaneScratch,
+        _scratch: &mut PlaneScratch,
         out: &mut [f32],
     ) -> Result<(), EvalError> {
-        let (out_w, out_h) = check_plane(&self.bands, 0, bands, w, h, out)?;
-        if out_w == 0 || out_h == 0 {
-            return Ok(());
-        }
-        self.eval_plane_checked(bands, w, out_w, out_h, &mut scratch.stage.row_stack, out);
-        Ok(())
+        self.eval_plane(bands, w, h, out)
     }
 
     /// Evaluate over `w x h` band planes indexed by 1-based band number; see
@@ -3151,38 +2978,6 @@ impl PointwiseProgram {
         let mut slot_planes: [&[f32]; MAX_EXPR_BANDS] = [&[]; MAX_EXPR_BANDS];
         let slots = remap_bands_1based(&self.bands, bands_1based, &mut slot_planes)?;
         self.eval_plane_with_scratch(slots, w, h, scratch, out)
-    }
-
-    fn eval_plane_checked(
-        &self,
-        bands: &[&[f32]],
-        full_w: usize,
-        out_w: usize,
-        out_h: usize,
-        row_stack: &mut Vec<[f32; 64]>,
-        out: &mut [f32],
-    ) {
-        if let Some(plan) = self.plan {
-            return plan.run(&self.ops, bands, None, &mut out[..out_w * out_h]);
-        }
-        eval_ops_rect(
-            &self.ops,
-            self.depth,
-            &EvalRectCtx {
-                band_planes: bands,
-                full_w,
-                total_halo: 0,
-                stage_planes: &[],
-                stages: &[],
-            },
-            EvalRectRegion {
-                rw: out_w,
-                rh: out_h,
-                req_halo: 0,
-            },
-            row_stack,
-            out,
-        );
     }
 }
 
@@ -3357,8 +3152,7 @@ impl SpatialProgram {
                     sc.in_buf.resize(in_len, 0.0);
                 }
                 eval_ops_rect(
-                    &stage.input_ops,
-                    stage.input_depth,
+                    &stage.plan,
                     &EvalRectCtx {
                         band_planes,
                         full_w,
@@ -3371,7 +3165,6 @@ impl SpatialProgram {
                         rh: ih,
                         req_halo: in_halo,
                     },
-                    &mut sc.row_stack,
                     &mut sc.in_buf[..in_len],
                 );
                 &sc.in_buf[..in_len]
@@ -3384,8 +3177,7 @@ impl SpatialProgram {
 
         if !direct_root {
             eval_ops_rect(
-                &self.ops,
-                self.depth,
+                &self.plan,
                 &EvalRectCtx {
                     band_planes,
                     full_w,
@@ -3398,7 +3190,6 @@ impl SpatialProgram {
                     rh: out_h,
                     req_halo: 0,
                 },
-                &mut sc.row_stack,
                 out,
             );
         }
@@ -3514,7 +3305,7 @@ fn compile_impl(
     let depth = validate_ops(&ops, bands.len(), stages.len())?;
     if stages.is_empty() {
         return Ok(Program::Pointwise(PointwiseProgram {
-            plan: fused::Plan::recognize(&ops),
+            plan: fused::Plan::compile(&ops),
             ops,
             bands,
             depth,
@@ -3522,6 +3313,7 @@ fn compile_impl(
     }
     for i in 0..stages.len() {
         stages[i].input_depth = validate_ops(&stages[i].input_ops, bands.len(), i)?;
+        stages[i].plan = fused::Plan::compile(&stages[i].input_ops);
     }
 
     // Halo planning, dependents before dependencies: a stage must produce enough border for
@@ -3543,22 +3335,13 @@ fn compile_impl(
         }
     }
     Ok(Program::Spatial(SpatialProgram {
+        plan: fused::Plan::compile(&ops),
         ops,
         bands,
         depth,
         stages,
         halo: total_halo as u8,
     }))
-}
-
-enum RowSource<'a, const N: usize> {
-    Array(&'a [[f32; N]]),
-    SliceRefs(&'a [&'a [f32; N]]),
-    Slices {
-        bands: &'a [&'a [f32]],
-        stages: &'a [&'a [f32]],
-        x_off: usize,
-    },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -3577,14 +3360,7 @@ struct EvalRectRegion {
     req_halo: usize,
 }
 
-fn eval_ops_rect(
-    ops: &[Op],
-    max_depth: u8,
-    ctx: &EvalRectCtx<'_>,
-    rect: EvalRectRegion,
-    row_stack: &mut Vec<[f32; 64]>,
-    out: &mut [f32],
-) {
+fn eval_ops_rect(plan: &fused::Plan, ctx: &EvalRectCtx<'_>, rect: EvalRectRegion, out: &mut [f32]) {
     let EvalRectCtx {
         band_planes,
         full_w,
@@ -3595,11 +3371,6 @@ fn eval_ops_rect(
     let EvalRectRegion { rw, rh, req_halo } = rect;
     let band_margin = total_halo - req_halo;
     let out_w = full_w - 2 * total_halo;
-    let needed = (max_depth as usize).max(1);
-    if row_stack.len() < needed {
-        row_stack.resize(needed, [0.0f32; 64]);
-    }
-    let stack = &mut row_stack[..needed];
     let n_bands = band_planes.len();
     let n_stages = stages.len();
     debug_assert!(n_bands <= MAX_EXPR_BANDS && n_stages <= MAX_STAGES);
@@ -3627,602 +3398,12 @@ fn eval_ops_rect(
         }
 
         let dst_row = &mut out[y * rw..(y + 1) * rw];
-        let (dst_chunks, dst_tail) = dst_row.as_chunks_mut::<64>();
-        for (c, dst_chunk) in dst_chunks.iter_mut().enumerate() {
-            eval_ops_chunk_64::<64>(
-                ops,
-                RowSource::Slices {
-                    bands: &band_row_slices[..n_bands],
-                    stages: &stage_row_slices[..n_stages],
-                    x_off: c * 64,
-                },
-                stack,
-                dst_chunk,
-            );
-        }
-        let tail_start = dst_chunks.len() * 64;
-        for (i, dst) in dst_tail.iter_mut().enumerate() {
-            let x = tail_start + i;
-            *dst = eval_ops_scalar(
-                ops,
-                |slot| band_row_slices[usize::from(slot)][x],
-                |idx| {
-                    stage_row_slices[usize::from(idx)]
-                        .get(x)
-                        .copied()
-                        .unwrap_or(f32::NAN)
-                },
-            );
-        }
-    }
-}
-
-#[inline(always)]
-fn row_source_band<'a, const N: usize>(
-    src: &'a RowSource<'_, N>,
-    slot: u8,
-) -> Option<&'a [f32; N]> {
-    match src {
-        RowSource::Array(band_rows) => band_rows.get(slot as usize),
-        RowSource::SliceRefs(band_rows) => band_rows.get(slot as usize).copied(),
-        RowSource::Slices { bands, x_off, .. } => bands
-            .get(slot as usize)
-            .and_then(|r| r.get(*x_off..))
-            .and_then(|r| r.first_chunk::<N>()),
-    }
-}
-
-// Share one interpreter between array and plane sources at width 64 on wasm.
-#[cfg_attr(target_arch = "wasm32", inline(never))]
-#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
-fn eval_ops_chunk_64<const N: usize>(
-    ops: &[Op],
-    src: RowSource<'_, N>,
-    stack: &mut [[f32; N]],
-    out: &mut [f32; N],
-) {
-    eval_ops_row_with_slice(ops, src, stack, out);
-}
-
-#[inline(always)]
-fn eval_ops_row_with_slice<const N: usize>(
-    ops: &[Op],
-    src: RowSource<'_, N>,
-    stack: &mut [[f32; N]],
-    out: &mut [f32; N],
-) {
-    let mut sp = 0usize;
-    let mut pc = 0usize;
-    let len = ops.len();
-
-    while pc < len {
-        let op = ops[pc];
-        // Peephole 1: LoadBand(s1), LoadBand(s2), {Add|Sub|Mul|Div} -> single pass, zero copies
-        if let Op::LoadBand(s1) = op
-            && pc + 2 < len
-            && let Op::LoadBand(s2) = ops[pc + 1]
-            && matches!(ops[pc + 2], Op::Add | Op::Sub | Op::Mul | Op::Div)
-            && let (Some(r1), Some(r2)) = (row_source_band(&src, s1), row_source_band(&src, s2))
-        {
-            let dst = &mut stack[sp];
-            match ops[pc + 2] {
-                Op::Add => {
-                    for i in 0..N {
-                        dst[i] = r1[i] + r2[i];
-                    }
-                }
-                Op::Sub => {
-                    for i in 0..N {
-                        dst[i] = r1[i] - r2[i];
-                    }
-                }
-                Op::Mul => {
-                    for i in 0..N {
-                        dst[i] = r1[i] * r2[i];
-                    }
-                }
-                Op::Div => {
-                    for i in 0..N {
-                        let d = r2[i];
-                        dst[i] = if d.abs() < DIV_EPSILON {
-                            f32::NAN
-                        } else {
-                            r1[i] / d
-                        };
-                    }
-                }
-                _ => unreachable!(),
-            }
-            sp += 1;
-            pc += 3;
-            continue;
-        }
-        // Peephole 2: LoadBand(s), {Add|Sub|Mul|Div} -> operate directly on stack[sp-1], zero copy
-        if let Op::LoadBand(s) = op
-            && pc + 1 < len
-            && sp > 0
-            && matches!(ops[pc + 1], Op::Add | Op::Sub | Op::Mul | Op::Div)
-            && let Some(rhs) = row_source_band(&src, s)
-        {
-            let lhs = &mut stack[sp - 1];
-            match ops[pc + 1] {
-                Op::Add => {
-                    for i in 0..N {
-                        lhs[i] += rhs[i];
-                    }
-                }
-                Op::Sub => {
-                    for i in 0..N {
-                        lhs[i] -= rhs[i];
-                    }
-                }
-                Op::Mul => {
-                    for i in 0..N {
-                        lhs[i] *= rhs[i];
-                    }
-                }
-                Op::Div => {
-                    for i in 0..N {
-                        let d = rhs[i];
-                        lhs[i] = if d.abs() < DIV_EPSILON {
-                            f32::NAN
-                        } else {
-                            lhs[i] / d
-                        };
-                    }
-                }
-                _ => unreachable!(),
-            }
-            pc += 2;
-            continue;
-        }
-        // Peephole 3: PushConst(c), {Add|Sub|Mul|Div|Lt|Le|Gt|Ge|Eq|Ne} -> scalar op, zero fill
-        if let Op::PushConst(c) = op
-            && pc + 1 < len
-            && sp > 0
-            && matches!(
-                ops[pc + 1],
-                Op::Add
-                    | Op::Sub
-                    | Op::Mul
-                    | Op::Div
-                    | Op::Lt
-                    | Op::Le
-                    | Op::Gt
-                    | Op::Ge
-                    | Op::Eq
-                    | Op::Ne
-            )
-        {
-            let lhs = &mut stack[sp - 1];
-            match ops[pc + 1] {
-                Op::Add => {
-                    for v in lhs.iter_mut() {
-                        *v += c;
-                    }
-                }
-                Op::Sub => {
-                    for v in lhs.iter_mut() {
-                        *v -= c;
-                    }
-                }
-                Op::Mul => {
-                    for v in lhs.iter_mut() {
-                        *v *= c;
-                    }
-                }
-                Op::Div => {
-                    if c.abs() < DIV_EPSILON {
-                        lhs.fill(f32::NAN);
-                    } else {
-                        for v in lhs.iter_mut() {
-                            *v /= c;
-                        }
-                    }
-                }
-                Op::Lt => {
-                    if c.is_nan() {
-                        lhs.fill(f32::NAN);
-                    } else {
-                        for v in lhs.iter_mut() {
-                            let a = *v;
-                            let r = if a < c { 1.0f32 } else { 0.0f32 };
-                            *v = if a.is_nan() { f32::NAN } else { r };
-                        }
-                    }
-                }
-                Op::Le => {
-                    if c.is_nan() {
-                        lhs.fill(f32::NAN);
-                    } else {
-                        for v in lhs.iter_mut() {
-                            let a = *v;
-                            let r = if a <= c { 1.0f32 } else { 0.0f32 };
-                            *v = if a.is_nan() { f32::NAN } else { r };
-                        }
-                    }
-                }
-                Op::Gt => {
-                    if c.is_nan() {
-                        lhs.fill(f32::NAN);
-                    } else {
-                        for v in lhs.iter_mut() {
-                            let a = *v;
-                            let r = if a > c { 1.0f32 } else { 0.0f32 };
-                            *v = if a.is_nan() { f32::NAN } else { r };
-                        }
-                    }
-                }
-                Op::Ge => {
-                    if c.is_nan() {
-                        lhs.fill(f32::NAN);
-                    } else {
-                        for v in lhs.iter_mut() {
-                            let a = *v;
-                            let r = if a >= c { 1.0f32 } else { 0.0f32 };
-                            *v = if a.is_nan() { f32::NAN } else { r };
-                        }
-                    }
-                }
-                Op::Eq => {
-                    if c.is_nan() {
-                        lhs.fill(f32::NAN);
-                    } else {
-                        for v in lhs.iter_mut() {
-                            let a = *v;
-                            let r = if a == c { 1.0f32 } else { 0.0f32 };
-                            *v = if a.is_nan() { f32::NAN } else { r };
-                        }
-                    }
-                }
-                Op::Ne => {
-                    if c.is_nan() {
-                        lhs.fill(f32::NAN);
-                    } else {
-                        for v in lhs.iter_mut() {
-                            let a = *v;
-                            let r = if a != c { 1.0f32 } else { 0.0f32 };
-                            *v = if a.is_nan() { f32::NAN } else { r };
-                        }
-                    }
-                }
-                _ => unreachable!(),
-            }
-            pc += 2;
-            continue;
-        }
-        // Negative literals are lowered as PushConst, Neg. Consume either
-        // spelling without filling a constant row or changing wire bytecode.
-        if let Op::PushConst(c) = op
-            && sp > 0
-            && let Some((power, consumed)) = match ops[pc + 1..] {
-                [Op::Pow, ..] => Some((c, 2)),
-                [Op::Neg, Op::Pow, ..] => Some((-c, 3)),
-                _ => None,
-            }
-            && power.abs() <= 16.0
-            && power.trunc() == power
-        {
-            pow_row_integer(&mut stack[sp - 1], power as i32);
-            pc += consumed;
-            continue;
-        }
-        pc += 1;
-        dispatch_vm_row!(op, stack, sp, N, {
-            Op::PushConst(c) => {
-                stack[sp].fill(c);
-                sp += 1;
-            }
-            Op::LoadBand(slot) => {
-                if let Some(row) = row_source_band(&src, slot) {
-                    stack[sp] = *row;
-                } else {
-                    stack[sp].fill(f32::NAN);
-                }
-                sp += 1;
-            }
-            Op::LoadStage(stage_idx) => {
-                match &src {
-                    RowSource::Array(_) | RowSource::SliceRefs(_) => stack[sp].fill(f32::NAN),
-                    RowSource::Slices { stages, x_off, .. } => {
-                        if let Some(row) = stages
-                            .get(stage_idx as usize)
-                            .and_then(|r| r.get(*x_off..))
-                            .and_then(|r| r.first_chunk::<N>())
-                        {
-                            stack[sp] = *row;
-                        } else {
-                            stack[sp].fill(f32::NAN);
-                        }
-                    }
-                }
-                sp += 1;
-            }
-                Op::Add => {
-                    sp -= 1;
-                    let (lo, hi) = stack.split_at_mut(sp);
-                    let lhs = &mut lo[sp - 1];
-                    let rhs = &hi[0];
-                    for i in 0..N {
-                        lhs[i] += rhs[i];
-                    }
-                }
-                Op::Sub => {
-                    sp -= 1;
-                    let (lo, hi) = stack.split_at_mut(sp);
-                    let lhs = &mut lo[sp - 1];
-                    let rhs = &hi[0];
-                    for i in 0..N {
-                        lhs[i] -= rhs[i];
-                    }
-                }
-                Op::Mul => {
-                    sp -= 1;
-                    let (lo, hi) = stack.split_at_mut(sp);
-                    let lhs = &mut lo[sp - 1];
-                    let rhs = &hi[0];
-                    for i in 0..N {
-                        lhs[i] *= rhs[i];
-                    }
-                }
-                Op::Div => {
-                    sp -= 1;
-                    let (lo, hi) = stack.split_at_mut(sp);
-                    let lhs = &mut lo[sp - 1];
-                    let rhs = &hi[0];
-                    for i in 0..N {
-                        let d = rhs[i];
-                        lhs[i] = if d.abs() < DIV_EPSILON { f32::NAN } else { lhs[i] / d };
-                    }
-                }
-                Op::ModPow2(c) => {
-                    let c = c.get();
-                    let s = &mut stack[sp - 1];
-                    let r = c.recip();
-                    for v in s.iter_mut() {
-                        let a = *v;
-                        *v = mod_pow2_finish(a, c, a * r);
-                    }
-                }
-                Op::FloorDiv => {
-                    pilot_row_arm_body!(Binary, Elementwise(scalar32::floor_div), stack, sp, N);
-                }
-                Op::Mod => {
-                    pilot_row_arm_body!(Binary, Elementwise(scalar32::tile_mod), stack, sp, N);
-                }
-                Op::Pow => {
-                    sp -= 1;
-                    let (lo, hi) = stack.split_at_mut(sp);
-                    let lhs = &mut lo[sp - 1];
-                    let rhs = &hi[0];
-                    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(feature = "force-scalar")))]
-                    eval_pow_row_wasm(lhs, rhs);
-                    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128", not(feature = "force-scalar"))))]
-                    for i in 0..N {
-                        lhs[i] = eval_pow_f32(lhs[i], rhs[i]);
-                    }
-                }
-                Op::BitNot => {
-                    let s = &mut stack[sp - 1];
-                    for i in 0..N {
-                        let x = s[i];
-                        s[i] = if x.is_nan() {
-                            f32::NAN
-                        } else if x == 0.0 {
-                            1.0
-                        } else {
-                            0.0
-                        };
-                    }
-                }
-                Op::In(n) => {
-                    let k = n.usize();
-                    let base = sp - (k + 1);
-                    let (lo, hi) = stack.split_at_mut(base + 1);
-                    let lhs = &mut lo[base];
-                    for i in 0..N {
-                        let x = lhs[i];
-                        lhs[i] = if x.is_nan() {
-                            f32::NAN
-                        } else {
-                            let mut matched = 0.0;
-                            for j in 0..k {
-                                if x == hi[j][i] {
-                                    matched = 1.0;
-                                    break;
-                                }
-                            }
-                            matched
-                        };
-                    }
-                    sp = base + 1;
-                }
-                Op::Neg => {
-                    let s = &mut stack[sp - 1];
-                    for i in 0..N {
-                        s[i] = -s[i];
-                    }
-                }
-                Op::Clip => {
-                    let (lo_part, hi_part) = stack.split_at_mut(sp - 2);
-                    let target = &mut lo_part[sp - 3];
-                    let lo_v = &hi_part[0];
-                    let hi_v = &hi_part[1];
-                    for i in 0..N {
-                        let x = target[i];
-                        let a = lo_v[i];
-                        let b = hi_v[i];
-                        target[i] = scalar32::clip(x,a,b);
-                    }
-                    sp -= 2;
-                }
-                Op::Lt => {
-                    sp -= 1;
-                    let (lo, hi) = stack.split_at_mut(sp);
-                    let lhs = &mut lo[sp - 1];
-                    let rhs = &hi[0];
-                    for i in 0..N {
-                        let a = lhs[i];
-                        let b = rhs[i];
-                        let r = if a < b { 1.0f32 } else { 0.0f32 };
-                        lhs[i] = if a.is_nan() | b.is_nan() { f32::NAN } else { r };
-                    }
-                }
-                Op::Le => {
-                    sp -= 1;
-                    let (lo, hi) = stack.split_at_mut(sp);
-                    let lhs = &mut lo[sp - 1];
-                    let rhs = &hi[0];
-                    for i in 0..N {
-                        let a = lhs[i];
-                        let b = rhs[i];
-                        let r = if a <= b { 1.0f32 } else { 0.0f32 };
-                        lhs[i] = if a.is_nan() | b.is_nan() { f32::NAN } else { r };
-                    }
-                }
-                Op::Gt => {
-                    sp -= 1;
-                    let (lo, hi) = stack.split_at_mut(sp);
-                    let lhs = &mut lo[sp - 1];
-                    let rhs = &hi[0];
-                    for i in 0..N {
-                        let a = lhs[i];
-                        let b = rhs[i];
-                        let r = if a > b { 1.0f32 } else { 0.0f32 };
-                        lhs[i] = if a.is_nan() | b.is_nan() { f32::NAN } else { r };
-                    }
-                }
-                Op::Ge => {
-                    sp -= 1;
-                    let (lo, hi) = stack.split_at_mut(sp);
-                    let lhs = &mut lo[sp - 1];
-                    let rhs = &hi[0];
-                    for i in 0..N {
-                        let a = lhs[i];
-                        let b = rhs[i];
-                        let r = if a >= b { 1.0f32 } else { 0.0f32 };
-                        lhs[i] = if a.is_nan() | b.is_nan() { f32::NAN } else { r };
-                    }
-                }
-                Op::Eq => {
-                    sp -= 1;
-                    let (lo, hi) = stack.split_at_mut(sp);
-                    let lhs = &mut lo[sp - 1];
-                    let rhs = &hi[0];
-                    for i in 0..N {
-                        let a = lhs[i];
-                        let b = rhs[i];
-                        let r = if a == b { 1.0f32 } else { 0.0f32 };
-                        lhs[i] = if a.is_nan() | b.is_nan() { f32::NAN } else { r };
-                    }
-                }
-                Op::Ne => {
-                    sp -= 1;
-                    let (lo, hi) = stack.split_at_mut(sp);
-                    let lhs = &mut lo[sp - 1];
-                    let rhs = &hi[0];
-                    for i in 0..N {
-                        let a = lhs[i];
-                        let b = rhs[i];
-                        let r = if a != b { 1.0f32 } else { 0.0f32 };
-                        lhs[i] = if a.is_nan() | b.is_nan() { f32::NAN } else { r };
-                    }
-                }
-                Op::Where => {
-                    let (lo_part, hi_part) = stack.split_at_mut(sp - 2);
-                    let cond = &mut lo_part[sp - 3];
-                    let a_v = &hi_part[0];
-                    let b_v = &hi_part[1];
-                    for i in 0..N {
-                        let c = cond[i];
-                        let v = if c != 0.0 { a_v[i] } else { b_v[i] };
-                        cond[i] = if c.is_nan() { f32::NAN } else { v };
-                    }
-                    sp -= 2;
-                }
-                Op::IsFinite => {
-                    let s = &mut stack[sp - 1];
-                    for i in 0..N {
-                        s[i] = if s[i].is_finite() { 1.0 } else { 0.0 };
-                    }
-                }
-                Op::IsNan => {
-                    let s = &mut stack[sp - 1];
-                    for i in 0..N {
-                        s[i] = if s[i].is_nan() { 1.0 } else { 0.0 };
-                    }
-                }
-                Op::IsInf => {
-                    let s = &mut stack[sp - 1];
-                    for i in 0..N {
-                        s[i] = if s[i].is_infinite() { 1.0 } else { 0.0 };
-                    }
-                }
-                Op::Median(n) => {
-                    let k = n.usize();
-                    let base = sp - k;
-                    let mut tmp = [0.0f32; MAX_EXPR_BANDS];
-                    for i in 0..N {
-                        let mut has_nan = false;
-                        for j in 0..k {
-                            let v = stack[base + j][i];
-                            if v.is_nan() {
-                                has_nan = true;
-                                break;
-                            }
-                            tmp[j] = v;
-                        }
-                        stack[base][i] = if has_nan || k == 0 {
-                            f32::NAN
-                        } else {
-                            let slice = &mut tmp[..k];
-                            slice.sort_unstable_by(f32::total_cmp);
-                            if k % 2 == 1 {
-                                slice[k / 2]
-                            } else {
-                                slice[k / 2 - 1].midpoint(slice[k / 2])
-                            }
-                        };
-                    }
-                    sp = base + 1;
-                }
-                Op::Var(n) | Op::Std(n) => {
-                    let k = n.usize();
-                    let base = sp - k;
-                    let is_std = matches!(op, Op::Std(_));
-                    let mut tmp = [0.0f32; MAX_EXPR_BANDS];
-                    for i in 0..N {
-                        let mut has_nan = false;
-                        for j in 0..k {
-                            let v = stack[base + j][i];
-                            if v.is_nan() {
-                                has_nan = true;
-                                break;
-                            }
-                            tmp[j] = v;
-                        }
-                        stack[base][i] = if has_nan || k == 0 {
-                            f32::NAN
-                        } else if k == 1 {
-                            if tmp[0].is_finite() { 0.0 } else { f32::NAN }
-                        } else {
-                            let (var, scale) = scalar32::variance_parts(&tmp[..k]);
-                            if is_std {
-                                (var.sqrt() * scale) as f32
-                            } else {
-                                (var * scale * scale) as f32
-                            }
-                        };
-                    }
-                    sp = base + 1;
-                }
-        });
-    }
-
-    if sp > 0 {
-        *out = stack[sp - 1];
-    } else {
-        out.fill(f32::NAN);
+        plan.run(
+            &band_row_slices[..n_bands],
+            &stage_row_slices[..n_stages],
+            None,
+            dst_row,
+        );
     }
 }
 
@@ -4455,6 +3636,7 @@ impl VmCompiler<'_> {
             op,
             input_ops,
             input_depth: 0,
+            plan: fused::Plan::default(),
             out_halo: 0,
         });
         self.ops.push(Op::LoadStage(stage_idx));
