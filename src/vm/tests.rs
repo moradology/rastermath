@@ -21,6 +21,15 @@ fn has_where(prog: &Program) -> bool {
 }
 
 #[test]
+fn compile_options_are_hashable() {
+    fn assert_hash<T: core::hash::Hash>() {}
+
+    assert_hash::<Precision>();
+    assert_hash::<OpBudget>();
+    assert_hash::<CompileOptions>();
+}
+
+#[test]
 fn exp_and_pow_rows_preserve_finite_exponent_extremes() {
     let mut out = [0.0; 4];
     let x = [88.5_f32, -90.0, 0.0, 1.0];

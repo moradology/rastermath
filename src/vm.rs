@@ -25,7 +25,7 @@ use crate::wire::{GPU_MAX_BANDS, GPU_MAX_OPS, Op, Pow2};
 
 /// Floating-point evaluation precision of a [`Backend`].
 #[non_exhaustive]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Precision {
     /// 32-bit IEEE-754 floating point.
     F32,
@@ -50,7 +50,7 @@ pub enum Arithmetic {
 
 /// Bytecode instruction-count budget of a [`Backend`].
 #[non_exhaustive]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum OpBudget {
     /// Tree-walking evaluator with no bytecode (bounded by parser size limits).
     NoBytecode,
@@ -2046,7 +2046,7 @@ impl FromStr for Band {
 ///     CompileErrorKind::LimitExceeded { what: Limit::Ops, got: 3, max: 2 }
 /// ));
 /// ```
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct CompileOptions {
     max_ops: usize,
     max_source_bytes: usize,
