@@ -68,7 +68,6 @@
 //! Programs have private fields and are validated on construction, so hand-built bytecode
 //! enters only through [`PointwiseProgram::from_ops`]. Plane evaluation checks every size
 //! and returns [`EvalError`] instead of panicking.
-#![cfg_attr(docsrs, feature(doc_cfg))]
 #![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
 #![warn(missing_docs, missing_debug_implementations, unreachable_pub)]
 #![deny(unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks)]
@@ -85,7 +84,7 @@ mod vm;
 pub mod wire;
 
 #[cfg(feature = "conformance")]
-#[cfg_attr(docsrs, doc(cfg(feature = "conformance")))]
+#[doc(hidden)]
 pub mod conformance;
 
 pub use ast::{ExprDialect, MAX_EXPR_BANDS};

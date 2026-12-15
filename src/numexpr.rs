@@ -140,6 +140,7 @@ enum More {
 /// The type numexpr gives a result over bands of whole numbers, narrowest first: numpy
 /// stacks a program's results in the widest of them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
 pub enum Kind {
     /// Boolean (`0` / `1`).
     Bool,
@@ -631,87 +632,8 @@ fn band_index(ident: &str) -> Option<usize> {
     n.checked_sub(1)
 }
 
-/// Exact integer range of IEEE-754 `f64` (`[-2^53, 2^53]`).
-const MAX_EXACT_F64_INT: i64 = 1_i64 << 53;
-
-/// The exact value of a constant whole-number expression (integer literals combined with
-/// unary `-`, arithmetic and shifts), or `None` if it reads a band, a float, anything
-/// else, or any intermediate result leaves `[-2^53, 2^53]` (where runtime `f64` evaluation
-/// could round and disagree with exact integer arithmetic).
-fn const_int(expr: &Expr<'_>) -> Option<i64> {
-    let check_exact = |v: i64| (v.unsigned_abs() <= MAX_EXACT_F64_INT as u64).then_some(v);
-    match expr {
-        Expr::Num {
-            value,
-            is_float: false,
-            ..
-        } => (value.fract() == 0.0 && value.abs() <= MAX_EXACT_F64_INT as f64)
-            .then_some(*value as i64),
-        Expr::Unary {
-            op: UnaryOp::Neg,
-            expr,
-        } => const_int(expr)
-            .and_then(i64::checked_neg)
-            .and_then(check_exact),
-        Expr::Binary { op, lhs, rhs } => {
-            let (a, b) = (const_int(lhs)?, const_int(rhs)?);
-            let res = match op {
-                BinaryOp::Add => a.checked_add(b),
-                BinaryOp::Sub => a.checked_sub(b),
-                BinaryOp::Mul => a.checked_mul(b),
-                BinaryOp::Pow => a.checked_pow(u32::try_from(b).ok()?),
-                BinaryOp::Shl if (0..=53).contains(&b) => a.checked_mul(1 << b),
-                BinaryOp::Shr if b >= 0 => Some(a >> b.min(63)),
-                _ => None,
-            }?;
-            check_exact(res)
-        }
-        _ => None,
-    }
-}
-
-/// Python folds constant shifts before numexpr converts the result to a
-/// float. Keep a chain as a coefficient and a count of trailing zero bits,
-/// so even `1 << 64 >> 64` works without allocating a big integer.
-fn const_shift(left: bool, lhs: &Expr<'_>, rhs: &Expr<'_>) -> Option<(i64, i64)> {
-    let (a, bits) = match lhs {
-        Expr::Binary {
-            op: BinaryOp::Shl,
-            lhs,
-            rhs,
-        } => const_shift(true, lhs, rhs)?,
-        Expr::Binary {
-            op: BinaryOp::Shr,
-            lhs,
-            rhs,
-        } => const_shift(false, lhs, rhs)?,
-        _ => (const_int(lhs)?, 0),
-    };
-    let count = const_int(rhs)?;
-    if count < 0 {
-        return None;
-    }
-    if left {
-        Some((a, bits.checked_add(count)?))
-    } else if count <= bits {
-        Some((a, bits - count))
-    } else {
-        Some((a >> (count - bits).min(63), 0))
-    }
-}
-
-fn shifted_constant(a: i64, bits: i64) -> Node {
-    if a == 0 {
-        return Node::Int(0);
-    }
-    if bits < 64
-        && let Ok(n) = i64::try_from(i128::from(a) << bits)
-    {
-        return Node::Int(n);
-    }
-    // Larger shifts overflow f64 at 1024 bits, independently of the coefficient.
-    Node::Num(a as f64 * 2.0_f64.powi(bits.min(1024) as i32))
-}
+mod constant;
+use constant::const_int;
 
 struct Lowerer<'s> {
     /// The whole source, for spans.
@@ -758,6 +680,10 @@ impl Lowerer<'_> {
     /// [`More::LogicalNot`] vs [`More::BitNotInt`] at compile time rather than walking the
     /// tree per pixel.
     fn lower(&mut self, expr: &Expr<'_>) -> Result<(Node, Dtype), CompileError> {
+        if let Some(node) = constant::shifted(expr) {
+            self.extended = true;
+            return Ok((node, Dtype::Whole));
+        }
         match expr {
             Expr::Num {
                 value, is_float, ..
@@ -840,9 +766,6 @@ impl Lowerer<'_> {
                     BinaryOp::Shr => ResolvedCall::Shr,
                     _ => unreachable!(),
                 };
-                if let Some(folded) = self.fold_shift(resolved, lhs, rhs) {
-                    return Ok(folded);
-                }
                 Ok(lower_pilot_binary(
                     resolved,
                     l,
@@ -862,22 +785,6 @@ impl Lowerer<'_> {
         }
     }
 
-    fn fold_shift(
-        &mut self,
-        call: ResolvedCall,
-        lhs: &Expr<'_>,
-        rhs: &Expr<'_>,
-    ) -> Option<(Node, Dtype)> {
-        let left = match call {
-            ResolvedCall::Shl => true,
-            ResolvedCall::Shr => false,
-            _ => return None,
-        };
-        let (a, bits) = const_shift(left, lhs, rhs)?;
-        self.extended = true;
-        Some((shifted_constant(a, bits), Dtype::Whole))
-    }
-
     fn lower_call(
         &mut self,
         ident: &str,
@@ -886,11 +793,6 @@ impl Lowerer<'_> {
         let resolved = ExprDialect::PointF64
             .resolve_call(ident, raw_args.len())
             .map_err(|e| e.with_span(subspan(self.src, ident)))?;
-        if let [lhs, rhs] = raw_args
-            && let Some(folded) = self.fold_shift(resolved, lhs, rhs)
-        {
-            return Ok(folded);
-        }
         // numexpr folds trunc(integer constant) with NumPy before array promotion.
         if resolved == ResolvedCall::Trunc
             && let Some(n) = const_int(&raw_args[0])

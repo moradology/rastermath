@@ -21,7 +21,7 @@ use crate::wire::Op;
 /// assert!(matches!(err.kind(), CompileErrorKind::UnknownIdentifier));
 /// assert_eq!(err.span(), Some(5..8));
 /// ```
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CompileError {
     kind: CompileErrorKind,
     span: Option<Range<usize>>,
@@ -168,7 +168,7 @@ impl std::error::Error for CompileError {}
 
 /// Category of a [`CompileError`].
 #[non_exhaustive]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CompileErrorKind {
     /// Malformed source: a bad token, an unbalanced parenthesis, a missing operand, an empty
     /// expression.
@@ -213,7 +213,7 @@ pub enum CompileErrorKind {
 
 /// A size limit named by [`CompileErrorKind::LimitExceeded`].
 #[non_exhaustive]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Limit {
     /// Source length in bytes.
     SourceBytes,
@@ -290,7 +290,7 @@ impl fmt::Display for BufferRole {
 
 /// Why an evaluation over planes or buffers was rejected before touching any data.
 #[non_exhaustive]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EvalError {
     /// The number of band planes differs from the program's band count.
     BandCount {

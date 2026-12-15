@@ -1,6 +1,6 @@
 [package]
 name = "rastermath"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
@@ -20,7 +20,6 @@ include = [
 
 [package.metadata.docs.rs]
 all-features = true
-rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 default = []
@@ -42,7 +41,7 @@ missing_docs = "warn"
 missing_debug_implementations = "warn"
 unreachable_pub = "warn"
 unsafe_op_in_unsafe_fn = "deny"
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(docsrs)", "cfg(bench_pair)", "cfg(kani)"] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(bench_pair)", "cfg(kani)"] }
 
 [lints.clippy]
 undocumented_unsafe_blocks = "deny"
