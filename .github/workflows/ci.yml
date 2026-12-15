@@ -26,6 +26,7 @@ jobs:
 
   kani:
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     env:
       KANI_VERSION: "0.68.0"
     steps:
