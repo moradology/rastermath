@@ -57,7 +57,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ## What it does
 
 - **Compiler (`Program`)**: parses TiTiler / `numexpr`-style band-math expressions (`(b2 - b1) / (b2 + b1)`, `where(...)`, `in(...)`, math functions, comparisons, bitwise ops) into a validated `Program`: either a `PointwiseProgram` or, when focal or gradient operators appear, a `SpatialProgram`. Limits are exact (`CompileOptions`) and failures are a `CompileError` with a `CompileErrorKind` and a byte span.
-- **Bytecode VM**: evaluates a `PointwiseProgram` per pixel (`eval`, `eval_f64`, `eval_by_band_number`), per row (`eval_row`, `eval_slices` with a reusable `RowScratch`), or any `Program` over a padded plane (`eval_plane`, `eval_plane_by_band_number`, or `eval_plane_with_scratch` with a caller-owned `PlaneScratch`, which checks every size and returns `EvalError` rather than panicking). Compiled programs sort `bands()` ascending by band number, so contiguous `b1..=bN` expressions match `[b1, b2, ...]` directly. `NaN` is nodata and generally propagates through arithmetic. For `/` and `%`, near-zero divisors yield `NaN`. Floor division (`//`) follows NumPy, including signed infinities for nonzero numbers divided by zero. It requires the CPU VM and is flagged by `check_gpu`. CPU powers follow `powf` special cases, including `NaN ** 0 == 1`, `1 ** NaN == 1`, and signed infinities for signed zero raised to a negative odd integer. `Program::nan_strict` tells you whether nodata can be pre-masked.
+- **Bytecode VM**: evaluates a `PointwiseProgram` per pixel (`eval`, `eval_f64`, `eval_by_band_number`), per row (`eval_row`, `eval_slices`, `eval_slices_masked`), or any `Program` over a padded plane (`eval_plane`, `eval_plane_by_band_number`, or `eval_plane_with_scratch` with a caller-owned `PlaneScratch`, which checks every size and returns `EvalError` rather than panicking). Compiled programs sort `bands()` ascending by band number, so contiguous `b1..=bN` expressions match `[b1, b2, ...]` directly. `NaN` is nodata and generally propagates through arithmetic. For `/` and `%`, near-zero divisors yield `NaN`. Floor division (`//`) follows NumPy, including signed infinities for nonzero numbers divided by zero. It requires the CPU VM and is flagged by `check_gpu`. CPU powers follow `powf` special cases, including `NaN ** 0 == 1`, `1 ** NaN == 1`, and signed infinities for signed zero raised to a negative odd integer. `Program::nan_strict` tells you whether nodata can be pre-masked.
 - **Spatial ops (`SpatialOp`)**: windows (`focal_max`, `focal_min`, `focal_mean`, `focal_std`; `WindowStat` over a `Radius` of 1–32) and 3×3 Sobel gradients (`dx`, `dy`, `grad`), with `O(1)` per-pixel sliding windows. `Program::halo` says how much border padding to supply.
 - **numexpr evaluator (`NumexprProgram`)**: a strict `f64` evaluator for `;`-separated multi-output expressions, with numexpr's result typing (`numexpr::Kind`).
 - **GPU wire IR (`wire`)**: `Op::wire_opcode()` assigns stable `u32` opcodes for GPU-supported instructions (`wire::GPU_MAX_BANDS = 8`, `wire::GPU_MAX_OPS = 256`), `wire::OPCODES` lists them, and `wire::WGSL_SWITCH_CASES` emits the matching WGSL dispatch table. `PointwiseProgram::check_gpu` says whether a program fits.
@@ -72,18 +72,26 @@ Not a general-purpose scripting language or scalar expression evaluator (use `ev
 
 ## SIMD policy and platforms
 
-- **x86_64 / aarch64:** there are no hand-written AVX2 or NEON intrinsics. The row evaluator works on fixed-width `[f32; N]` chunks that LLVM auto-vectorizes. There is **no runtime feature detection**: by default x86_64 builds target SSE2, and you get AVX2 only by compiling for it (`RUSTFLAGS="-C target-cpu=native"` or `-C target-feature=+avx2,+fma`). NEON is part of the aarch64 baseline, so it is used by default there.
+The CPU compiles validated pointwise bytecode once into a register plan. Rows, slices, masked slices and planes use the same plan. It also evaluates the pointwise work between spatial stages. Up to four live slots use 256-pixel tiles. Deeper expressions and short tails use 32-pixel tiles. Either register file holds at most 4 KiB. Pointwise evaluation allocates no heap storage. Spatial neighbourhood stages still use plane scratch.
+
+Adjacent arithmetic on input planes can share a vector loop. Other instructions reuse slots as operands expire. Zero mask bytes force NaN at the output, so functions such as `isnan` and `where` can still handle NaNs on valid lanes. Short final vectors are padded locally.
+
+- **x86_64 / aarch64:** LLVM auto-vectorizes the loops. x86_64 selects AVX2 at runtime when available and otherwise uses the baseline target. NEON is part of the aarch64 baseline.
 - **wasm32:** explicit `simd128` kernels (log, exp, trig, `atan2`, `pow`, …) are compiled only when the target feature is enabled at build time: `RUSTFLAGS="-C target-feature=+simd128"`. Without it, the scalar fallbacks are used.
 - **`force-scalar` feature:** disables every explicit SIMD kernel so the portable scalar paths can be tested (and run under Miri).
 - **`conformance` feature:** exposes `rastermath::conformance` (the declared cross-backend cases and parser probes) for differential tests and the fuzz targets. It is not part of the evaluation API.
 
 CI runs the test suite on `x86_64` and `aarch64` (`ubuntu-24.04-arm`), under Miri with `force-scalar`, and on `wasm32-wasip1` under `wasmtime` both with and without `simd128`. It also checks the MSRV (1.88) and `wasm32-unknown-unknown`.
 
+For release timings run `cargo bench --bench expressions`. To compare the working tree with a local Git revision, run `tools/bench-pair.sh <revision>`. This alternates the two implementations in one process and checks both against the baseline scalar evaluator.
+
 ## Unsafe code
 
-The crate is not `unsafe`-free. `src/` contains 14 `unsafe` blocks, all in `src/vm.rs`:
+The crate uses `unsafe` in three places.
 
-- 13 are in the wasm32 `simd128` kernels. They do unaligned `v128_load` / `v128_store` on caller slices inside bounds-checked loops, and are compiled only for `target_arch = "wasm32"` with `target_feature = "simd128"` and without `force-scalar`. Native x86_64 and aarch64 builds contain none of them.
+- Two calls in `src/vm/fused.rs` enter AVX2 functions after runtime feature detection.
+
+- 13 blocks are in the wasm32 `simd128` kernels. They do unaligned `v128_load` / `v128_store` on caller slices inside bounds-checked loops, and are compiled only for `target_arch = "wasm32"` with `target_feature = "simd128"` and without `force-scalar`. Native x86_64 and aarch64 builds contain none of them.
 - 1 is `Band::as_u16_slice`, a `#[repr(transparent)]` cast of `&[Band]` to `&[u16]`.
 
 The crate denies `unsafe_op_in_unsafe_fn` and `clippy::undocumented_unsafe_blocks`, so every block has a `SAFETY:` comment. CI runs the scalar paths under Miri, and tests (including the `row_parity` fuzz seeds) run under `wasmtime` with `simd128` enabled to check the kernels against the scalar evaluator.

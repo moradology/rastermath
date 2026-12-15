@@ -54,6 +54,19 @@ fn row_parity_on_edge_bit_patterns() {
 }
 
 #[test]
+fn parity_across_wide_tiles_and_partial_vectors() {
+    let values = EDGE_BITS
+        .iter()
+        .copied()
+        .map(f32::from_bits)
+        .collect::<Vec<_>>();
+    for expr in row_parity::exprs() {
+        let p = rastermath::PointwiseProgram::compile(&expr).unwrap();
+        row_parity::run::<293>(&p, &expr, &values);
+    }
+}
+
+#[test]
 fn row_parity_replays_fuzz_corpus() {
     let exprs = row_parity::exprs();
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz");

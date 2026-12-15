@@ -121,3 +121,136 @@ fn validated_bytecode_rows_planes_and_mask_errors() {
         }
     }
 }
+
+#[test]
+fn clip_preserves_signed_zero_bounds_and_in_range_values() {
+    let p = PointwiseProgram::compile("clip(b1, b2, b3)").unwrap();
+    let mut dst = [1.; 259];
+    for (x, lo, hi, expected) in [
+        (1., 0., -0., -0.),
+        (-1., -0., 0., -0.),
+        (1., -0., 0., 0.),
+        (-1., 0., -0., 0.),
+        (-0., 0., 1., -0.),
+        (0., -0., -1., 0.),
+    ] {
+        same(p.eval(&[x, lo, hi]), expected);
+        p.eval_slices(
+            &[&[x; 259], &[lo; 259], &[hi; 259]],
+            &mut RowScratch::new(),
+            &mut dst,
+        )
+        .unwrap();
+        for v in dst {
+            same(v, expected);
+        }
+    }
+}
+
+#[test]
+fn every_arithmetic_composition_accepts_independent_sources() {
+    // Test all 100 choices of child operators (including identity) and root.
+    let data: [[f32; 265]; 4] = std::array::from_fn(|b| {
+        std::array::from_fn(|i| match (i + 7 * b) % 17 {
+            0 => f32::NAN,
+            1 => -0.,
+            2 => Program::DIV_EPSILON.next_down(),
+            3 => f32::INFINITY,
+            _ => ((i + 1) * (b + 2)) as f32 - 21.,
+        })
+    });
+    let mask: [u8; 265] = std::array::from_fn(|i| [0, 2, 255][i % 3]);
+    let child = |b, op: &str| {
+        if op.is_empty() {
+            format!("b{b}")
+        } else {
+            format!("(b{b} {op} b{})", b + 1)
+        }
+    };
+    let ops = ["+", "-", "*", "/", ""];
+    for l in ops {
+        for r in ops {
+            for root in &ops[..4] {
+                let expr = format!("{} {root} {}", child(1, l), child(3, r));
+                let p = PointwiseProgram::compile(&expr).unwrap();
+                let bands: Vec<_> = p
+                    .bands()
+                    .iter()
+                    .map(|b| data[b.index0()].as_slice())
+                    .collect();
+                let mut dst = [1.; 265];
+                p.eval_slices_masked(&bands, &mask, &mut dst).unwrap();
+                for i in 0..dst.len() {
+                    let slots: Vec<_> = bands.iter().map(|band| band[i]).collect();
+                    same(
+                        dst[i],
+                        if mask[i] == 0 {
+                            f32::NAN
+                        } else {
+                            p.eval(&slots)
+                        },
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn deep_register_reuse_with_all_bands_and_no_plane_scratch() {
+    use rastermath::{Band, wire::Op};
+    let bands: Vec<_> = (1..=16).map(|i| Band::new(i).unwrap()).collect();
+    let mut ops: Vec<_> = (0..32).map(|i| Op::LoadBand(i % 16)).collect();
+    ops.extend([Op::Sub; 31]);
+    let deep = PointwiseProgram::from_ops(ops, bands).unwrap();
+    let data: Vec<Vec<f32>> = (0..16)
+        .map(|b| {
+            (0..520)
+                .map(|i| {
+                    if i % 17 == b {
+                        f32::NAN
+                    } else {
+                        (i + b * 31) as f32
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    let mask: Vec<_> = (0..520).map(|i| if i % 7 == 0 { 0 } else { 128 }).collect();
+    let exprs = [
+        "where(isfinite(b1) & ~(b2 < b3), median(b1,b2,b3,b4), \
+         where(isnan(b1), 1, std(b2,b3) + var(b4,b1)))",
+        "where(in(b1 % 8, 1, 2, 4), (b2 // b3) % b4, bit(b1,2) | ((b3 << 1) >> 3))",
+        "where(isnan(b1), 7, sqrt(abs(b2 - b1)) ** -3)",
+    ];
+    for p in std::iter::once(deep).chain(exprs.map(|e| PointwiseProgram::compile(e).unwrap())) {
+        let bands: Vec<_> = data
+            .iter()
+            .take(p.bands().len())
+            .map(Vec::as_slice)
+            .collect();
+        for n in [
+            0, 1, 7, 8, 9, 63, 64, 65, 127, 128, 129, 255, 256, 257, 263, 264, 511, 512, 519,
+        ] {
+            let mut scratch = PlaneScratch::new();
+            let mut dst = vec![42.; n + 1];
+            let mut masked = dst.clone();
+            p.eval_plane_with_scratch(&bands, n, 1, &mut scratch, &mut dst)
+                .unwrap();
+            assert_eq!(scratch.retained_bytes(), 0);
+            p.eval_slices_masked(&bands, &mask, &mut masked[..n])
+                .unwrap();
+            let mut slots = vec![0.; bands.len()];
+            for i in 0..n {
+                for (v, row) in slots.iter_mut().zip(&bands) {
+                    *v = row[i];
+                }
+                let expected = p.eval(&slots);
+                same(dst[i], expected);
+                same(masked[i], if mask[i] == 0 { f32::NAN } else { expected });
+            }
+            assert_eq!(dst[n], 42.);
+            assert_eq!(masked[n], 42.);
+        }
+    }
+}

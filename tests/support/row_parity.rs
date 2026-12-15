@@ -21,7 +21,7 @@ use rastermath::{PointwiseProgram, RowScratch};
 /// Row widths exercised: every width 1–9 plus the 16- and 64-wide chunk paths.
 pub(crate) const WIDTHS: &[usize] = &[1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 64];
 
-/// Hand-written expressions covering every non-pilot VM op and the peephole fast paths.
+/// Hand-written expressions covering non-pilot VM ops and composed arithmetic.
 const BASE_EXPRS: &[&str] = &[
     "b1",
     "b1 + b2",
@@ -142,7 +142,7 @@ pub(crate) fn check(data: &[u8], exprs: &[String]) {
     }
 }
 
-fn run<const N: usize>(prog: &PointwiseProgram, expr: &str, values: &[f32]) {
+pub(crate) fn run<const N: usize>(prog: &PointwiseProgram, expr: &str, values: &[f32]) {
     let nb = prog.bands().len();
     let mut rows = vec![[0.0f32; N]; nb];
     if !values.is_empty() {
@@ -161,6 +161,10 @@ fn run<const N: usize>(prog: &PointwiseProgram, expr: &str, values: &[f32]) {
     let mut slice_out = [0.0f32; N];
     prog.eval_slices(&slices, &mut RowScratch::new(), &mut slice_out)
         .unwrap();
+    let mask: [u8; N] = std::array::from_fn(|i| [255, 0, 1][i % 3]);
+    let mut masked = [0.0f32; N];
+    prog.eval_slices_masked(&slices, &mask, &mut masked)
+        .unwrap();
     let approx = approximate(expr);
     let mut px_bands = vec![0.0f32; nb];
     for px in 0..N {
@@ -168,6 +172,12 @@ fn run<const N: usize>(prog: &PointwiseProgram, expr: &str, values: &[f32]) {
             px_bands[b] = row[px];
         }
         let scalar = prog.eval(&px_bands);
+        let expected = if mask[px] == 0 { f32::NAN } else { scalar };
+        assert!(
+            parity_ok(expected, masked[px], approx),
+            "{expr} masked width {N} px {px}: {expected} vs {}",
+            masked[px]
+        );
         for (name, got) in [
             ("eval_row", row_out[px]),
             ("eval_row (reused scratch)", scratch_out[px]),
