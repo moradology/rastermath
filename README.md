@@ -112,8 +112,8 @@ Kani checks the Rust implementations with `cargo kani --output-format terse -j 1
 
 - `Arity` and `Pow2` accept exactly the specified encodings and preserve their values.
 - `Band::as_u16_slice` preserves the address, alignment, length and numbers for slices of up to eight bands.
-- Selected three- and four-op programs using band loads, addition, and `where` validate, compile and run on four pixels without panics or out-of-bounds accesses.
-- `Map::avx2` agrees with `Map::kernel` for two-lane addition over `{0.0, -1.5, 2.25, NaN}`. This checks Rust semantics before machine-code generation.
+- Selected two- to four-op programs using band loads, negation, addition, `where`, and `clip` validate and compile with `1 <= plan.depth <= peak` and every emitted step destination strictly `< plan.depth`.
+- `Map::avx2` agrees with `Map::kernel` on an eight-lane addition (with symbolic lane 0 over `{0.0, -1.5, 2.25, NaN}` and fixed edge-case lanes). This checks Rust semantics before machine-code generation.
 
 ## Fuzzing
 
