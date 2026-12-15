@@ -108,12 +108,12 @@ Parsing is bounded in tokens, tree nodes and tree height, so oversized or degene
 
 ### Kani proves
 
-Kani checks the Rust implementations with `cargo kani --output-format terse -j 2` (CI targets x86_64 with `RUSTFLAGS=-Ctarget-feature=+avx2`).
+Kani checks the Rust implementations with `cargo kani --output-format terse -j 1` (CI targets x86_64 with `RUSTFLAGS=-Ctarget-feature=+avx2`).
 
 - `Arity` and `Pow2` accept exactly the specified encodings and preserve their values.
 - `Band::as_u16_slice` preserves the address, alignment, length and numbers for slices of up to eight bands.
-- Selected two- to four-op programs using band loads, negation, addition, `where` and `clip` validate, compile and run on eight pixels without panics or out-of-bounds accesses.
-- Both AVX2 wrappers agree with their baseline Rust kernels for eight-lane negation and addition respectively. This checks Rust semantics before machine-code generation.
+- Selected three- and four-op programs using band loads, addition, and `where` validate, compile and run on four pixels without panics or out-of-bounds accesses.
+- `Map::avx2` agrees with `Map::kernel` for two-lane addition over `{0.0, -1.5, 2.25, NaN}`. This checks Rust semantics before machine-code generation.
 
 ## Fuzzing
 
