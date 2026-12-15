@@ -177,20 +177,18 @@ theorem pow2_roundtrip (bits result : Nat) :
       have hfrac : bits % 8388608 = 0 := by
         simpa [fraction_mod] using valid.2.2.2.2
       have eq := Option.some.inj h
-      refine ⟨eq.symm, Int.ofNat (bits / 8388608) - 127, ?_, ?_, ?_⟩
+      refine ⟨eq.symm, ↑(bits / 8388608) - 127, ?_, ?_, ?_⟩
       · omega
       · omega
       · rw [powerBits_eq]
         omega
     · contradiction
-  · intro h
-    rcases h with ⟨hres, k, lo, hi, hbits⟩
-    subst hres
-    subst hbits
+  · rintro ⟨hres, k, lo, hi, hbits⟩
     obtain ⟨_, _, _, emin, emax, frac⟩ := powerBits_fields k (by omega) (by omega)
     have bounds : 0x35800000 ≤ powerBits k ∧ powerBits k ≤ 0x7149f2ca := by
       rw [powerBits_eq]
       omega
-    exact if_pos ⟨emin, emax, bounds.1, bounds.2, frac⟩
+    rw [hres, hbits]
+    simp only [emin, emax, bounds.1, bounds.2, frac, and_self, ↓reduceIte]
 
 end RastermathProofs.Vm

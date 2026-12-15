@@ -11,7 +11,7 @@ run_cmd do
   let some data := env.header.moduleData[idx.toNat]?
     | throwError "Missing module data for RastermathProofs.Vm"
   let allowed := #[`propext, `Classical.choice, `Quot.sound]
-  let mut count := 0
+  let mut count : Nat := 0
   for decl in data.constants do
     if let .axiomInfo _ := decl then
       throwError "Forbidden axiom declaration {decl.name}"
