@@ -24,6 +24,22 @@ jobs:
           sudo apt-get install -y elan
       - run: cd proofs/lean && lake build && lake env lean check_axioms.lean
 
+  kani:
+    runs-on: ubuntu-24.04
+    env:
+      KANI_VERSION: "0.68.0"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - run: cargo install --locked kani-verifier --version "=${{ env.KANI_VERSION }}"
+      - run: cargo kani setup
+      - run: cargo kani --output-format terse -j 2
+        env:
+          # Make runtime feature detection constant in the verification target.
+          RUSTFLAGS: -Ctarget-feature=+avx2
+
   ci:
     name: test (${{ matrix.os }})
     strategy:

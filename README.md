@@ -102,7 +102,18 @@ Parsing is bounded in tokens, tree nodes and tree height, so oversized or degene
 
 ## Verification
 
+### Lean 4 proves
+
 [Lean 4](proofs/lean/) verifies handwritten models of VM stack-depth transitions, selected fused-compiler slot bounds, `BitVec 32` binary32 power-of-two encodings, wire-constructor acceptance, and `wasm32` chunk offset arithmetic. It does not establish Rust implementation equivalence, floating-point accuracy, or unsafe-code soundness.
+
+### Kani proves
+
+Kani checks the Rust implementations with `cargo kani --output-format terse -j 2` (CI targets x86_64 with `RUSTFLAGS=-Ctarget-feature=+avx2`).
+
+- `Arity` and `Pow2` accept exactly the specified encodings and preserve their values.
+- `Band::as_u16_slice` preserves the address, alignment, length and numbers for slices of up to eight bands.
+- Selected two- to four-op programs using band loads, negation, addition, `where` and `clip` validate, compile and run on eight pixels without panics or out-of-bounds accesses.
+- Both AVX2 wrappers agree with their baseline Rust kernels for eight-lane negation and addition respectively. This checks Rust semantics before machine-code generation.
 
 ## Fuzzing
 

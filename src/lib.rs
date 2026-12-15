@@ -76,6 +76,8 @@
 mod ast;
 mod error;
 mod focal;
+#[cfg(kani)]
+mod kani_proofs;
 pub mod math_fast;
 pub mod numexpr;
 mod ops;

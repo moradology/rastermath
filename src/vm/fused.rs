@@ -2,6 +2,9 @@
 //! remains unchanged for inspection, scalar evaluation and GPU dispatch.
 use super::*;
 
+#[cfg(kani)]
+mod kani_proofs;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Plane {
     Band(u8),
