@@ -41,7 +41,7 @@ missing_docs = "warn"
 missing_debug_implementations = "warn"
 unreachable_pub = "warn"
 unsafe_op_in_unsafe_fn = "deny"
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(bench_pair)"] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(bench_pair)", "cfg(kani)"] }
 
 [lints.clippy]
 undocumented_unsafe_blocks = "deny"

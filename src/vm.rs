@@ -1771,27 +1771,41 @@ fn op_stack_effect(op: Op) -> (usize, usize) {
 /// exceeds [`MAX_VM_STACK`], that `LoadBand` slots are `< n_bands` and `LoadStage` indices are
 /// `< n_stages`, and that exactly one value remains.
 fn validate_ops(ops: &[Op], n_bands: usize, n_stages: usize) -> Result<u8, CompileError> {
+    #[cfg(kani)]
+    let bytecode_err = |_msg: fn() -> String| CompileError::bytecode(String::new());
     let mut max_depth = 0usize;
     let mut depth = 0usize;
-    for (pc, &op) in ops.iter().enumerate() {
+    for (_pc, &op) in ops.iter().enumerate() {
         match op {
             Op::LoadBand(slot) if usize::from(slot) >= n_bands => {
+                #[cfg(kani)]
+                return Err(bytecode_err(String::new));
+                #[cfg(not(kani))]
                 return Err(CompileError::bytecode(format!(
-                    "op {pc}: LoadBand({slot}) out of range ({n_bands} bands)"
+                    "op {_pc}: LoadBand({slot}) out of range ({n_bands} bands)"
                 )));
             }
             Op::LoadStage(idx) if usize::from(idx) >= n_stages => {
+                #[cfg(kani)]
+                return Err(bytecode_err(String::new));
+                #[cfg(not(kani))]
                 return Err(CompileError::bytecode(format!(
-                    "op {pc}: LoadStage({idx}) out of range ({n_stages} available stages)"
+                    "op {_pc}: LoadStage({idx}) out of range ({n_stages} available stages)"
                 )));
             }
             _ => {}
         }
         let (pops, pushes) = op_stack_effect(op);
-        depth = depth
-            .checked_sub(pops)
-            .ok_or_else(|| CompileError::bytecode(format!("op {pc}: stack underflow at {op:?}")))?
-            + pushes;
+        depth = depth.checked_sub(pops).ok_or_else(|| {
+            #[cfg(kani)]
+            {
+                bytecode_err(String::new)
+            }
+            #[cfg(not(kani))]
+            {
+                CompileError::bytecode(format!("op {_pc}: stack underflow at {op:?}"))
+            }
+        })? + pushes;
         max_depth = max_depth.max(depth);
         if max_depth > MAX_VM_STACK {
             return Err(CompileError::limit(
@@ -1802,6 +1816,9 @@ fn validate_ops(ops: &[Op], n_bands: usize, n_stages: usize) -> Result<u8, Compi
         }
     }
     if depth != 1 {
+        #[cfg(kani)]
+        return Err(bytecode_err(String::new));
+        #[cfg(not(kani))]
         return Err(CompileError::bytecode(format!(
             "bytecode must leave exactly one value on the stack (leaves {depth})"
         )));

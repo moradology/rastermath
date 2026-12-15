@@ -2664,3 +2664,54 @@ fn tile_f32_literals_avoid_double_rounding() {
         );
     }
 }
+
+#[test]
+fn power_of_two_bit_encoding_and_wire_constructors_exhaustively() {
+    // Every normal binary32 power of two 2^k for k in -126..=127 matches `((k + 127) as u32) << 23`.
+    for k in -126_i32..=127 {
+        let bits = ((k + 127) as u32) << 23;
+        assert_eq!(bits >> 31, 0, "sign bit for k={k}");
+        assert_eq!((bits >> 23) & 0xff, (k + 127) as u32, "exponent for k={k}");
+        assert_eq!(bits & 0x7f_ffff, 0, "fraction for k={k}");
+        let f = f32::from_bits(bits);
+        assert_eq!(f.to_bits(), 2.0_f32.powi(k).to_bits(), "2^{k} bits");
+
+        // wire::Pow2 accepts exactly the 120 encodings 2^-20 ..= 2^99.
+        let expected_valid = (-20..=99).contains(&k);
+        let pow2 = crate::wire::Pow2::new(f);
+        assert_eq!(pow2.is_some(), expected_valid, "Pow2::new(2^{k})");
+        if let Some(p) = pow2 {
+            assert_eq!(p.get().to_bits(), bits);
+        }
+        // Negative powers of two are always rejected.
+        assert!(crate::wire::Pow2::new(-f).is_none());
+    }
+
+    // Special / non-power-of-two boundary floats are rejected by wire::Pow2.
+    for bad in [
+        0.0_f32,
+        -0.0,
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::from_bits(1),
+        f32::from_bits(0x3580_0000 - 1),
+        f32::from_bits(0x3580_0000 + 1),
+        1e30_f32,
+        f32::from_bits(0x7149_f2ca),
+    ] {
+        assert!(
+            crate::wire::Pow2::new(bad).is_none(),
+            "expected None for {bad:?}"
+        );
+    }
+
+    // wire::Arity accepts every u8 in 1..=16 and rejects all others.
+    for n in 0u8..=255 {
+        let arity = crate::wire::Arity::new(n);
+        assert_eq!(arity.is_some(), (1..=16).contains(&n), "Arity::new({n})");
+        if let Some(a) = arity {
+            assert_eq!(a.get(), n);
+        }
+    }
+}

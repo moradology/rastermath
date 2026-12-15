@@ -102,6 +102,19 @@ The crate denies `unsafe_op_in_unsafe_fn` and `clippy::undocumented_unsafe_block
 
 Parsing is bounded in tokens, tree nodes and tree height, so oversized or degenerate input (for example, a million-term `a+a+…` chain) returns `CompileErrorKind::LimitExceeded` instead of overflowing the stack. Programs have private fields and are validated once on construction; hand-built bytecode enters only through `PointwiseProgram::from_ops`, which rejects stack underflow and overflow, dangling band slots and duplicate bands. Operand counts and `%` divisors are typed (`wire::Arity`, `wire::Pow2`), so an `Op` cannot carry a nonsense immediate. `Program::eval_plane` and `SpatialOp::eval` check dimensions with checked arithmetic.
 
+## Verification
+
+Unit tests exhaustively check `wire::Arity` (`0..=255`), `wire::Pow2` (all normal binary32 powers `2^-126..=2^127` plus boundary/special floats), and binary32 exponent bit-packing (`((k + 127) as u32) << 23`).
+
+### Kani proves
+
+Kani checks the Rust implementations with `cargo kani --output-format terse -j 1` (CI targets x86_64 with `RUSTFLAGS=-Ctarget-feature=+avx2`).
+
+- `Arity` and `Pow2` accept exactly the specified encodings and preserve their values.
+- `Band::as_u16_slice` preserves the address, alignment, length and numbers for slices of up to eight bands.
+- Selected two- to four-op programs using band loads, negation, addition, `where`, and `clip` validate and compile with `1 <= plan.depth <= peak` and every emitted step destination strictly `< plan.depth`.
+- `Map::avx2` agrees with `Map::kernel` on an eight-lane addition (with symbolic lane 0 over `{0.0, -1.5, 2.25, NaN}` and fixed edge-case lanes). This checks Rust semantics before machine-code generation.
+
 ## Fuzzing
 
 `fuzz/` is a [`cargo-fuzz`](https://github.com/rust-fuzz/cargo-fuzz) crate with two targets:

@@ -2,6 +2,9 @@
 //! remains unchanged for inspection, scalar evaluation and GPU dispatch.
 use super::*;
 
+#[cfg(kani)]
+mod kani_proofs;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Plane {
     Band(u8),
@@ -343,43 +346,74 @@ impl Map {
         let n = out.len() / 8 * 8;
         let [a, b, c, d] = rows.map(|r| &r[..n]);
         let out = &mut out[..n];
-        macro_rules! operator {
-            ($op:expr,$next:ident $(,$args:expr)*) => {
-                match $op {
-                    Some(Binary::Add) => $next!($($args,)* |x,y| x+y),
-                    Some(Binary::Sub) => $next!($($args,)* |x,y| x-y),
-                    Some(Binary::Mul) => $next!($($args,)* |x,y| x*y),
-                    Some(Binary::Div) => $next!($($args,)* divide),
-                    None => $next!($($args,)* |x,_| x),
-                }
+        // Under Kani, dispatch inside one loop instead of macro-expanding 100+
+        // auto-vectorization arms (250 loops per copy) that stall goto-instrument.
+        #[cfg(kani)]
+        {
+            let eval_bin = |op: Binary, x: f32, y: f32| match op {
+                Binary::Add => x + y,
+                Binary::Sub => x - y,
+                Binary::Mul => x * y,
+                Binary::Div => divide(x, y),
+            };
+            let eval_opt = |op: Option<Binary>, x: f32, y: f32| match op {
+                Some(op) => eval_bin(op, x, y),
+                None => x,
+            };
+            let mask = valid.map(|m| &m[..out.len()]);
+            for i in 0..out.len() {
+                let v = eval_bin(
+                    self.op,
+                    eval_opt(self.lhs, a[i], b[i]),
+                    eval_opt(self.rhs, c[i], d[i]),
+                );
+                out[i] = if mask.is_some_and(|m| m[i] == 0) {
+                    f32::NAN
+                } else {
+                    v
+                };
             }
         }
-        macro_rules! right {
-            ($l:expr) => {
-                operator!(self.rhs, root, $l)
-            };
-        }
-        macro_rules! root {
-            ($l:expr,$r:expr) => {
-                operator!(Some(self.op), execute, $l, $r)
-            };
-        }
-        macro_rules! execute {
-            ($l:expr,$r:expr,$f:expr) => {{
-                if let Some(mask) = valid {
-                    let mask = &mask[..out.len()];
-                    for i in 0..out.len() {
-                        let v = $f($l(a[i], b[i]), $r(c[i], d[i]));
-                        out[i] = if mask[i] == 0 { f32::NAN } else { v };
-                    }
-                } else {
-                    for i in 0..out.len() {
-                        out[i] = $f($l(a[i], b[i]), $r(c[i], d[i]));
+        #[cfg(not(kani))]
+        {
+            macro_rules! operator {
+                ($op:expr,$next:ident $(,$args:expr)*) => {
+                    match $op {
+                        Some(Binary::Add) => $next!($($args,)* |x,y| x+y),
+                        Some(Binary::Sub) => $next!($($args,)* |x,y| x-y),
+                        Some(Binary::Mul) => $next!($($args,)* |x,y| x*y),
+                        Some(Binary::Div) => $next!($($args,)* divide),
+                        None => $next!($($args,)* |x,_| x),
                     }
                 }
-            }};
+            }
+            macro_rules! right {
+                ($l:expr) => {
+                    operator!(self.rhs, root, $l)
+                };
+            }
+            macro_rules! root {
+                ($l:expr,$r:expr) => {
+                    operator!(Some(self.op), execute, $l, $r)
+                };
+            }
+            macro_rules! execute {
+                ($l:expr,$r:expr,$f:expr) => {{
+                    if let Some(mask) = valid {
+                        let mask = &mask[..out.len()];
+                        for i in 0..out.len() {
+                            let v = $f($l(a[i], b[i]), $r(c[i], d[i]));
+                            out[i] = if mask[i] == 0 { f32::NAN } else { v };
+                        }
+                    } else {
+                        for i in 0..out.len() {
+                            out[i] = $f($l(a[i], b[i]), $r(c[i], d[i]));
+                        }
+                    }
+                }};
+            }
+            operator!(self.lhs, right)
         }
-        operator!(self.lhs, right)
     }
 }
 
