@@ -10,7 +10,7 @@ Run `cargo add rastermath` to install from [crates.io](https://crates.io/crates/
 
 ```toml
 [dependencies]
-rastermath = "0.1"
+rastermath = "0.2"
 ```
 
 ## Example
