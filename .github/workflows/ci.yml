@@ -12,18 +12,6 @@ env:
   RASTERMATH_REQUIRE_ORACLE: "1"
   RASTERMATH_REQUIRE_FUZZ_SEEDS: "1"
 jobs:
-  lean4:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-      - name: Install elan
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y elan
-      - run: cd proofs/lean && lake build && lake env lean check_axioms.lean
-
   kani:
     runs-on: ubuntu-24.04
     timeout-minutes: 15

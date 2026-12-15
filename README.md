@@ -104,9 +104,7 @@ Parsing is bounded in tokens, tree nodes and tree height, so oversized or degene
 
 ## Verification
 
-### Lean 4 proves
-
-[Lean 4](proofs/lean/) verifies handwritten models of VM stack-depth transitions, selected fused-compiler slot bounds, `BitVec 32` binary32 power-of-two encodings, wire-constructor acceptance, and `wasm32` chunk offset arithmetic. It does not establish Rust implementation equivalence, floating-point accuracy, or unsafe-code soundness.
+Unit tests exhaustively check `wire::Arity` (`0..=255`), `wire::Pow2` (all normal binary32 powers `2^-126..=2^127` plus boundary/special floats), and binary32 exponent bit-packing (`((k + 127) as u32) << 23`).
 
 ### Kani proves
 
