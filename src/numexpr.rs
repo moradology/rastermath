@@ -140,6 +140,7 @@ enum More {
 /// The type numexpr gives a result over bands of whole numbers, narrowest first: numpy
 /// stacks a program's results in the widest of them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
 pub enum Kind {
     /// Boolean (`0` / `1`).
     Bool,
