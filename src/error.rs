@@ -46,10 +46,11 @@ impl CompileError {
     }
 
     pub(crate) fn limit(what: Limit, got: usize, max: usize) -> Self {
-        Self::new(
-            CompileErrorKind::LimitExceeded { what, got, max },
-            format!("{what} ({got}) exceeds limit ({max})"),
-        )
+        #[cfg(kani)]
+        let message = String::new();
+        #[cfg(not(kani))]
+        let message = format!("{what} ({got}) exceeds limit ({max})");
+        Self::new(CompileErrorKind::LimitExceeded { what, got, max }, message)
     }
 
     /// Attach `span` unless one is already set.

@@ -2,8 +2,10 @@
 use super::*;
 
 fn check_compiled_bounds(ops: &[Op], bands: usize, expected_peak: u8) {
-    let peak = validate_ops(ops, bands, 0).unwrap();
-    assert_eq!(peak, expected_peak);
+    let Ok(peak) = validate_ops(ops, bands, 0) else {
+        panic!("valid program rejected");
+    };
+    assert!(peak == expected_peak);
     let plan = Plan::compile(ops);
     assert!((1..=usize::from(peak)).contains(&plan.depth));
     for step in &plan.steps {
@@ -25,6 +27,7 @@ fn kani_fused_compile_bounds() {
     }
 }
 
+#[cfg(all(target_arch = "x86_64", not(feature = "force-scalar")))]
 fn sample_f32() -> f32 {
     match kani::any::<u8>() & 3 {
         0 => 0.0,
