@@ -1,0 +1,5 @@
+name = "rastermath-proofs"
+defaultTargets = ["RastermathProofs"]
+
+[[lean_lib]]
+name = "RastermathProofs"

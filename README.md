@@ -100,6 +100,12 @@ The crate denies `unsafe_op_in_unsafe_fn` and `clippy::undocumented_unsafe_block
 
 Parsing is bounded in tokens, tree nodes and tree height, so oversized or degenerate input (for example, a million-term `a+a+…` chain) returns `CompileErrorKind::LimitExceeded` instead of overflowing the stack. Programs have private fields and are validated once on construction; hand-built bytecode enters only through `PointwiseProgram::from_ops`, which rejects stack underflow and overflow, dangling band slots and duplicate bands. Operand counts and `%` divisors are typed (`wire::Arity`, `wire::Pow2`), so an `Op` cannot carry a nonsense immediate. `Program::eval_plane` and `SpatialOp::eval` check dimensions with checked arithmetic.
 
+## Verification
+
+[Lean 4](proofs/lean/) proves that accepted bytecode always has enough operands, stays within 32 stack slots and leaves one result. It also proves that the WebAssembly `exp` kernel builds the correct normal `f32` bits for integer powers of two from −126 through 127, and that four-float chunks and band views fit wasm32 byte limits for valid slices.
+
+The wire constructors preserve exactly the allowed counts (1–16) and powers of two (`2^-20` through `2^99`). These proofs cover standalone mathematical models written by hand. They are not mechanically extracted from Rust.
+
 ## Fuzzing
 
 `fuzz/` is a [`cargo-fuzz`](https://github.com/rust-fuzz/cargo-fuzz) crate with two targets:
