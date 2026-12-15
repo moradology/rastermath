@@ -2182,6 +2182,8 @@ impl FromStr for PointwiseProgram {
 pub struct PointwiseProgram {
     plan: fused::Plan,
     ops: Vec<Op>,
+    // Source values in PushConst / ModPow2 order. Raw bytecode widens its own operands.
+    literals: Box<[f64]>,
     bands: Vec<Band>,
     depth: u8,
 }
@@ -2693,6 +2695,14 @@ impl PointwiseProgram {
         }
         let depth = validate_ops(&ops, bands.len(), 0)?;
         Ok(Self {
+            literals: ops
+                .iter()
+                .filter_map(|op| match op {
+                    Op::PushConst(c) => Some(f64::from(*c)),
+                    Op::ModPow2(c) => Some(f64::from(c.get())),
+                    _ => None,
+                })
+                .collect(),
             plan: fused::Plan::compile(&ops),
             ops,
             bands,
@@ -2700,7 +2710,7 @@ impl PointwiseProgram {
         })
     }
 
-    /// The bytecode.
+    /// The f32 bytecode. Rebuilding from it loses any extra source literal precision.
     #[inline]
     pub fn ops(&self) -> &[Op] {
         &self.ops
@@ -2731,7 +2741,7 @@ impl PointwiseProgram {
             self.bands.len(),
             "PointwiseProgram::eval: one value per band slot"
         );
-        eval_ops_scalar(&self.ops, |slot| slots[usize::from(slot)], |_| f32::NAN)
+        eval_ops_scalar(&self.ops, |slot| slots[usize::from(slot)], |c| c)
     }
 
     /// [`Self::eval`] in `f64`, for wide raster values.
@@ -2746,7 +2756,16 @@ impl PointwiseProgram {
             self.bands.len(),
             "PointwiseProgram::eval_f64: one value per band slot"
         );
-        scalar64::eval_ops_scalar(&self.ops, |slot| slots[usize::from(slot)], |_| f64::NAN)
+        let mut next_literal = 0;
+        scalar64::eval_ops_scalar(
+            &self.ops,
+            |slot| slots[usize::from(slot)],
+            |_| {
+                let value = self.literals[next_literal];
+                next_literal += 1;
+                value
+            },
+        )
     }
 
     /// Evaluate one pixel from values indexed by **1-based band number**
@@ -2769,7 +2788,7 @@ impl PointwiseProgram {
                     .copied()
                     .unwrap_or(f32::NAN)
             },
-            |_| f32::NAN,
+            |c| c,
         )
     }
 
@@ -3260,6 +3279,7 @@ fn compile_impl(
     let mut c = VmCompiler {
         src,
         ops: Vec::new(),
+        literals: Vec::new(),
         bands: Vec::new(),
         stages: Vec::new(),
         allow_spatial,
@@ -3268,6 +3288,7 @@ fn compile_impl(
     c.lower(&ast)?;
     let VmCompiler {
         mut ops,
+        literals,
         mut bands,
         mut stages,
         ..
@@ -3305,6 +3326,7 @@ fn compile_impl(
     let depth = validate_ops(&ops, bands.len(), stages.len())?;
     if stages.is_empty() {
         return Ok(Program::Pointwise(PointwiseProgram {
+            literals: literals.into_boxed_slice(),
             plan: fused::Plan::compile(&ops),
             ops,
             bands,
@@ -3415,6 +3437,7 @@ enum SpatialCall {
 }
 
 struct VmCompiler<'s> {
+    literals: Vec<f64>,
     src: &'s str,
     ops: Vec<Op>,
     bands: Vec<Band>,
@@ -3442,13 +3465,17 @@ impl VmCompiler<'_> {
 
     fn lower(&mut self, expr: &Expr<'_>) -> Result<bool, CompileError> {
         match expr {
-            Expr::Num { value_f32, .. } => {
+            Expr::Num {
+                value, value_f32, ..
+            } => {
+                self.literals.push(*value);
                 self.ops.push(Op::PushConst(*value_f32));
                 Ok(false)
             }
             Expr::Ident(raw) => {
                 let name = raw.to_ascii_lowercase();
                 if ExprDialect::TileF32.allows_nan_literal() && name == "nan" {
+                    self.literals.push(f64::NAN);
                     self.ops.push(Op::PushConst(f32::NAN));
                     return Ok(false);
                 }
@@ -3496,6 +3523,12 @@ impl VmCompiler<'_> {
             },
             Expr::Binary { op, lhs, rhs } => {
                 let lhs_bool = self.lower(lhs)?;
+                // Like numexpr, literal ** 0.5 is sqrt (including sqrt(-0) = -0).
+                // A runtime exponent still uses general power.
+                if *op == BinaryOp::Pow && matches!(rhs.as_ref(), Expr::Num { value: 0.5, .. }) {
+                    self.ops.push(Op::Sqrt);
+                    return Ok(false);
+                }
                 let rhs_bool = self.lower(rhs)?;
                 let vm_op = match op {
                     BinaryOp::Add => Op::Add,

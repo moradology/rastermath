@@ -792,6 +792,10 @@ impl Lowerer<'_> {
             }
             Expr::Binary { op, lhs, rhs } => {
                 let (l, lk) = self.lower(lhs)?;
+                // numexpr rewrites a literal half power to sqrt, preserving negative zero.
+                if *op == BinaryOp::Pow && matches!(rhs.as_ref(), Expr::Num { value: 0.5, .. }) {
+                    return Ok((Node::Call(f64::sqrt, Box::new(l)), Dtype::Double));
+                }
                 let (r, rk) = self.lower(rhs)?;
                 let jk = lk.max(rk);
                 let plain = match op {
