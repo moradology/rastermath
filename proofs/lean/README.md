@@ -8,24 +8,32 @@ lake env lean check_axioms.lean
 ```
 
 The toolchain file selects Lean 4.36.0. There are no package dependencies.
-The audit checks every declaration in `RastermathProofs.Vm`, including helpers,
-for transitive axiom dependencies. It permits only `propext`, `Classical.choice`
-and `Quot.sound`.
+The audit rejects axiom declarations and checks every declaration in
+`RastermathProofs.Vm`, including generated helpers, for transitive dependencies
+on axioms other than `propext`, `Classical.choice` and `Quot.sound`. It also
+checks the exact number of named theorems directly in the namespace.
 
-These are hand-written models. Review them alongside changes to the Rust code.
+Lean 4 verifies handwritten models of VM stack-depth transitions, selected
+fused-compiler slot bounds, `BitVec 32` binary32 power-of-two encodings,
+wire-constructor acceptance, and `wasm32` chunk offset arithmetic. It does
+not establish Rust implementation equivalence, floating-point accuracy, or
+unsafe-code soundness.
 
-- `src/vm.rs` and `src/vm/fused.rs` — The depth validator checks operand
-  availability, the stack limit and a single result. The trace proof bounds
-  every step, including the fused compiler's result and argument slots at
-  the 32-slot limit. It does not cover band or stage lookup, register
-  initialization, or equivalence of optimized instructions.
-- `src/vm.rs` — Given an integer lane in −126…127, the exponent shift
-  produces a positive normal binary32 power of two. This excludes the
-  preceding floating-point range reduction and the accuracy of `exp`.
-  The wasm32 offset proofs assume valid slice byte lengths and complete
-  four-element chunks. They cover arithmetic only, leaving pointer validity
-  and the transparent layout of `Band` to Rust.
-- `src/wire.rs` — Constructor results preserve the input exactly for counts
-  1…16 and powers of two with exponents −20…99. The model uses unsigned
-  bit ordering for positive normal floats and checks the rounding interval
-  for the upper bound `1.0e30f32`.
+- **Stack and fused slots** (`src/vm.rs`, `src/vm/fused.rs`). The depth
+  validator checks operand availability, the stack limit and a single result.
+  With a 32-slot limit, the proof bounds the result slot and each argument
+  slot. The opcode mapping, band and stage lookups, register initialization
+  and optimized instruction semantics require separate review.
+- **Power encodings** (`src/vm.rs`). For integer lanes from −126 through 127,
+  32-bit addition and shifting produce sign zero, biased exponent `k + 127`
+  in 1…254 and fraction zero. The proof starts after floating-point range
+  reduction and conversion to an integer.
+- **Wire constructors** (`src/wire.rs`). The models accept and preserve exactly
+  counts 1…16 and the 120 binary32 encodings from `2^-20` through `2^99`.
+  The power check uses unsigned ordering for positive normal values. The
+  upper endpoint certificate places `10^30` between the rounding midpoints
+  for `0x7149f2ca`.
+- **Chunk offsets** (`src/vm.rs`). Given a valid slice byte length and a full
+  four-float chunk, the end offset fits within the slice and in 32 bits.
+  This assumes the chunk fits and leaves loop control and pointer validity
+  outside the model.

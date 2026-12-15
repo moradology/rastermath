@@ -102,9 +102,7 @@ Parsing is bounded in tokens, tree nodes and tree height, so oversized or degene
 
 ## Verification
 
-[Lean 4](proofs/lean/) proves that accepted bytecode always has enough operands, stays within 32 stack slots and leaves one result. It also proves that the WebAssembly `exp` kernel builds the correct normal `f32` bits for integer powers of two from −126 through 127, and that four-float chunks and band views fit wasm32 byte limits for valid slices.
-
-The wire constructors preserve exactly the allowed counts (1–16) and powers of two (`2^-20` through `2^99`). These proofs cover standalone mathematical models written by hand. They are not mechanically extracted from Rust.
+[Lean 4](proofs/lean/) verifies handwritten models of VM stack-depth transitions, selected fused-compiler slot bounds, `BitVec 32` binary32 power-of-two encodings, wire-constructor acceptance, and `wasm32` chunk offset arithmetic. It does not establish Rust implementation equivalence, floating-point accuracy, or unsafe-code soundness.
 
 ## Fuzzing
 
