@@ -21,6 +21,14 @@ fn parse(expr: &str, bands: usize) -> NumexprProgram {
 }
 
 #[test]
+fn cloned_program_evaluates_identically() {
+    let program = parse("b1 + b2; b1 * b2", 2);
+    let cloned = program.clone();
+    let bands = [3.0, 4.0];
+    assert_eq!(cloned.eval_all(&bands), program.eval_all(&bands));
+}
+
+#[test]
 fn large_modulo_and_arithmetic_nan_comparisons() {
     assert_eq!(run("b1%3", &[Some(1e16)]).unwrap().0, [Some(1.0)]);
     let expr = "where(sqrt(b1)>0,7,9);sqrt(b1)!=0";

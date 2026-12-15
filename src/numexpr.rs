@@ -32,6 +32,7 @@ pub const MAX_EXPRESSION_BYTES: usize = 4096;
 pub const MAX_RESULTS: usize = 16;
 
 /// A parsed numexpr expression: one [`Output`] per `;`-separated part.
+#[derive(Clone)]
 pub struct NumexprProgram {
     parts: Vec<Part>,
     /// Whether every part is plain arithmetic and the first math functions.
@@ -39,6 +40,7 @@ pub struct NumexprProgram {
 }
 
 /// One `;`-separated part.
+#[derive(Clone)]
 struct Part {
     node: Node,
     source: String,
