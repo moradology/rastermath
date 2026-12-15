@@ -469,7 +469,8 @@ impl FocalMonoid for MeanMonoid {
         if acc.cnt == 0 {
             f32::NAN
         } else {
-            (acc.sum / (acc.cnt as f64)) as f32
+            // Start the sum at +0 even for a window of entirely negative zeros.
+            ((0.0 + acc.sum) / f64::from(acc.cnt)) as f32
         }
     }
 
@@ -488,7 +489,7 @@ impl FocalMonoid for MeanMonoid {
         if acc.sum.abs() < acc.abs_sum * (acc.cnt as f64) * MEAN_CANCELLATION_TOL {
             exact_window_mean(src, rw, px, py, k)
         } else {
-            (acc.sum / (acc.cnt as f64)) as f32
+            Self::finalize(acc)
         }
     }
 }
@@ -531,7 +532,8 @@ fn exact_window_mean(src: &[f32], rw: usize, px: usize, py: usize, k: usize) -> 
     if cnt == 0 {
         f32::NAN
     } else {
-        let sum: f64 = parts.into_iter().sum();
+        // Exact cancellation leaves an empty expansion. Iterator::sum starts at -0.
+        let sum = parts.into_iter().fold(0.0, |sum, x| sum + x);
         (sum / f64::from(cnt)) as f32
     }
 }

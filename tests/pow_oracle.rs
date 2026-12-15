@@ -204,7 +204,7 @@ fn small_integer_pow_bits() {
 }
 
 #[test]
-fn constant_powers_against_powf() {
+fn constant_powers_against_powf_and_literal_sqrt() {
     let mut bases = vec![
         0.0,
         -0.0,
@@ -240,7 +240,12 @@ fn constant_powers_against_powf() {
         p.eval_slices(&[&bases], &mut RowScratch::new(), &mut out)
             .unwrap();
         for (&a, row) in bases.iter().zip(out) {
-            let wide = f64::from(a).powf(f64::from(b));
+            // NumPy and numexpr specialize literal ** 0.5, including -0 and -infinity.
+            let (wide, single) = if b == 0.5 {
+                (f64::from(a).sqrt(), a.sqrt())
+            } else {
+                (f64::from(a).powf(f64::from(b)), a.powf(b))
+            };
             let scalar = p.eval(&[a]);
             let double = p.eval_f64(&[f64::from(a)]);
             assert!(
@@ -253,7 +258,7 @@ fn constant_powers_against_powf() {
             }
             for (got, want, limit) in [
                 (scalar, wide as f32, 1),
-                (scalar, a.powf(b), 1),
+                (scalar, single, 1),
                 (row, wide as f32, if integer { 1 } else { 4 }),
             ] {
                 if want.is_nan() {

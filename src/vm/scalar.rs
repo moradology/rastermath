@@ -217,24 +217,21 @@ pub(super) fn eval_bitxor_scalar(a: Scalar, b: Scalar) -> Scalar {
 pub(super) fn eval_ops_scalar(
     ops: &[Op],
     get_band: impl Fn(u8) -> Scalar,
-    get_stage: impl Fn(u8) -> Scalar,
+    mut literal: impl FnMut(f32) -> Scalar,
 ) -> Scalar {
     let mut stack = [0.0 as Scalar; MAX_VM_STACK];
     let mut sp = 0usize;
     for &op in ops {
         dispatch_vm_scalar!(op, stack, sp, {
             Op::PushConst(c) => {
-                stack[sp] = Scalar::from(c);
+                stack[sp] = literal(c);
                 sp += 1;
             }
             Op::LoadBand(slot) => {
                 stack[sp] = get_band(slot);
                 sp += 1;
             }
-            Op::LoadStage(stage_idx) => {
-                stack[sp] = get_stage(stage_idx);
-                sp += 1;
-            }
+            Op::LoadStage(_) => unreachable!("pointwise programs cannot load stages"),
             Op::Add => {
                 sp -= 1;
                 stack[sp - 1] += stack[sp];
@@ -256,9 +253,14 @@ pub(super) fn eval_ops_scalar(
                 stack[sp - 1] = tile_div(stack[sp - 1], stack[sp]);
             }
             Op::ModPow2(c) => {
-                let c = Scalar::from(c.get());
+                let divisor = literal(c.get());
                 let a = stack[sp - 1];
-                stack[sp - 1] = mod_pow2_finish(a, c, a / c);
+                // Only the f32 rounding of the source divisor may be a power of two.
+                stack[sp - 1] = if divisor.to_bits() == Scalar::from(c.get()).to_bits() {
+                    mod_pow2_finish(a, divisor, a / divisor)
+                } else {
+                    tile_mod(a, divisor)
+                };
             }
             Op::FloorDiv => {
                 sp -= 1;
