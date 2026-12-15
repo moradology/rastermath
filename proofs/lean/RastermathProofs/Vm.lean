@@ -172,7 +172,10 @@ theorem pow2_roundtrip (bits result : Nat) :
   · intro h
     split at h
     · rename_i valid
-      rw [fraction_mod] at valid
+      have hlo : 0x35800000 ≤ bits := valid.2.2.1
+      have hhi : bits ≤ 0x7149f2ca := valid.2.2.2.1
+      have hfrac : bits % 8388608 = 0 := by
+        simpa [fraction_mod] using valid.2.2.2.2
       have eq := Option.some.inj h
       refine ⟨eq.symm, Int.ofNat (bits / 8388608) - 127, ?_, ?_, ?_⟩
       · omega
@@ -180,7 +183,10 @@ theorem pow2_roundtrip (bits result : Nat) :
       · rw [powerBits_eq]
         omega
     · contradiction
-  · rintro ⟨rfl, k, lo, hi, rfl⟩
+  · intro h
+    rcases h with ⟨hres, k, lo, hi, hbits⟩
+    subst hres
+    subst hbits
     obtain ⟨_, _, _, emin, emax, frac⟩ := powerBits_fields k (by omega) (by omega)
     have bounds : 0x35800000 ≤ powerBits k ∧ powerBits k ≤ 0x7149f2ca := by
       rw [powerBits_eq]
