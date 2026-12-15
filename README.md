@@ -4,11 +4,13 @@
 
 Extracted from [cogzilla](https://github.com/moradology/cogzilla).
 
-Status: 0.1, not yet on crates.io. Until then, depend on it via git:
+## Installation
+
+Run `cargo add rastermath` to install from [crates.io](https://crates.io/crates/rastermath), or add the dependency to `Cargo.toml`.
 
 ```toml
 [dependencies]
-rastermath = { git = "https://github.com/moradology/rastermath" }
+rastermath = "0.1"
 ```
 
 ## Example

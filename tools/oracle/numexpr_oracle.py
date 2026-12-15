@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Generate the numexpr differential-oracle fixture for `NumexprProgram`.
 
-    uv run --with numexpr==2.14.1 --with numpy==2.5.5 python tools/oracle/numexpr_oracle.py \
-        tests/fixtures/numexpr_oracle.tsv
+    uv run --python 3.12 --with numexpr==2.14.1 --with numpy==2.5.5 \
+        python tools/oracle/numexpr_oracle.py tests/fixtures/numexpr_oracle.tsv
 
 Every (expression, input row) pair is evaluated by the pinned `numexpr.evaluate` on float64
 arrays, then the documented rastermath policy is applied (`Output::eval`): a non-finite
