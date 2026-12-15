@@ -670,3 +670,72 @@ fn i64_comparisons_and_in_preserve_precision_above_2_to_53() {
     // Numexpr literals remain f64 (16777217.000000001 -> 16777217.0f64).
     assert_eq!(eval1("16777217.000000001", 0.0), 16_777_217.0_f64);
 }
+
+#[test]
+fn constant_shift_arithmetic_stays_exact_until_band_promotion() {
+    for (expr, expected) in [
+        ("(1 << (63 // 1)) + b1", 2_f64.powi(63)),
+        ("(1 << (64 % 65)) + b1", 2_f64.powi(64)),
+        ("((1 << 53) + 1 - (1 << 53)) + b1", 1.),
+        ("(((1 << 63) + 0) >> 63) + b1", 1.),
+        ("((1 << 63) >> 63) + b1", 1.),
+        ("(((1 << 100) - 1) >> 99) + b1", 1.),
+        ("((1 << 100) * 3 + 7) % 16 + b1", 7.),
+        ("((1 << 90) ** 2 >> 180) + b1", 1.),
+        ("shr(shl(3, 200) + shl(1, 201), 200) + b1", 5.),
+        ("(((-3 << 1000000) + 0) >> 1000001) + b1", -2.),
+        ("(((3 << 300) // -6) >> 299) + b1", -1.),
+        ("(((3 << 300) % -6) + 1) + b1", 1.),
+        ("((1 << 127) >> 127) + b1", 1.),
+        ("(((-1 << 127) // -1) >> 127) + b1", 1.),
+        ("((-1 << 127) % -1) + b1", 0.),
+        ("((1 << 1024) >> 1024) + b1", 1.),
+        ("(1 << 1024) + b1", f64::MAX),
+        ("(1 << (65 + (-5 // 3))) + b1", 2_f64.powi(63)),
+        ("(1 << (65 + (5 // -3))) + b1", 2_f64.powi(63)),
+        ("(1 << (62 + (-5 // -3))) + b1", 2_f64.powi(63)),
+        ("(1 << (62 + (-5 % 3))) + b1", 2_f64.powi(63)),
+        ("(1 << (64 + (5 % -3))) + b1", 2_f64.powi(63)),
+        ("(1 << (65 + (-5 % -3))) + b1", 2_f64.powi(63)),
+        ("(1 << (63 + (6 % -3))) + b1", 2_f64.powi(63)),
+    ] {
+        let program = parse(expr, 1);
+        assert_eq!(program.eval_all(&[0.]), [expected], "{expr}");
+        assert!(!program.arithmetic_only());
+    }
+}
+
+#[test]
+fn computed_shift_counts_above_signed_i64() {
+    for n in 63..=100 {
+        for count in [format!("{} // 3", 3 * n + 2), format!("{} % 101", n + 101)] {
+            let expr = format!("(1 << ({count})) + b1");
+            assert_eq!(parse(&expr, 1).eval_all(&[0.]), [2_f64.powi(n)], "{expr}");
+        }
+    }
+}
+
+#[test]
+fn invalid_or_unrepresentable_shift_constants_decline_folding() {
+    for expr in [
+        "1 << (63 // 0)",
+        "1 << (63 % 0)",
+        "1 << (1 // -2)",
+        "1 << (1 % -2)",
+        "1 << (1 << 100)",
+        "(1 << 200) + 1",
+        "((1 << 126) + 1) * 3",
+        "(3 ** 100) << 1",
+        "((1 << 126) + 1) + (1 << 126)",
+        "(1 << 63.0)",
+        "b1 << 63",
+    ] {
+        let ast = parse_expr(expr, ExprDialect::PointF64.parse_options()).unwrap();
+        assert!(constant::shifted(&ast).is_none(), "{expr}");
+        assert!(parse(expr, 1).eval_all(&[1.])[0].is_finite(), "{expr}");
+    }
+    // Integer zero division still yields zero at runtime.
+    for expr in ["1 << (63 // 0)", "1 << (63 % 0)"] {
+        assert_eq!(parse(expr, 1).eval_all(&[0.]), [1.]);
+    }
+}
