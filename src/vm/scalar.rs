@@ -22,13 +22,28 @@ pub(crate) fn eval_sign(x: Scalar) -> Scalar {
     if x.is_nan() { Scalar::NAN } else if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 }
 }
 
-/// numpy's `minimum` and `maximum`: a NaN on either side is the answer.
+// Propagate either NaN. Equal numbers can differ only in the sign of zero.
+// Rust's min/max may pick either operand on ties, so combine the sign bits.
+#[inline]
 pub(crate) fn minimum(a: Scalar, b: Scalar) -> Scalar {
-    if a.is_nan() || b.is_nan() { Scalar::NAN } else { a.min(b) }
+    if a.is_nan() || b.is_nan() {
+        Scalar::NAN
+    } else if a == b {
+        Scalar::from_bits(a.to_bits() | b.to_bits())
+    } else {
+        a.min(b)
+    }
 }
 
+#[inline]
 pub(crate) fn maximum(a: Scalar, b: Scalar) -> Scalar {
-    if a.is_nan() || b.is_nan() { Scalar::NAN } else { a.max(b) }
+    if a.is_nan() || b.is_nan() {
+        Scalar::NAN
+    } else if a == b {
+        Scalar::from_bits(a.to_bits() & b.to_bits())
+    } else {
+        a.max(b)
+    }
 }
 
 /// Guarded tile-rendering division for scalar `Op::Div`.

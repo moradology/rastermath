@@ -123,6 +123,71 @@ fn validated_bytecode_rows_planes_and_mask_errors() {
 }
 
 #[test]
+fn atan_infinities_match_scalar_even_in_exact_comparisons() {
+    let atan = PointwiseProgram::compile("atan(b1)").unwrap();
+    let mut scratch = RowScratch::new();
+    for (x, expr) in [
+        (f32::INFINITY, "atan(b1) == acos(b2)"),
+        (f32::NEG_INFINITY, "atan(b1) == -acos(b2)"),
+    ] {
+        let expected = x.atan();
+        same(atan.eval(&[x]), expected);
+        let cmp = PointwiseProgram::compile(expr).unwrap();
+        let equal = f32::from(expected.abs() == std::f32::consts::FRAC_PI_2);
+        same(cmp.eval(&[x, 0.0]), equal);
+        let mut out = [0.0];
+        cmp.eval_slices(&[&[x], &[0.0]], &mut scratch, &mut out)
+            .unwrap();
+        same(out[0], equal);
+
+        // Exercise both signs alongside ordinary and exceptional lanes.
+        let row = [x, -x, -0.0, f32::NAN, 0.5];
+        let mut out = [0.0; 5];
+        atan.eval_slices(&[&row], &mut scratch, &mut out).unwrap();
+        for (v, want) in
+            out.into_iter()
+                .zip([expected, -expected, -0.0, f32::NAN, atan.eval(&[0.5])])
+        {
+            same(v, want);
+        }
+    }
+}
+
+#[test]
+fn extrema_preserve_signed_zero_and_propagate_nan() {
+    let mut scratch = RowScratch::new();
+    for (name, mixed) in [("min", -0.0_f32), ("max", 0.0)] {
+        let p = PointwiseProgram::compile(&format!("{name}(b1, b2)")).unwrap();
+        let angle = PointwiseProgram::compile(&format!("atan2({name}(b1, b2), -1.0)")).unwrap();
+        for (a, b, expected) in [
+            (-0.0, 0.0, mixed),
+            (0.0, -0.0, mixed),
+            (-0.0, -0.0, -0.0),
+            (0.0, 0.0, 0.0),
+            (f32::NAN, 0.0, f32::NAN),
+            (0.0, f32::NAN, f32::NAN),
+            (f32::NAN, f32::NAN, f32::NAN),
+        ] {
+            same(p.eval(&[a, b]), expected);
+            same(p.eval_f64(&[a.into(), b.into()]) as f32, expected);
+            let mut out = [0.0];
+            p.eval_slices(&[&[a], &[b]], &mut scratch, &mut out)
+                .unwrap();
+            same(out[0], expected);
+            angle
+                .eval_slices(&[&[a], &[b]], &mut scratch, &mut out)
+                .unwrap();
+            let radians = if expected.is_nan() {
+                f32::NAN
+            } else {
+                std::f32::consts::PI.copysign(expected)
+            };
+            same(out[0], radians);
+        }
+    }
+}
+
+#[test]
 fn clip_preserves_signed_zero_bounds_and_in_range_values() {
     let p = PointwiseProgram::compile("clip(b1, b2, b3)").unwrap();
     let mut dst = [1.; 259];

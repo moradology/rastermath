@@ -2,8 +2,9 @@
 //! pixel, evaluated in double precision as numexpr does.
 //!
 //! `b1+b2;b2-b1` gives two [`Output`]s. Beyond arithmetic, numexpr's grammar is read as
-//! numexpr reads it: comparisons (true is 1), `&`, `|` and `~` (on comparisons, logic; on
+//! numexpr reads it: comparisons (true is 1), `&`, `|` and `~` (on band comparisons, logic; on
 //! whole numbers, bits), `//`, `where(c, a, b)`, and its functions of one and two arguments.
+//! Python evaluates literal comparisons first, so `~(1 > 0)` is the integer `-2`.
 //! [`NumexprProgram::arithmetic_only`] says whether a program stays within plain arithmetic
 //! and the first math functions.
 //!
@@ -709,22 +710,29 @@ impl Lowerer<'_> {
                     UnaryOp::Neg => Ok((Node::Neg(Box::new(inner)), k.max(Dtype::Whole))),
                     UnaryOp::Not => {
                         self.extended = true;
-                        let more = if k == Dtype::Bool {
-                            More::LogicalNot(inner)
-                        } else {
-                            More::BitNotInt(inner)
-                        };
-                        Ok((Node::More(Box::new(more)), k.bitwise()))
+                        // Python inverts a scalar bool as an integer (~True == -2).
+                        // Numexpr comparisons and predicates invert logically.
+                        let (more, kind) =
+                            if k == Dtype::Bool && !constant::is_python_constant(expr) {
+                                (More::LogicalNot(inner), Dtype::Bool)
+                            } else {
+                                (More::BitNotInt(inner), k.bitwise().max(Dtype::Whole))
+                            };
+                        Ok((Node::More(Box::new(more)), kind))
                     }
                 }
             }
             Expr::Binary { op, lhs, rhs } => {
                 let (l, lk) = self.lower(lhs)?;
-                // numexpr rewrites a literal half power to sqrt, preserving negative zero.
-                if *op == BinaryOp::Pow && matches!(rhs.as_ref(), Expr::Num { value: 0.5, .. }) {
+                let (r, rk) = self.lower(rhs)?;
+                // Numexpr sees the folded exponent (e.g. 1/2) and lowers half
+                // powers to sqrt. A band that happens to equal 0.5 still uses pow.
+                if *op == BinaryOp::Pow
+                    && constant::is_python_constant(rhs)
+                    && r.eval(&[]) == Some(0.5)
+                {
                     return Ok((Node::Call(f64::sqrt, Box::new(l)), Dtype::Double));
                 }
-                let (r, rk) = self.lower(rhs)?;
                 let jk = lk.max(rk);
                 let plain = match op {
                     BinaryOp::Add => Some((ArithOp::Add, jk.max(Dtype::Whole))),

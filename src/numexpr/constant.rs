@@ -1,5 +1,18 @@
-//! Exact, bounded integer arithmetic for constant shifts.
+//! Constant expression recognition and bounded integer arithmetic for shifts.
 use super::{BinaryOp, Expr, ExprDialect, Node, ResolvedCall, UnaryOp};
+
+/// Python evaluates operators on literals before numexpr sees the expression.
+/// A function call goes through numexpr even when all its arguments are literals.
+pub(super) fn is_python_constant(expr: &Expr<'_>) -> bool {
+    match expr {
+        Expr::Num { .. } => true,
+        Expr::Unary { expr, .. } => is_python_constant(expr),
+        Expr::Binary { lhs, rhs, .. } | Expr::Cmp { lhs, rhs, .. } => {
+            is_python_constant(lhs) && is_python_constant(rhs)
+        }
+        Expr::Ident(_) | Expr::Call { .. } => false,
+    }
+}
 
 // The parser stores literals as f64. Do not infer low bits from rounded literals.
 const MAX_EXACT: i128 = 1 << 53;

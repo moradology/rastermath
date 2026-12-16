@@ -1330,6 +1330,10 @@ fn eval_atan_row_wasm(s: &mut [f32]) {
     use core::arch::wasm32::*;
     let v_one = f32x4_splat(1.0);
     let v_pio2 = f32x4_splat(core::f32::consts::FRAC_PI_2);
+    // At infinity the reciprocal is zero, but scalar atanf on wasm
+    // returns one ULP below FRAC_PI_2. Exact comparisons observe this.
+    let v_inf = f32x4_splat(f32::INFINITY);
+    let v_atan_inf = f32x4_splat(fast_atan_f32(f32::INFINITY));
     let v_sign_bit = i32x4_splat(i32::MIN);
     let a17 = f32x4_splat(0.002_866_225_7_f32);
     let a15 = f32x4_splat(-0.016_165_737_f32);
@@ -1364,6 +1368,7 @@ fn eval_atan_row_wasm(s: &mut [f32]) {
             let p = f32x4_add(f32x4_mul(p, z2), v_one);
             let r = f32x4_mul(z, p);
             let r = v128_bitselect(f32x4_sub(v_pio2, r), r, gt1);
+            let r = v128_bitselect(v_atan_inf, r, f32x4_eq(ax, v_inf));
             let res = v128_or(r, v128_and(x, v_sign_bit));
             v128_store(ptr.add(i) as *mut v128, res);
         }
