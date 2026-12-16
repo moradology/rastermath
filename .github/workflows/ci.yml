@@ -71,6 +71,11 @@ jobs:
   wasm:
     name: wasm32
     runs-on: ubuntu-24.04
+    env:
+      CARGO_TARGET_WASM32_WASIP1_RUNNER: >-
+        wasmtime --dir=${{ github.workspace }}
+        --env RASTERMATH_REQUIRE_ORACLE
+        --env RASTERMATH_REQUIRE_FUZZ_SEEDS
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -88,12 +93,9 @@ jobs:
           RUSTFLAGS: -C target-feature=+simd128
       - name: test wasm32-wasip1 (scalar) under wasmtime
         run: cargo test --target wasm32-wasip1 --features conformance
-        env:
-          CARGO_TARGET_WASM32_WASIP1_RUNNER: wasmtime --dir=${{ github.workspace }}
       - name: test wasm32-wasip1 +simd128 under wasmtime
         run: cargo test --target wasm32-wasip1 --features conformance
         env:
-          CARGO_TARGET_WASM32_WASIP1_RUNNER: wasmtime --dir=${{ github.workspace }}
           RUSTFLAGS: -C target-feature=+simd128
 
   miri:
