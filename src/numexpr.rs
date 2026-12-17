@@ -13,7 +13,7 @@
 //! ```
 //! use rastermath::numexpr::{Kind, NumexprProgram};
 //!
-//! let prog = NumexprProgram::parse("b1 + b2; b1 > b2", 2).unwrap();
+//! let prog = NumexprProgram::compile("b1 + b2; b1 > b2", 2).unwrap();
 //! assert_eq!(prog.len(), 2);
 //! let sum = prog.output(0).unwrap();
 //! let gt = prog.output(1).unwrap();
@@ -494,7 +494,7 @@ impl More {
 
 impl NumexprProgram {
     /// Parse `src` for a pixel of `band_count` stacked bands.
-    pub fn parse(src: &str, band_count: usize) -> Result<Self, CompileError> {
+    pub fn compile(src: &str, band_count: usize) -> Result<Self, CompileError> {
         // An expression comes from a URL: its length, its results and its nesting are held
         // to what band math needs, so that none of them can be used against the server.
         if src.len() > MAX_EXPRESSION_BYTES {

@@ -1,7 +1,7 @@
 //! # rastermath
 //!
 //! Raster band-math expressions: a parser, a chunk-vectorized bytecode VM over `&[f32]` bands
-//! (auto-vectorized `[f32; N]` chunks, explicit wasm `simd128` kernels, scalar fallbacks),
+//! (LLVM auto-vectorization on native CPUs, explicit wasm `simd128` kernels, scalar fallbacks),
 //! focal (neighbourhood) operators, an `f64` numexpr evaluator, and a **stable wire-opcode
 //! IR** for GPU/WGSL backends.
 //!
@@ -13,17 +13,17 @@
 //! - [`wire`] holds the GPU opcode contract.
 //!
 //! ```
-//! use rastermath::{Program, PointwiseProgram};
+//! use rastermath::{PlaneSize, Program, PointwiseProgram};
 //!
 //! // Compiled programs sort `bands()` ascending (`[b1, b2]`), so `[red, nir]` matches both
 //! // slot order and 1-based band order.
 //! let ndvi = PointwiseProgram::compile("(b2 - b1) / (b2 + b1)").unwrap();
 //! assert!((ndvi.eval(&[0.1, 0.5]) - 0.6666667).abs() < 1e-5);
 //!
-//! // Over planes: one plane per band in `bands()` order, or use `eval_plane_by_band_number`.
+//! // Over planes: one plane per band in `bands()` order, or resolve with `eval_plane_from`.
 //! let prog: Program = "b1 * 2".parse().unwrap();
 //! let mut out = [0.0f32; 4];
-//! prog.eval_plane(&[&[1.0, 2.0, 3.0, 4.0]], 2, 2, &mut out).unwrap();
+//! prog.eval_plane(&[&[1.0, 2.0, 3.0, 4.0]], PlaneSize::new(2, 2), &mut out).unwrap();
 //! assert_eq!(out, [2.0, 4.0, 6.0, 8.0]);
 //! ```
 //!
@@ -77,7 +77,7 @@ mod error;
 mod focal;
 #[cfg(kani)]
 mod kani_proofs;
-pub mod math_fast;
+mod math_fast;
 pub mod numexpr;
 mod ops;
 mod vm;
@@ -92,8 +92,7 @@ pub use error::{BufferRole, CompileError, CompileErrorKind, EvalError, GpuUnsupp
 pub use focal::{Gradient, PlaneSize, Radius, SpatialOp, WindowStat};
 pub use numexpr::NumexprProgram;
 pub use vm::{
-    Arithmetic, Backend, Band, CompileOptions, OpBudget, PlaneScratch, PointwiseProgram, Precision,
-    Program, RowScratch, SpatialProgram,
+    Band, CompileOptions, PlaneScratch, PointwiseProgram, Program, RowScratch, SpatialProgram,
 };
 
 /// Compiles and runs the README examples as doctests.

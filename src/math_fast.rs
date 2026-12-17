@@ -13,15 +13,8 @@ pub(crate) const DIV_EPSILON: f32 = 1e-12;
 ///
 /// Accurate to `< 0.01 dB` across the entire positive `f32` range (including subnormals),
 /// returning `NaN` for `power <= 0.0` or `NaN` and `+inf` for `+inf`.
-///
-/// ```
-/// use rastermath::math_fast::fast_db_from_power;
-///
-/// assert!((fast_db_from_power(100.0) - 20.0).abs() < 0.01);
-/// assert!(fast_db_from_power(0.0).is_nan());
-/// ```
 #[inline(always)]
-pub fn fast_db_from_power(power: f32) -> f32 {
+pub(crate) fn fast_db_from_power(power: f32) -> f32 {
     if power <= 0.0 || power.is_nan() {
         return f32::NAN;
     }
@@ -65,14 +58,8 @@ fn fast_atan_unit_f32(z: f32) -> f32 {
 
 /// Fast, branchless `atan(x)` accurate to `< 5e-7` rad across all finite `f32`, with exact
 /// IEEE-754 handling of `NaN`, `±inf`, and `±0.0`.
-///
-/// ```
-/// use rastermath::math_fast::fast_atan_f32;
-///
-/// assert!((fast_atan_f32(1.0) - core::f32::consts::FRAC_PI_4).abs() < 5e-7);
-/// ```
 #[inline(always)]
-pub fn fast_atan_f32(x: f32) -> f32 {
+pub(crate) fn fast_atan_f32(x: f32) -> f32 {
     if !x.is_finite() {
         return x.atan();
     }
@@ -87,14 +74,8 @@ pub fn fast_atan_f32(x: f32) -> f32 {
 
 /// Fast, branchless `atan2(y, x)` accurate to `< 5e-7` rad across all finite `(y, x)`, with exact
 /// IEEE-754 handling of `NaN`, `±inf`, and `(±0, ±0)`.
-///
-/// ```
-/// use rastermath::math_fast::fast_atan2_f32;
-///
-/// assert!((fast_atan2_f32(1.0, 1.0) - core::f32::consts::FRAC_PI_4).abs() < 5e-7);
-/// ```
 #[inline(always)]
-pub fn fast_atan2_f32(y: f32, x: f32) -> f32 {
+pub(crate) fn fast_atan2_f32(y: f32, x: f32) -> f32 {
     if !x.is_finite() || !y.is_finite() {
         return y.atan2(x);
     }

@@ -54,7 +54,7 @@ pub enum Arithmetic {
 pub enum OpBudget {
     /// Tree-walking evaluator with no bytecode (bounded by parser size limits).
     NoBytecode,
-    /// Default bytecode ceiling, adjustable with [`CompileOptions::max_ops`].
+    /// Default bytecode ceiling, adjustable with [`CompileOptions::with_max_ops`].
     Default(usize),
     /// Hard bytecode ceiling enforced by the backend buffer and shader dispatch.
     Hard(usize),
@@ -63,7 +63,7 @@ pub enum OpBudget {
 /// An expression evaluator and what it can do.
 ///
 /// ```
-/// use rastermath::{Backend, wire};
+/// use rastermath::wire::{self, Backend};
 ///
 /// assert_eq!(Backend::GpuWgsl.max_bands(), Some(wire::GPU_MAX_BANDS));
 /// assert!(Backend::CpuF32.spatial_ops());
@@ -1881,19 +1881,18 @@ impl StageEvalScratch {
 
 /// Caller-owned reusable scratch buffers for plane evaluation.
 ///
-/// Pass a `&mut PlaneScratch` to [`Program::eval_plane_with_scratch`],
-/// [`PointwiseProgram::eval_plane_with_scratch`], [`SpatialProgram::eval_plane_with_scratch`],
+/// Pass a `&mut PlaneScratch` to [`Program::eval_plane_with_scratch`]
 /// or [`SpatialOp::eval_with_scratch`] to avoid thread-local scratch pools, keep deterministic
 /// memory ownership across worker pools, and allow reentrant evaluation.
 ///
 /// ```
-/// use rastermath::{PlaneScratch, Program};
+/// use rastermath::{PlaneScratch, PlaneSize, Program};
 ///
 /// let prog = Program::compile("focal_mean(b1, 1)").unwrap();
 /// let mut scratch = PlaneScratch::new();
 /// let padded = [2.0f32; 16];
 /// let mut out = [0.0f32; 4];
-/// prog.eval_plane_with_scratch(&[&padded], 4, 4, &mut scratch, &mut out).unwrap();
+/// prog.eval_plane_with_scratch(&[&padded], PlaneSize::new(4, 4), &mut scratch, &mut out).unwrap();
 /// assert_eq!(out, [2.0; 4]);
 /// assert!(scratch.retained_bytes() > 0);
 /// scratch.clear();
@@ -2061,7 +2060,7 @@ impl FromStr for Band {
 /// ```
 /// use rastermath::{CompileErrorKind, CompileOptions, Limit, Program};
 ///
-/// let opts = CompileOptions::default().max_ops(2);
+/// let opts = CompileOptions::default().with_max_ops(2);
 /// let err = Program::compile_with("b1 + b2", &opts).unwrap_err();
 /// assert!(matches!(
 ///     err.kind(),
@@ -2099,7 +2098,7 @@ impl CompileOptions {
     /// The most ops a program may compile to, counting the root and every spatial stage.
     #[inline]
     #[must_use]
-    pub const fn max_ops(mut self, n: usize) -> Self {
+    pub const fn with_max_ops(mut self, n: usize) -> Self {
         self.max_ops = n;
         self
     }
@@ -2107,20 +2106,20 @@ impl CompileOptions {
     /// The longest source accepted, in bytes.
     #[inline]
     #[must_use]
-    pub const fn max_source_bytes(mut self, n: usize) -> Self {
+    pub const fn with_max_source_bytes(mut self, n: usize) -> Self {
         self.max_source_bytes = n;
         self
     }
 
     /// The configured op limit across the root expression and every spatial stage.
     #[inline]
-    pub const fn max_ops_limit(&self) -> usize {
+    pub const fn max_ops(&self) -> usize {
         self.max_ops
     }
 
     /// The configured source length limit, in bytes.
     #[inline]
-    pub const fn max_source_bytes_limit(&self) -> usize {
+    pub const fn max_source_bytes(&self) -> usize {
         self.max_source_bytes
     }
 }
@@ -2246,7 +2245,7 @@ pub struct SpatialProgram {
 /// Scratch handle for the row APIs. Evaluation now uses bounded local storage
 /// independent of the caller's row width.
 #[derive(Debug, Clone, Default)]
-pub struct RowScratch<const N: usize>(());
+pub struct RowScratch<const N: usize = 64>(());
 
 impl<const N: usize> RowScratch<N> {
     /// An empty scratch handle.
@@ -2462,40 +2461,63 @@ impl Program {
         }
     }
 
-    /// Evaluate over padded `padded_w x padded_h` band planes (one per [`bands`](Self::bands)
-    /// entry, in slot order), writing the `(padded_w - 2*halo) x (padded_h - 2*halo)`
-    /// interior into `out`.
-    ///
-    /// Every size is checked before any data is touched.
+    /// Evaluate one tightly packed plane per slot in [`Self::bands`] order.
+    /// Each input must exactly match the padded size. The output must exactly
+    /// match [`Self::output_size`], excluding the halo on all four sides.
+    /// All sizes are checked before writing. Spatial operations reuse thread-local scratch.
     pub fn eval_plane(
         &self,
         bands: &[&[f32]],
-        padded_w: usize,
-        padded_h: usize,
+        padded: PlaneSize,
         out: &mut [f32],
     ) -> Result<(), EvalError> {
-        match self {
-            Self::Pointwise(p) => p.eval_plane(bands, padded_w, padded_h, out),
-            Self::Spatial(s) => s.eval_plane(bands, padded_w, padded_h, out),
-        }
+        self.run_plane(bands, padded, None, out)
     }
 
-    /// Like [`Self::eval_plane`], using caller-owned [`PlaneScratch`] instead of thread-local
-    /// scratch buffers.
+    /// Like [`Self::eval_plane`], using caller-owned [`PlaneScratch`].
     pub fn eval_plane_with_scratch(
         &self,
         bands: &[&[f32]],
-        padded_w: usize,
-        padded_h: usize,
+        padded: PlaneSize,
         scratch: &mut PlaneScratch,
         out: &mut [f32],
     ) -> Result<(), EvalError> {
-        match self {
-            Self::Pointwise(p) => {
-                p.eval_plane_with_scratch(bands, padded_w, padded_h, scratch, out)
-            }
-            Self::Spatial(s) => s.eval_plane_with_scratch(bands, padded_w, padded_h, scratch, out),
+        self.run_plane(bands, padded, Some(scratch), out)
+    }
+
+    fn run_plane(
+        &self,
+        bands: &[&[f32]],
+        padded: PlaneSize,
+        scratch: Option<&mut PlaneScratch>,
+        out: &mut [f32],
+    ) -> Result<(), EvalError> {
+        let PlaneSize {
+            width: w,
+            height: h,
+        } = check_plane(self, bands, padded, out)?;
+        if out.is_empty() {
+            return Ok(());
         }
+        match self {
+            Self::Pointwise(p) => p.plan.run(bands, &[], None, out),
+            Self::Spatial(s) => match scratch {
+                Some(sc) => s.eval_plane_checked(
+                    bands,
+                    padded.width,
+                    w,
+                    h,
+                    &mut sc.stage,
+                    Some(&mut sc.focal),
+                    out,
+                ),
+                None => STAGE_SCRATCH.with(|cell| {
+                    let mut guard = StageScratchGuard(cell.borrow_mut());
+                    s.eval_plane_checked(bands, padded.width, w, h, &mut guard.0, None, out);
+                }),
+            },
+        }
+        Ok(())
     }
 
     /// Evaluate over a padded `size` plane, asking `plane` for each band the program reads
@@ -2503,8 +2525,9 @@ impl Program {
     /// slice or pad it with unused bands. Returns the interior size written to `out`
     /// (`size` shrunk by the halo on every side).
     ///
-    /// A band `plane` returns `None` for is [`EvalError::MissingBand`]; every other size is
-    /// checked as in [`eval_plane_with_scratch`](Self::eval_plane_with_scratch).
+    /// If the resolver returns `None`, evaluation stops with [`EvalError::MissingBand`].
+    /// For a full stack of band slices, use `|b| stack.get(b.index0()).copied()`.
+    /// The same size requirements apply as for [`Self::eval_plane`].
     ///
     /// ```
     /// use rastermath::{Band, PlaneScratch, PlaneSize, Program};
@@ -2539,45 +2562,8 @@ impl Program {
         for (dst, &band) in slot_planes.iter_mut().zip(bands) {
             *dst = plane(band).ok_or(EvalError::MissingBand(band))?;
         }
-        self.eval_plane_with_scratch(
-            &slot_planes[..bands.len()],
-            size.width,
-            size.height,
-            scratch,
-            out,
-        )?;
+        self.eval_plane_with_scratch(&slot_planes[..bands.len()], size, scratch, out)?;
         self.output_size(size)
-    }
-
-    /// Evaluate over padded `padded_w x padded_h` band planes indexed by **1-based band number**
-    /// (`b1 -> bands_1based[0]`), remapping onto the stack without heap allocation.
-    ///
-    /// Extra trailing bands in `bands_1based` are ignored; missing referenced bands return
-    /// [`EvalError::BandCount`].
-    pub fn eval_plane_by_band_number(
-        &self,
-        bands_1based: &[&[f32]],
-        padded_w: usize,
-        padded_h: usize,
-        out: &mut [f32],
-    ) -> Result<(), EvalError> {
-        let mut slot_planes: [&[f32]; MAX_EXPR_BANDS] = [&[]; MAX_EXPR_BANDS];
-        let slots = remap_bands_1based(self.bands(), bands_1based, &mut slot_planes)?;
-        self.eval_plane(slots, padded_w, padded_h, out)
-    }
-
-    /// Like [`Self::eval_plane_by_band_number`], using caller-owned [`PlaneScratch`].
-    pub fn eval_plane_by_band_number_with_scratch(
-        &self,
-        bands_1based: &[&[f32]],
-        padded_w: usize,
-        padded_h: usize,
-        scratch: &mut PlaneScratch,
-        out: &mut [f32],
-    ) -> Result<(), EvalError> {
-        let mut slot_planes: [&[f32]; MAX_EXPR_BANDS] = [&[]; MAX_EXPR_BANDS];
-        let slots = remap_bands_1based(self.bands(), bands_1based, &mut slot_planes)?;
-        self.eval_plane_with_scratch(slots, padded_w, padded_h, scratch, out)
     }
 
     /// The point-wise program, or [`CompileErrorKind::SpatialNotAllowed`] naming the first
@@ -2605,33 +2591,22 @@ fn remap_bands_1based<'a, 'b>(
     bands_1based: &[&'a [f32]],
     dst: &'b mut [&'a [f32]; MAX_EXPR_BANDS],
 ) -> Result<&'b [&'a [f32]], EvalError> {
-    let needed = program_bands
-        .iter()
-        .map(|b| usize::from(b.number()))
-        .max()
-        .unwrap_or(0);
-    if bands_1based.len() < needed {
-        return Err(EvalError::BandCount {
-            expected: needed,
-            got: bands_1based.len(),
-        });
-    }
     let count = program_bands.len();
     for (slot_dst, band) in dst[..count].iter_mut().zip(program_bands) {
-        *slot_dst = bands_1based[band.index0()];
+        *slot_dst = bands_1based
+            .get(band.index0())
+            .ok_or(EvalError::MissingBand(*band))?;
     }
     Ok(&dst[..count])
 }
 
-/// Check plane sizes for a program with `program_bands` and `halo`; returns the output size.
 fn check_plane(
-    program_bands: &[Band],
-    halo: usize,
+    program: &Program,
     bands: &[&[f32]],
-    padded_w: usize,
-    padded_h: usize,
+    padded: PlaneSize,
     out: &[f32],
-) -> Result<(usize, usize), EvalError> {
+) -> Result<PlaneSize, EvalError> {
+    let program_bands = program.bands();
     let n_bands = program_bands.len();
     if bands.len() != n_bands {
         return Err(EvalError::BandCount {
@@ -2639,42 +2614,27 @@ fn check_plane(
             got: bands.len(),
         });
     }
-    if padded_w < 2 * halo || padded_h < 2 * halo {
-        return Err(EvalError::PlaneTooSmall {
-            width: padded_w,
-            height: padded_h,
-            halo,
-        });
-    }
-    let out_w = padded_w - 2 * halo;
-    let out_h = padded_h - 2 * halo;
-    if out_w == 0 || out_h == 0 {
-        return Ok((out_w, out_h));
-    }
-    let out_len = out_w
-        .checked_mul(out_h)
-        .ok_or(EvalError::DimensionOverflow)?;
-    let full_len = padded_w
-        .checked_mul(padded_h)
-        .ok_or(EvalError::DimensionOverflow)?;
-    if out.len() < out_len {
+    let output = program.output_size(padded)?;
+    let out_len = output.len().ok_or(EvalError::DimensionOverflow)?;
+    let full_len = padded.len().ok_or(EvalError::DimensionOverflow)?;
+    if out.len() != out_len {
         return Err(EvalError::BufferLen {
             role: BufferRole::Output,
             needed: out_len,
             got: out.len(),
         });
     }
-    if let Some((slot, short)) = bands.iter().enumerate().find(|(_, b)| b.len() < full_len) {
+    if let Some((slot, input)) = bands.iter().enumerate().find(|(_, b)| b.len() != full_len) {
         return Err(EvalError::BufferLen {
             role: BufferRole::Input {
                 slot,
                 band: Some(program_bands[slot]),
             },
             needed: full_len,
-            got: short.len(),
+            got: input.len(),
         });
     }
-    Ok((out_w, out_h))
+    Ok(output)
 }
 
 impl PointwiseProgram {
@@ -2773,31 +2733,23 @@ impl PointwiseProgram {
     /// `[b1, b2, ...]` matches slot order directly. For sparse expressions (e.g. `b4 - b1`) or
     /// when passing a full multi-band stack, use [`Self::eval_by_band_number`].
     ///
-    /// # Panics
-    ///
-    /// If `slots.len() != self.bands().len()`.
+    /// Returns `NaN` if the slot count differs from `bands().len()`.
     #[inline(always)]
     pub fn eval(&self, slots: &[f32]) -> f32 {
-        assert_eq!(
-            slots.len(),
-            self.bands.len(),
-            "PointwiseProgram::eval: one value per band slot"
-        );
+        if slots.len() != self.bands.len() {
+            return f32::NAN;
+        }
         eval_ops_scalar(&self.ops, |slot| slots[usize::from(slot)], |c| c)
     }
 
     /// [`Self::eval`] in `f64`, for wide raster values.
     ///
-    /// # Panics
-    ///
-    /// If `slots.len() != self.bands().len()`.
+    /// Returns `NaN` if the slot count differs from `bands().len()`.
     #[inline]
     pub fn eval_f64(&self, slots: &[f64]) -> f64 {
-        assert_eq!(
-            slots.len(),
-            self.bands.len(),
-            "PointwiseProgram::eval_f64: one value per band slot"
-        );
+        if slots.len() != self.bands.len() {
+            return f64::NAN;
+        }
         let mut next_literal = 0;
         scalar64::eval_ops_scalar(
             &self.ops,
@@ -2811,7 +2763,7 @@ impl PointwiseProgram {
     }
 
     /// Evaluate one pixel from values indexed by **1-based band number**
-    /// (`b1 -> bands_1based[0]`). A band past the end of the slice is nodata (`NaN`).
+    /// (`b1 -> bands_1based[0]`). Returns `NaN` if any referenced band is absent.
     ///
     /// ```
     /// use rastermath::PointwiseProgram;
@@ -2822,53 +2774,45 @@ impl PointwiseProgram {
     /// ```
     #[inline(always)]
     pub fn eval_by_band_number(&self, bands_1based: &[f32]) -> f32 {
+        if self.bands.iter().any(|b| b.index0() >= bands_1based.len()) {
+            return f32::NAN;
+        }
         eval_ops_scalar(
             &self.ops,
-            |slot| {
-                bands_1based
-                    .get(self.bands[usize::from(slot)].index0())
-                    .copied()
-                    .unwrap_or(f32::NAN)
-            },
+            |slot| bands_1based[self.bands[usize::from(slot)].index0()],
             |c| c,
         )
     }
 
     /// Evaluate `N` contiguous pixels, one `[f32; N]` row per band slot.
     ///
-    /// # Panics
-    ///
-    /// If `rows.len() != self.bands().len()`.
+    /// Fills the output with `NaN` if the slot count differs from `bands().len()`.
     pub fn eval_row<const N: usize>(
         &self,
         rows: &[[f32; N]],
         _scratch: &mut RowScratch<N>,
         out: &mut [f32; N],
     ) {
-        assert_eq!(
-            rows.len(),
-            self.bands.len(),
-            "PointwiseProgram::eval_row: one row per band slot"
-        );
+        if rows.len() != self.bands.len() {
+            out.fill(f32::NAN);
+            return;
+        }
         self.eval_row_source(rows.iter().map(|r| r.as_slice()), out);
     }
 
     /// Evaluate `N` contiguous pixels from borrowed `&[f32; N]` band rows without copying.
     ///
-    /// # Panics
-    ///
-    /// If `rows.len() != self.bands().len()`.
+    /// Fills the output with `NaN` if the slot count differs from `bands().len()`.
     pub fn eval_row_slices<const N: usize>(
         &self,
         rows: &[&[f32; N]],
         _scratch: &mut RowScratch<N>,
         out: &mut [f32; N],
     ) {
-        assert_eq!(
-            rows.len(),
-            self.bands.len(),
-            "PointwiseProgram::eval_row_slices: one row per band slot"
-        );
+        if rows.len() != self.bands.len() {
+            out.fill(f32::NAN);
+            return;
+        }
         self.eval_row_source(rows.iter().map(|r| r.as_slice()), out);
     }
 
@@ -2902,7 +2846,7 @@ impl PointwiseProgram {
     pub fn eval_slices(
         &self,
         bands: &[&[f32]],
-        _scratch: &mut RowScratch<64>,
+        _scratch: &mut RowScratch,
         out: &mut [f32],
     ) -> Result<(), EvalError> {
         self.check_slices(bands, out.len())?;
@@ -2954,11 +2898,12 @@ impl PointwiseProgram {
     }
 
     /// Like [`Self::eval_slices`], indexing `bands_1based` by **1-based band number**
-    /// (`b1 -> bands_1based[0]`) without heap allocation.
+    /// (`b1 -> bands_1based[0]`) without heap allocation. A missing referenced
+    /// band returns [`EvalError::MissingBand`].
     pub fn eval_slices_by_band_number(
         &self,
         bands_1based: &[&[f32]],
-        scratch: &mut RowScratch<64>,
+        scratch: &mut RowScratch,
         out: &mut [f32],
     ) -> Result<(), EvalError> {
         let mut slot_slices: [&[f32]; MAX_EXPR_BANDS] = [&[]; MAX_EXPR_BANDS];
@@ -2986,59 +2931,6 @@ impl PointwiseProgram {
             });
         }
         Ok(())
-    }
-
-    /// Evaluate over `w x h` band planes (no halo); see [`Program::eval_plane`].
-    pub fn eval_plane(
-        &self,
-        bands: &[&[f32]],
-        w: usize,
-        h: usize,
-        out: &mut [f32],
-    ) -> Result<(), EvalError> {
-        let (out_w, out_h) = check_plane(&self.bands, 0, bands, w, h, out)?;
-        self.plan.run(bands, &[], None, &mut out[..out_w * out_h]);
-        Ok(())
-    }
-
-    /// Like [`Self::eval_plane`]. Pointwise evaluation needs no plane scratch.
-    pub fn eval_plane_with_scratch(
-        &self,
-        bands: &[&[f32]],
-        w: usize,
-        h: usize,
-        _scratch: &mut PlaneScratch,
-        out: &mut [f32],
-    ) -> Result<(), EvalError> {
-        self.eval_plane(bands, w, h, out)
-    }
-
-    /// Evaluate over `w x h` band planes indexed by 1-based band number; see
-    /// [`Program::eval_plane_by_band_number`].
-    pub fn eval_plane_by_band_number(
-        &self,
-        bands_1based: &[&[f32]],
-        w: usize,
-        h: usize,
-        out: &mut [f32],
-    ) -> Result<(), EvalError> {
-        let mut slot_planes: [&[f32]; MAX_EXPR_BANDS] = [&[]; MAX_EXPR_BANDS];
-        let slots = remap_bands_1based(&self.bands, bands_1based, &mut slot_planes)?;
-        self.eval_plane(slots, w, h, out)
-    }
-
-    /// Like [`Self::eval_plane_by_band_number`], using caller-owned [`PlaneScratch`].
-    pub fn eval_plane_by_band_number_with_scratch(
-        &self,
-        bands_1based: &[&[f32]],
-        w: usize,
-        h: usize,
-        scratch: &mut PlaneScratch,
-        out: &mut [f32],
-    ) -> Result<(), EvalError> {
-        let mut slot_planes: [&[f32]; MAX_EXPR_BANDS] = [&[]; MAX_EXPR_BANDS];
-        let slots = remap_bands_1based(&self.bands, bands_1based, &mut slot_planes)?;
-        self.eval_plane_with_scratch(slots, w, h, scratch, out)
     }
 }
 
@@ -3081,85 +2973,6 @@ impl SpatialProgram {
 
     fn op_count(&self) -> usize {
         self.ops.len() + self.stages.iter().map(|s| s.input_ops.len()).sum::<usize>()
-    }
-
-    /// Evaluate over padded band planes; see [`Program::eval_plane`].
-    pub fn eval_plane(
-        &self,
-        band_planes: &[&[f32]],
-        full_w: usize,
-        full_h: usize,
-        out: &mut [f32],
-    ) -> Result<(), EvalError> {
-        let total_halo = self.halo();
-        let (out_w, out_h) =
-            check_plane(&self.bands, total_halo, band_planes, full_w, full_h, out)?;
-        if out_w == 0 || out_h == 0 {
-            return Ok(());
-        }
-
-        STAGE_SCRATCH.with(|cell| {
-            let mut guard = StageScratchGuard(cell.borrow_mut());
-            self.eval_plane_checked(band_planes, full_w, out_w, out_h, &mut guard.0, None, out);
-        });
-        Ok(())
-    }
-
-    /// Like [`Self::eval_plane`], using caller-owned [`PlaneScratch`] instead of thread-local
-    /// scratch buffers.
-    pub fn eval_plane_with_scratch(
-        &self,
-        band_planes: &[&[f32]],
-        full_w: usize,
-        full_h: usize,
-        scratch: &mut PlaneScratch,
-        out: &mut [f32],
-    ) -> Result<(), EvalError> {
-        let total_halo = self.halo();
-        let (out_w, out_h) =
-            check_plane(&self.bands, total_halo, band_planes, full_w, full_h, out)?;
-        if out_w == 0 || out_h == 0 {
-            return Ok(());
-        }
-
-        self.eval_plane_checked(
-            band_planes,
-            full_w,
-            out_w,
-            out_h,
-            &mut scratch.stage,
-            Some(&mut scratch.focal),
-            out,
-        );
-        Ok(())
-    }
-
-    /// Evaluate over padded band planes indexed by 1-based band number; see
-    /// [`Program::eval_plane_by_band_number`].
-    pub fn eval_plane_by_band_number(
-        &self,
-        bands_1based: &[&[f32]],
-        padded_w: usize,
-        padded_h: usize,
-        out: &mut [f32],
-    ) -> Result<(), EvalError> {
-        let mut slot_planes: [&[f32]; MAX_EXPR_BANDS] = [&[]; MAX_EXPR_BANDS];
-        let slots = remap_bands_1based(&self.bands, bands_1based, &mut slot_planes)?;
-        self.eval_plane(slots, padded_w, padded_h, out)
-    }
-
-    /// Like [`Self::eval_plane_by_band_number`], using caller-owned [`PlaneScratch`].
-    pub fn eval_plane_by_band_number_with_scratch(
-        &self,
-        bands_1based: &[&[f32]],
-        padded_w: usize,
-        padded_h: usize,
-        scratch: &mut PlaneScratch,
-        out: &mut [f32],
-    ) -> Result<(), EvalError> {
-        let mut slot_planes: [&[f32]; MAX_EXPR_BANDS] = [&[]; MAX_EXPR_BANDS];
-        let slots = remap_bands_1based(&self.bands, bands_1based, &mut slot_planes)?;
-        self.eval_plane_with_scratch(slots, padded_w, padded_h, scratch, out)
     }
 
     #[allow(clippy::too_many_arguments)]

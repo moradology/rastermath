@@ -1,5 +1,5 @@
 //! Compare complete expression evaluation to valid-window NumPy and SciPy results.
-use rastermath::Program;
+use rastermath::{PlaneSize, Program};
 
 #[test]
 fn spatial_matches_numpy_and_scipy() {
@@ -28,7 +28,9 @@ fn spatial_matches_numpy_and_scipy() {
         let halo = program.halo();
         assert_eq!(expected.len(), (w - 2 * halo) * (h - 2 * halo));
         let mut out = vec![f32::INFINITY; expected.len()];
-        program.eval_plane(&[&src], w, h, &mut out).unwrap();
+        program
+            .eval_plane(&[&src], PlaneSize::new(w, h), &mut out)
+            .unwrap();
         for (px, (&got, want)) in out.iter().zip(expected).enumerate() {
             let rounded = expr.starts_with("grad")
                 || expr.starts_with("focal_mean")

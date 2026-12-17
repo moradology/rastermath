@@ -1,5 +1,5 @@
 //! NumPy 2.5.5, numexpr 2.14.2 and SciPy 1.18.1 controls for issue #72.
-use rastermath::{NumexprProgram, PointwiseProgram, Program, RowScratch};
+use rastermath::{NumexprProgram, PlaneSize, PointwiseProgram, Program, RowScratch};
 
 #[test]
 fn source_literals_keep_each_precision() {
@@ -11,7 +11,7 @@ fn source_literals_keep_each_precision() {
     p.eval_row(&[[0.1; 17]], &mut RowScratch::new(), &mut row);
     assert_eq!(row, [1.0; 17]);
     assert_eq!(
-        NumexprProgram::parse("b1 == 0.1", 1)
+        NumexprProgram::compile("b1 == 0.1", 1)
             .unwrap()
             .eval_all(&[0.1]),
         [1.0]
@@ -48,7 +48,7 @@ fn literal_half_is_sqrt_but_band_exponent_is_pow() {
             let inputs = &[-0.0, 0.5][..n];
             assert_eq!(p.eval_f64(inputs).to_bits(), expected.to_bits(), "{src}");
             assert_eq!(
-                NumexprProgram::parse(&src, n).unwrap().eval_all(inputs)[0].to_bits(),
+                NumexprProgram::compile(&src, n).unwrap().eval_all(inputs)[0].to_bits(),
                 expected.to_bits(),
                 "{src}"
             );
@@ -69,13 +69,13 @@ fn literal_half_is_sqrt_but_band_exponent_is_pow() {
     assert!(neg_inf_sqrt.eval_f64(&[f64::NEG_INFINITY]).is_nan());
     assert!(neg_inf_sqrt.eval(&[f32::NEG_INFINITY]).is_nan());
     assert_eq!(
-        NumexprProgram::parse("isnan(b1 ** 0.5)", 1)
+        NumexprProgram::compile("isnan(b1 ** 0.5)", 1)
             .unwrap()
             .eval_all(&[f64::NEG_INFINITY]),
         [1.0]
     );
     assert_eq!(
-        NumexprProgram::parse("b1 ** 0.5", 1)
+        NumexprProgram::compile("b1 ** 0.5", 1)
             .unwrap()
             .eval_all(&[f64::NEG_INFINITY]),
         [0.0]
@@ -88,15 +88,19 @@ fn mean_zero_sign_matches_numpy_mean_and_scipy_uniform_filter() {
     let angle = Program::compile("arctan2(focal_mean(b1, 1), -1)").unwrap();
     let mut out = [0.0];
     for src in [[-1., 1., 0., 0., 0., 0., 0., 0., 0.], [-0.; 9]] {
-        mean.eval_plane(&[&src], 3, 3, &mut out).unwrap();
+        mean.eval_plane(&[&src], PlaneSize::new(3, 3), &mut out)
+            .unwrap();
         assert_eq!(out[0].to_bits(), 0);
-        angle.eval_plane(&[&src], 3, 3, &mut out).unwrap();
+        angle
+            .eval_plane(&[&src], PlaneSize::new(3, 3), &mut out)
+            .unwrap();
         assert_eq!(out[0], std::f32::consts::PI);
     }
     // A negative nonzero mean that rounds to zero must retain its sign.
     let mut src = [0.; 9];
     src[0] = -f32::from_bits(1);
-    mean.eval_plane(&[&src], 3, 3, &mut out).unwrap();
+    mean.eval_plane(&[&src], PlaneSize::new(3, 3), &mut out)
+        .unwrap();
     assert_eq!(out[0].to_bits(), (-0.0_f32).to_bits());
 }
 
@@ -117,7 +121,7 @@ fn cancellation_across_focal_block_boundaries() {
         let mut out = vec![f32::NAN; (w - k + 1) * (h - k + 1)];
         Program::compile(&format!("focal_mean(b1, {radius})"))
             .unwrap()
-            .eval_plane(&[&src], w, h, &mut out)
+            .eval_plane(&[&src], PlaneSize::new(w, h), &mut out)
             .unwrap();
         assert!(out.iter().all(|x| x.to_bits() == 0));
     }

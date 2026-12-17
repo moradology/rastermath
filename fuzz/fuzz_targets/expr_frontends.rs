@@ -18,8 +18,8 @@ use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
 use rastermath::conformance::{MAX_AST_DEPTH, MAX_AST_NODES, parse_shape};
 use rastermath::{
-    CompileError, CompileOptions, ExprDialect, NumexprProgram, PointwiseProgram, Program,
-    RowScratch,
+    CompileError, CompileOptions, ExprDialect, NumexprProgram, PlaneSize, PointwiseProgram,
+    Program, RowScratch,
 };
 
 #[derive(Arbitrary, Debug)]
@@ -162,7 +162,7 @@ fn check_program(prog: &Program, s: &str) {
                 .collect();
             let refs: Vec<&[f32]> = planes.iter().map(Vec::as_slice).collect();
             let mut out = vec![0.0f32; 6];
-            prog.eval_plane(&refs, w, h, &mut out)
+            prog.eval_plane(&refs, PlaneSize::new(w, h), &mut out)
                 .unwrap_or_else(|e| panic!("spatial eval failed for {s:?}: {e}"));
         }
     }
@@ -204,14 +204,14 @@ fuzz_target!(|input: Input| {
         Err(e) => check_error(e, &s),
     }
     let raised = CompileOptions::new()
-        .max_ops(1 << 16)
-        .max_source_bytes(1 << 20);
+        .with_max_ops(1 << 16)
+        .with_max_source_bytes(1 << 20);
     if let Ok(prog) = Program::compile_with(&s, &raised) {
         check_program(&prog, &s);
     }
 
     // f64 numexpr evaluator.
-    let pt = NumexprProgram::parse(&s, 3);
+    let pt = NumexprProgram::compile(&s, 3);
     let bands: Vec<f64> = BANDS.iter().map(|&v| f64::from(v)).collect();
     match &pt {
         Ok(pt) => {

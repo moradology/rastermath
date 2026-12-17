@@ -54,8 +54,12 @@ fn ndvi_named_is_identical_to_plain() {
     let mut a = vec![0.0; w * h];
     let mut b = vec![0.0; w * h];
     let mut c = vec![0.0; w * h];
-    named.eval_plane(&[&red, &nir], w, h, &mut a).unwrap();
-    plain.eval_plane(&[&red, &nir], w, h, &mut b).unwrap();
+    named
+        .eval_plane(&[&red, &nir], PlaneSize::new(w, h), &mut a)
+        .unwrap();
+    plain
+        .eval_plane(&[&red, &nir], PlaneSize::new(w, h), &mut b)
+        .unwrap();
     let mut sc = PlaneScratch::default();
     let size = named
         .eval_plane_from(
@@ -230,7 +234,9 @@ fn focal_mean_named_equals_plain() {
     let dem = plane(pw, ph, 7);
     let mut a = vec![0.0; 18 * 12];
     let mut b = vec![0.0; 18 * 12];
-    named.eval_plane(&[&dem], pw, ph, &mut a).unwrap();
+    named
+        .eval_plane(&[&dem], PlaneSize::new(pw, ph), &mut a)
+        .unwrap();
     let size = plain
         .eval_plane_from(
             PlaneSize::new(pw, ph),
@@ -275,7 +281,7 @@ fn eval_plane_from_sparse_bands() {
         "each program band asked exactly once, in slot order"
     );
     let mut expect = vec![0.0; 15];
-    prog.eval_plane_by_band_number(&[&[], &[], &[], &b4, &[], &[], &[], &b8], 5, 3, &mut expect)
+    prog.eval_plane(&[&b4, &b8], PlaneSize::new(5, 3), &mut expect)
         .unwrap();
     assert_eq!(bits(&out), bits(&expect));
 }

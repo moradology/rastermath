@@ -1,5 +1,7 @@
 //! Differential tests against the scalar bytecode interpreter.
-use rastermath::{BufferRole, EvalError, PlaneScratch, PointwiseProgram, Program, RowScratch};
+use rastermath::{
+    BufferRole, EvalError, PlaneScratch, PlaneSize, PointwiseProgram, Program, RowScratch,
+};
 
 fn same(actual: f32, expected: f32) {
     if expected.is_nan() {
@@ -105,7 +107,13 @@ fn validated_bytecode_rows_planes_and_mask_errors() {
     ));
     assert_eq!(out, [42.; 34]);
     let mut scratch = PlaneScratch::new();
-    p.eval_plane_with_scratch(&[&a, &b], 11, 3, &mut scratch, &mut out)
+    Program::from(p.clone())
+        .eval_plane_with_scratch(
+            &[&a, &b],
+            PlaneSize::new(11, 3),
+            &mut scratch,
+            &mut out[..33],
+        )
         .unwrap();
     assert_eq!(scratch.retained_bytes(), 0);
     assert_eq!(out[33], 42.);
@@ -294,13 +302,16 @@ fn deep_register_reuse_with_all_bands_and_no_plane_scratch() {
             .take(p.bands().len())
             .map(Vec::as_slice)
             .collect();
+        let program = Program::from(p.clone());
         for n in [
             0, 1, 7, 8, 9, 63, 64, 65, 127, 128, 129, 255, 256, 257, 263, 264, 511, 512, 519,
         ] {
             let mut scratch = PlaneScratch::new();
             let mut dst = vec![42.; n + 1];
             let mut masked = dst.clone();
-            p.eval_plane_with_scratch(&bands, n, 1, &mut scratch, &mut dst)
+            let planes: Vec<_> = bands.iter().map(|b| &b[..n]).collect();
+            program
+                .eval_plane_with_scratch(&planes, PlaneSize::new(n, 1), &mut scratch, &mut dst[..n])
                 .unwrap();
             assert_eq!(scratch.retained_bytes(), 0);
             p.eval_slices_masked(&bands, &mask, &mut masked[..n])
