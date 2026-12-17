@@ -1,5 +1,5 @@
 //! Replay with `cargo test --test sobel_oracle`. Exhaustive placements, no seed or fixtures.
-use rastermath::Program;
+use rastermath::{PlaneSize, Program};
 
 #[test]
 fn sobel_preserves_small_taps_across_cancelling_rows_and_columns() {
@@ -32,7 +32,9 @@ fn sobel_preserves_small_taps_across_cancelling_rows_and_columns() {
                         let src = p.map(|v| v as f32);
                         for (i, want) in [x, y, x.hypot(y)].into_iter().enumerate() {
                             let mut out = [0.0];
-                            programs[i].eval_plane(&[&src], 3, 3, &mut out).unwrap();
+                            programs[i]
+                                .eval_plane(&[&src], PlaneSize::new(3, 3), &mut out)
+                                .unwrap();
                             if out[0] != want as f32 {
                                 errors[i] += 1;
                                 first.get_or_insert((i, src, out[0], want));
@@ -69,7 +71,8 @@ fn magnitude_across_binary32_range() {
             patch[5] = e;
             patch[7] = s;
             let mut out = [0.0];
-            p.eval_plane(&[&patch], 3, 3, &mut out).unwrap();
+            p.eval_plane(&[&patch], PlaneSize::new(3, 3), &mut out)
+                .unwrap();
             let want = (f64::from(e).hypot(f64::from(s)) / 4.0) as f32;
             assert_eq!(out[0].to_bits(), want.to_bits(), "E={e}, S={s}");
         }

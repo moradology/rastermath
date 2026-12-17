@@ -20,7 +20,7 @@ fn limit_of(kind: &CompileErrorKind) -> Option<Limit> {
 fn eval_both(expr: &str, bands_f64: &[f64]) -> (f32, f64) {
     let vm = PointwiseProgram::compile(expr)
         .unwrap_or_else(|e| panic!("tile VM failed to compile `{expr}`: {e}"));
-    let pt = PointProgram::parse(expr, bands_f64.len())
+    let pt = PointProgram::compile(expr, bands_f64.len())
         .unwrap_or_else(|e| panic!("numexpr failed to parse `{expr}`: {e}"));
     let vm_bands: Vec<f32> = vm
         .bands()
@@ -241,7 +241,7 @@ fn tile_vm_and_numexpr_documented_divergences_and_shared_rejections() {
             "tile VM should reject `{bad}`"
         );
         assert!(
-            PointProgram::parse(bad, 2).is_err(),
+            PointProgram::compile(bad, 2).is_err(),
             "numexpr should reject `{bad}`"
         );
     }
@@ -315,7 +315,7 @@ fn expr_dialect_corpus_signed_zero_tiny_mod_case_and_shift_width() {
     assert_eq!(pt_bit32, 0.0);
 
     // 7. PointF64 result policy on infinite band input (non-NaN triggers nan_to_num).
-    let pt_inf = PointProgram::parse("b1 + 1", 1).unwrap();
+    let pt_inf = PointProgram::compile("b1 + 1", 1).unwrap();
     assert_eq!(first(&pt_inf, &[f64::INFINITY]), f64::MAX);
 }
 
@@ -346,10 +346,10 @@ fn million_term_flat_chain_errors_without_stack_overflow() {
             "{err}"
         );
         let unbounded = CompileOptions::new()
-            .max_ops(usize::MAX)
-            .max_source_bytes(usize::MAX);
+            .with_max_ops(usize::MAX)
+            .with_max_source_bytes(usize::MAX);
         assert!(Program::compile_with(&expr, &unbounded).is_err());
-        assert!(PointProgram::parse(&expr, 1).is_err());
+        assert!(PointProgram::compile(&expr, 1).is_err());
     });
 }
 

@@ -10,7 +10,7 @@ Run `cargo add rastermath` to install from [crates.io](https://crates.io/crates/
 
 ```toml
 [dependencies]
-rastermath = "0.2"
+rastermath = "0.3"
 ```
 
 ## Example
@@ -24,17 +24,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let red = [0.1f32, 0.2, f32::NAN, 0.4];
     let nir = [0.5f32, 0.6, 0.7, 0.8];
     let mut out = [0.0f32; 4];
-    ndvi.eval_plane(&[&red, &nir], 2, 2, &mut out)?;
+    ndvi.eval_plane(&[&red, &nir], PlaneSize::new(2, 2), &mut out)?;
     assert!((out[0] - 2.0 / 3.0).abs() < 1e-6);
     assert!(out[2].is_nan());
 
-    // (b) Spatial ops need a border of `halo()` pixels; the output is the interior.
+    // (b) A radius-one mean needs one extra pixel on each side of the 2×2 output.
+    // Supply the surrounding pixels in a 4×4 input. Only the interior is written.
     let smooth = Program::compile("focal_mean(b1, 1)")?;
     assert_eq!(smooth.halo(), 1);
+    let padded = smooth.padded_size(PlaneSize::new(2, 2))?;
     let dem = [1.0f32; 16]; // 4x4 padded input
     let mut interior = [0.0f32; 4]; // 2x2 output
     let size = smooth.eval_plane_from(
-        PlaneSize::new(4, 4),
+        padded,
         |b: Band| (b.number() == 1).then_some(&dem[..]),
         &mut PlaneScratch::default(),
         &mut interior,
@@ -45,8 +47,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // (c) Errors carry a span; `display_in` renders a caret diagnostic.
     let src = "(b2 - b1) / (b2 + foo)";
-    let err = Program::compile(src).unwrap_err();
-    println!("{}", err.display_in(src));
+    if let Err(err) = Program::compile(src) {
+        println!("{}", err.display_in(src));
+    }
     // error: unknown identifier 'foo'
     //  --> 1:19
     //   |
@@ -59,10 +62,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ## What it does
 
 - **Compiler (`Program`)**: parses TiTiler / `numexpr`-style band-math expressions (`(b2 - b1) / (b2 + b1)`, `where(...)`, `in(...)`, math functions, comparisons, bitwise ops) into a validated `Program`: either a `PointwiseProgram` or, when focal or gradient operators appear, a `SpatialProgram`. Limits are exact (`CompileOptions`) and failures are a `CompileError` with a `CompileErrorKind` and a byte span.
-- **Bytecode VM**: evaluates a `PointwiseProgram` per pixel (`eval`, `eval_f64`, `eval_by_band_number`), per row (`eval_row`, `eval_slices`, `eval_slices_masked`), or any `Program` over a padded plane (`eval_plane`, `eval_plane_by_band_number`, or `eval_plane_with_scratch` with a caller-owned `PlaneScratch`, which checks every size and returns `EvalError` rather than panicking). Compiled programs sort `bands()` ascending by band number, so contiguous `b1..=bN` expressions match `[b1, b2, ...]` directly. `NaN` is nodata and generally propagates through arithmetic. For `/` and `%`, near-zero divisors yield `NaN`. Floor division (`//`) follows NumPy, including signed infinities for nonzero numbers divided by zero. It requires the CPU VM and is flagged by `check_gpu`. The literal exponent `** 0.5` compiles to `sqrt`, preserving negative zero and yielding `NaN` for `-inf` (matching NumPy/numexpr). Other CPU powers follow `powf` special cases, including `NaN ** 0 == 1`, `1 ** NaN == 1`, and signed infinities for signed zero raised to a negative odd integer. `Program::nan_strict` tells you whether nodata can be pre-masked.
+- **Pixels and rows** use `PointwiseProgram`. A missing slot produces `NaN` in scalar and fixed-width row evaluation. The fallible slice methods report a slot count mismatch as `EvalError::BandCount`.
+- **Planes** use `Program::eval_plane` with one tightly packed input per entry in `bands()`. Pass exact input and output lengths, including for empty interiors. Use `eval_plane_with_scratch` to reuse your own buffers. For a full stack of band slices, pass `|b| stack.get(b.index0()).copied()` to `eval_plane_from`. An absent band returns `EvalError::MissingBand`.
+- **Arithmetic** — `NaN` is nodata and generally propagates through arithmetic. For `/` and `%`, near-zero divisors yield `NaN`. Floor division (`//`) follows NumPy, including signed infinities for nonzero numbers divided by zero. It requires the CPU VM and is flagged by `check_gpu`. The literal exponent `** 0.5` compiles to `sqrt`, preserving negative zero and yielding `NaN` for `-inf` (matching NumPy/numexpr). Other CPU powers follow `powf` special cases, including `NaN ** 0 == 1`, `1 ** NaN == 1`, and signed infinities for signed zero raised to a negative odd integer. `Program::nan_strict` tells you whether nodata can be pre-masked.
 - **Spatial ops (`SpatialOp`)**: windows (`focal_max`, `focal_min`, `focal_mean`, `focal_std`; `WindowStat` over a `Radius` of 1–32) and 3×3 Sobel gradients (`dx`, `dy`, `grad`), with `O(1)` per-pixel sliding windows. `Program::halo` says how much border padding to supply.
-- **numexpr evaluator (`NumexprProgram`)**: a strict `f64` evaluator for `;`-separated multi-output expressions, with numexpr's result typing (`numexpr::Kind`).
-- **GPU wire IR (`wire`)**: `Op::wire_opcode()` assigns stable `u32` opcodes for GPU-supported instructions (`wire::GPU_MAX_BANDS = 8`, `wire::GPU_MAX_OPS = 256`), `wire::OPCODES` lists them, and `wire::WGSL_SWITCH_CASES` emits the matching WGSL dispatch table. `PointwiseProgram::check_gpu` says whether a program fits.
+- **numexpr evaluator (`NumexprProgram::compile`)**: a strict `f64` evaluator for `;`-separated multi-output expressions, with numexpr's result typing (`numexpr::Kind`).
+- **GPU wire IR (`wire`)**: `wire::Backend` describes precision, arithmetic and instruction budgets. `Op::wire_opcode()` assigns stable `u32` opcodes for GPU-supported instructions (`wire::GPU_MAX_BANDS = 8`, `wire::GPU_MAX_OPS = 256`), `wire::OPCODES` lists them, and `wire::WGSL_SWITCH_CASES` emits the matching WGSL dispatch table. `PointwiseProgram::check_gpu` says whether a program fits.
 
 ## Wire-opcode stability
 

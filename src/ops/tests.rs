@@ -26,7 +26,7 @@ fn expr_pilot_declared_cases() {
             op.name
         );
         let expr = op.call(op.name);
-        let point = NumexprProgram::parse(&expr, op.arity);
+        let point = NumexprProgram::compile(&expr, op.arity);
         assert_eq!(point.is_ok(), op.supports_point, "point dialect: {expr}");
         if let Ok(point) = point {
             let output = point.outputs().next().unwrap();
@@ -44,7 +44,7 @@ fn expr_pilot_declared_cases() {
             let expr = op.call(spelling);
             if spelling != op.name {
                 assert!(
-                    NumexprProgram::parse(&expr, op.arity).is_err(),
+                    NumexprProgram::compile(&expr, op.arity).is_err(),
                     "tile-only alias: {expr}"
                 );
             }

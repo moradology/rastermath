@@ -744,7 +744,8 @@ fn focal_ops_match_brute_force_reference_and_constant_10k_std_is_zero() {
         ("focal_std(b1, 3)", "std"),
     ] {
         let prog = Program::compile(expr).unwrap();
-        prog.eval_plane(&[&b1], fw, fh, &mut got).unwrap();
+        prog.eval_plane(&[&b1], PlaneSize::new(fw, fh), &mut got)
+            .unwrap();
         for y in 0..out_h {
             for x in 0..out_w {
                 let g = got[y * out_w + x];
@@ -767,7 +768,7 @@ fn focal_ops_match_brute_force_reference_and_constant_10k_std_is_zero() {
     const_plane[12 * fw5 + 14] = f32::NAN; // even with a NaN hole
     let prog_std = Program::compile("focal_std(b1, 5)").unwrap();
     prog_std
-        .eval_plane(&[&const_plane], fw5, fh5, &mut got)
+        .eval_plane(&[&const_plane], PlaneSize::new(fw5, fh5), &mut got)
         .unwrap();
     for (i, &v) in got.iter().enumerate() {
         assert_eq!(v, 0.0, "constant 10_000.0 focal_std at {i} was {v}");
@@ -778,7 +779,7 @@ fn focal_ops_match_brute_force_reference_and_constant_10k_std_is_zero() {
     let prog_cloud = Program::compile("where(focal_max(in(b2, 3, 8, 9), 4), nan, b1)").unwrap();
     // `bands()` is sorted ascending: `[b1, b2]`.
     prog_cloud
-        .eval_plane(&[&b1_4, &b2_4], fw4, fh4, &mut got)
+        .eval_plane(&[&b1_4, &b2_4], PlaneSize::new(fw4, fh4), &mut got)
         .unwrap();
     for y in 0..out_h {
         for x in 0..out_w {
@@ -805,7 +806,9 @@ fn focal_ops_match_brute_force_reference_and_constant_10k_std_is_zero() {
         *v = if v.is_nan() { 0.0 } else { *v };
     }
     let prog_close = Program::compile("focal_min(focal_max(b1, 3), 3)").unwrap();
-    prog_close.eval_plane(&[&b1_6], fw6, fh6, &mut got).unwrap();
+    prog_close
+        .eval_plane(&[&b1_6], PlaneSize::new(fw6, fh6), &mut got)
+        .unwrap();
     // Compare against explicit two-pass brute force.
     let mid_w = out_w + 6;
     let mid_h = out_h + 6;
@@ -848,9 +851,13 @@ fn focal_ops_match_brute_force_reference_and_constant_10k_std_is_zero() {
     let mut g_dx = vec![0.0f32; out_w * out_h];
     let mut g_dy = vec![0.0f32; out_w * out_h];
     let mut g_gr = vec![0.0f32; out_w * out_h];
-    p_dx.eval_plane(&[&ramp], fw1, fh1, &mut g_dx).unwrap();
-    p_dy.eval_plane(&[&ramp], fw1, fh1, &mut g_dy).unwrap();
-    p_grad.eval_plane(&[&ramp], fw1, fh1, &mut g_gr).unwrap();
+    p_dx.eval_plane(&[&ramp], PlaneSize::new(fw1, fh1), &mut g_dx)
+        .unwrap();
+    p_dy.eval_plane(&[&ramp], PlaneSize::new(fw1, fh1), &mut g_dy)
+        .unwrap();
+    p_grad
+        .eval_plane(&[&ramp], PlaneSize::new(fw1, fh1), &mut g_gr)
+        .unwrap();
     for y in 0..out_h {
         for x in 0..out_w {
             let fx = x + 1;
@@ -970,7 +977,7 @@ fn stage_scratch_is_bounded_after_oversized_focal_eval() {
     let full_h = out_h + 2 * halo;
     let band = vec![1.0f32; full_w * full_h];
     let mut out = vec![0.0f32; out_w * out_h];
-    prog.eval_plane(&[band.as_slice()], full_w, full_h, &mut out)
+    prog.eval_plane(&[band.as_slice()], PlaneSize::new(full_w, full_h), &mut out)
         .unwrap();
     assert_eq!(out[out_w + 1], 1.0);
     let retained = STAGE_SCRATCH.with(|cell| cell.borrow().retained_bytes());
@@ -1012,7 +1019,7 @@ fn functional_bit_ops_propagate_returns_bool_for_unary_not() {
             "tile_vm mismatch for `{expr}` on {bands:?}"
         );
 
-        let pt = PointProgram::parse(expr, 2).unwrap();
+        let pt = PointProgram::compile(expr, 2).unwrap();
         let pt_val = pt
             .outputs()
             .next()
@@ -1069,7 +1076,7 @@ fn functional_bit_ops_propagate_returns_bool_for_unary_not() {
             "tile_vm mismatch for `{expr}` on {bands:?}"
         );
 
-        let pt = PointProgram::parse(expr, 2).unwrap();
+        let pt = PointProgram::compile(expr, 2).unwrap();
         let pt_val = pt
             .outputs()
             .next()
@@ -1725,7 +1732,7 @@ fn unread_stages_with_less_halo_do_not_disturb_the_scalar_tail() {
     let b2: Vec<f32> = (0..fw * fh).map(|i| ((i * 53) % 97) as f32).collect();
     let mut got = vec![0.0f32; out_w * out_h];
     Program::Spatial(prog)
-        .eval_plane(&[&b1, &b2], fw, fh, &mut got)
+        .eval_plane(&[&b1, &b2], PlaneSize::new(fw, fh), &mut got)
         .unwrap();
 
     let lhs = Program::compile("focal_max(b1, 1)").unwrap();
@@ -1733,9 +1740,14 @@ fn unread_stages_with_less_halo_do_not_disturb_the_scalar_tail() {
     let mut want_l = vec![0.0f32; out_w * out_h];
     let mut want_r = vec![0.0f32; out_w * out_h];
     let b1_crop = crop(&b1, fw, 5, 5, out_w + 2, out_h + 2);
-    lhs.eval_plane(&[&b1_crop], out_w + 2, out_h + 2, &mut want_l)
+    lhs.eval_plane(
+        &[&b1_crop],
+        PlaneSize::new(out_w + 2, out_h + 2),
+        &mut want_l,
+    )
+    .unwrap();
+    rhs.eval_plane(&[&b2], PlaneSize::new(fw, fh), &mut want_r)
         .unwrap();
-    rhs.eval_plane(&[&b2], fw, fh, &mut want_r).unwrap();
     for i in 0..out_w * out_h {
         assert_eq!(got[i], want_l[i] + want_r[i], "pixel {i}");
     }
@@ -1811,7 +1823,7 @@ fn nan_strict_requires_every_declared_band_loaded() {
 
 #[test]
 fn compile_options_are_exact() {
-    let ops = |n| CompileOptions::new().max_ops(n);
+    let ops = |n| CompileOptions::new().with_max_ops(n);
     let limit = |src: &str, opts: &CompileOptions| match Program::compile_with(src, opts)
         .unwrap_err()
         .kind()
@@ -1819,9 +1831,9 @@ fn compile_options_are_exact() {
         CompileErrorKind::LimitExceeded { what, got, max } => (*what, *got, *max),
         other => panic!("{src}: {other:?}"),
     };
-    assert_eq!(ops(3).max_ops_limit(), 3);
+    assert_eq!(ops(3).max_ops(), 3);
     assert_eq!(
-        CompileOptions::default().max_source_bytes_limit(),
+        CompileOptions::default().max_source_bytes(),
         CompileOptions::DEFAULT_MAX_SOURCE_BYTES
     );
     assert_eq!(limit("b1", &ops(0)), (Limit::Ops, 1, 0));
@@ -1833,7 +1845,7 @@ fn compile_options_are_exact() {
     assert_eq!(limit(&long, &ops(256)), (Limit::Ops, 399, 256));
     assert!(Program::compile_with(&long, &ops(399)).is_ok());
     // The source limit is independent of the op limit.
-    let src_limit = CompileOptions::new().max_source_bytes(4);
+    let src_limit = CompileOptions::new().with_max_source_bytes(4);
     assert_eq!(limit("b1 + b2", &src_limit), (Limit::SourceBytes, 7, 4));
     assert!(Program::compile_with("b1+1", &src_limit).is_ok());
     let wide = format!("b1{}", " ".repeat(CompileOptions::DEFAULT_MAX_SOURCE_BYTES));
@@ -1935,14 +1947,14 @@ fn eval_plane_checks_sizes_before_touching_data() {
     let plane = [1.0f32; 4];
     let mut out = [0.0f32; 4];
     assert_eq!(
-        pw.eval_plane(&[&plane], 2, 2, &mut out),
+        pw.eval_plane(&[&plane], PlaneSize::new(2, 2), &mut out),
         Err(EvalError::BandCount {
             expected: 2,
             got: 1
         })
     );
     assert_eq!(
-        pw.eval_plane(&[&plane, &plane[..3]], 2, 2, &mut out),
+        pw.eval_plane(&[&plane, &plane[..3]], PlaneSize::new(2, 2), &mut out),
         Err(EvalError::BufferLen {
             role: BufferRole::Input {
                 slot: 1,
@@ -1952,12 +1964,40 @@ fn eval_plane_checks_sizes_before_touching_data() {
             got: 3
         })
     );
+    let size = PlaneSize::new(2, 2);
+    assert_eq!(
+        pw.eval_plane(&[&plane, &[1.; 5]], size, &mut out),
+        Err(EvalError::BufferLen {
+            role: BufferRole::Input {
+                slot: 1,
+                band: Band::new(2)
+            },
+            needed: 4,
+            got: 5
+        })
+    );
+    assert_eq!(out, [0.; 4]);
+    let mut oversized = [42.; 5];
+    assert_eq!(
+        pw.eval_plane_with_scratch(
+            &[&plane, &plane],
+            size,
+            &mut PlaneScratch::new(),
+            &mut oversized
+        ),
+        Err(EvalError::BufferLen {
+            role: BufferRole::Output,
+            needed: 4,
+            got: 5
+        })
+    );
+    assert_eq!(oversized, [42.; 5]);
     let err_in = pw
-        .eval_plane(&[&plane, &plane[..3]], 2, 2, &mut out)
+        .eval_plane(&[&plane, &plane[..3]], PlaneSize::new(2, 2), &mut out)
         .unwrap_err();
     assert!(err_in.to_string().contains("slot 1 (b2)"), "{err_in}");
     assert_eq!(
-        pw.eval_plane(&[&plane, &plane], 2, 2, &mut out[..3]),
+        pw.eval_plane(&[&plane, &plane], PlaneSize::new(2, 2), &mut out[..3]),
         Err(EvalError::BufferLen {
             role: BufferRole::Output,
             needed: 4,
@@ -1965,15 +2005,16 @@ fn eval_plane_checks_sizes_before_touching_data() {
         })
     );
     let err_out = pw
-        .eval_plane(&[&plane, &plane], 2, 2, &mut out[..3])
+        .eval_plane(&[&plane, &plane], PlaneSize::new(2, 2), &mut out[..3])
         .unwrap_err();
     assert!(err_out.to_string().contains("output buffer"), "{err_out}");
-    pw.eval_plane(&[&plane, &plane], 2, 2, &mut out).unwrap();
+    pw.eval_plane(&[&plane, &plane], PlaneSize::new(2, 2), &mut out)
+        .unwrap();
     assert_eq!(out, [2.0; 4]);
 
     let sp = Program::compile("focal_mean(b1, 2)").unwrap();
     assert_eq!(
-        sp.eval_plane(&[&plane], 3, 5, &mut out),
+        sp.eval_plane(&[&plane], PlaneSize::new(3, 5), &mut out),
         Err(EvalError::PlaneTooSmall {
             width: 3,
             height: 5,
@@ -1981,28 +2022,27 @@ fn eval_plane_checks_sizes_before_touching_data() {
         })
     );
     // Exactly twice the halo: an empty output, nothing to do.
-    sp.eval_plane(&[&[]], 4, 4, &mut []).unwrap();
+    sp.eval_plane(&[&[0.; 16]], PlaneSize::new(4, 4), &mut [])
+        .unwrap();
     assert_eq!(
-        sp.eval_plane(&[&[]], usize::MAX, 5, &mut out),
+        sp.eval_plane(&[&[]], PlaneSize::new(usize::MAX, 5), &mut out),
         Err(EvalError::DimensionOverflow)
     );
 }
 
 #[test]
-#[should_panic(expected = "one value per band slot")]
-fn eval_asserts_one_value_per_slot() {
-    PointwiseProgram::compile("b1 + b2").unwrap().eval(&[1.0]);
-}
-
-#[test]
-#[should_panic(expected = "one row per band slot")]
-fn eval_row_asserts_one_row_per_slot() {
-    let mut out = [0.0f32; 4];
-    PointwiseProgram::compile("b1 + b2").unwrap().eval_row(
-        &[[1.0; 4]],
-        &mut RowScratch::new(),
-        &mut out,
-    );
+fn missing_slots_return_nan() {
+    let p = PointwiseProgram::compile("isnan(b3)").unwrap();
+    assert!(p.eval(&[]).is_nan());
+    assert!(p.eval_f64(&[]).is_nan());
+    assert!(p.eval_by_band_number(&[1.]).is_nan());
+    assert!(p.eval(&[1., 2.]).is_nan());
+    let mut out = [0.; 4];
+    p.eval_row(&[], &mut RowScratch::new(), &mut out);
+    assert!(out.iter().all(|x| x.is_nan()));
+    out.fill(0.);
+    p.eval_row_slices(&[], &mut RowScratch::new(), &mut out);
+    assert!(out.iter().all(|x| x.is_nan()));
 }
 
 #[test]
@@ -2031,7 +2071,7 @@ fn check_gpu_reports_why() {
         Err(GpuUnsupported::TooManyBands { got: 9, max: 8 })
     );
     let long = ["b1"; 200].join("+");
-    let opts = CompileOptions::new().max_ops(1024);
+    let opts = CompileOptions::new().with_max_ops(1024);
     let prog = Program::compile_with(&long, &opts)
         .unwrap()
         .into_pointwise()
@@ -2262,9 +2302,15 @@ fn plane_scratch_matches_tls_and_reports_retained_memory() {
 
     let mut tls_out = vec![0.0f32; out_w * out_h];
     let mut sc_out = vec![0.0f32; out_w * out_h];
-    sp.eval_plane(&[&b1, &b2], fw, fh, &mut tls_out).unwrap();
-    sp.eval_plane_with_scratch(&[&b1, &b2], fw, fh, &mut scratch, &mut sc_out)
+    sp.eval_plane(&[&b1, &b2], PlaneSize::new(fw, fh), &mut tls_out)
         .unwrap();
+    sp.eval_plane_with_scratch(
+        &[&b1, &b2],
+        PlaneSize::new(fw, fh),
+        &mut scratch,
+        &mut sc_out,
+    )
+    .unwrap();
     assert_eq!(sc_out, tls_out);
     assert!(scratch.retained_bytes() > 0);
 
@@ -2272,9 +2318,15 @@ fn plane_scratch_matches_tls_and_reports_retained_memory() {
     let pw = Program::compile("b1 * 2 + b2").unwrap();
     let mut pw_tls = vec![0.0f32; fw * fh];
     let mut pw_sc = vec![0.0f32; fw * fh];
-    pw.eval_plane(&[&b1, &b2], fw, fh, &mut pw_tls).unwrap();
-    pw.eval_plane_with_scratch(&[&b1, &b2], fw, fh, &mut scratch, &mut pw_sc)
+    pw.eval_plane(&[&b1, &b2], PlaneSize::new(fw, fh), &mut pw_tls)
         .unwrap();
+    pw.eval_plane_with_scratch(
+        &[&b1, &b2],
+        PlaneSize::new(fw, fh),
+        &mut scratch,
+        &mut pw_sc,
+    )
+    .unwrap();
     assert_eq!(pw_sc, pw_tls);
 
     // Standalone SpatialOp with explicit scratch (padded dims match Program::eval_plane)
@@ -2296,9 +2348,10 @@ fn plane_scratch_matches_tls_and_reports_retained_memory() {
 #[test]
 fn ergonomic_constructors_accessors_traits_and_by_band_number_planes() {
     // PointwiseProgram::compile_with
-    let opts = CompileOptions::new().max_ops(2);
+    let opts = CompileOptions::new().with_max_ops(2);
     assert!(PointwiseProgram::compile_with("b1 + b2", &opts).is_err());
-    let pw = PointwiseProgram::compile_with("b3 - b1", &CompileOptions::new().max_ops(3)).unwrap();
+    let pw =
+        PointwiseProgram::compile_with("b3 - b1", &CompileOptions::new().with_max_ops(3)).unwrap();
     assert_eq!(band_numbers(pw.bands()), [1, 3]);
 
     // Program accessors and From impls
@@ -2349,14 +2402,19 @@ fn ergonomic_constructors_accessors_traits_and_by_band_number_planes() {
     assert_eq!(f32::from(p2), 8.0);
     assert!(Pow2::try_from(3.0).is_err());
 
-    // eval_plane_by_band_number (both pointwise & spatial, TLS & explicit scratch) + eval_slices_by_band_number
     let b1 = [1.0f32; 16];
     let b2 = [99.0f32; 16];
     let b3 = [5.0f32; 16];
     let b4 = [42.0f32; 16];
     let mut out_pw = [0.0f32; 16];
-    prog.eval_plane_by_band_number(&[&b1, &b2, &b3, &b4], 4, 4, &mut out_pw)
-        .unwrap();
+    let stack: [&[f32]; 4] = [&b1, &b2, &b3, &b4];
+    prog.eval_plane_from(
+        PlaneSize::new(4, 4),
+        |b| stack.get(b.index0()).copied(),
+        &mut PlaneScratch::new(),
+        &mut out_pw,
+    )
+    .unwrap();
     assert_eq!(out_pw, [4.0; 16]);
     let mut out_slices = [0.0f32; 16];
     pw.eval_slices_by_band_number(
@@ -2369,20 +2427,28 @@ fn ergonomic_constructors_accessors_traits_and_by_band_number_planes() {
 
     let mut out_sp = [0.0f32; 4];
     let mut scratch = PlaneScratch::new();
-    sp.eval_plane_by_band_number(&[&b1, &b2, &b3], 4, 4, &mut out_sp)
+    sp.eval_plane(&[&b1, &b3], PlaneSize::new(4, 4), &mut out_sp)
         .unwrap();
     assert_eq!(out_sp, [4.0; 4]);
     let mut out_sp_sc = [0.0f32; 4];
-    sp.eval_plane_by_band_number_with_scratch(&[&b1, &b2, &b3], 4, 4, &mut scratch, &mut out_sp_sc)
-        .unwrap();
+    sp.eval_plane_with_scratch(
+        &[&b1, &b3],
+        PlaneSize::new(4, 4),
+        &mut scratch,
+        &mut out_sp_sc,
+    )
+    .unwrap();
     assert_eq!(out_sp_sc, [4.0; 4]);
 
-    // Too few 1-based bands returns BandCount naming the highest referenced band
     assert_eq!(
-        prog.eval_plane_by_band_number(&[&b1, &b2], 4, 4, &mut out_pw),
+        pw.eval_slices_by_band_number(&stack[..2], &mut RowScratch::new(), &mut out_pw),
+        Err(EvalError::MissingBand(Band::new(3).unwrap()))
+    );
+    assert_eq!(
+        prog.eval_plane(&[&b1], PlaneSize::new(4, 4), &mut out_pw),
         Err(EvalError::BandCount {
-            expected: 3,
-            got: 2
+            expected: 2,
+            got: 1
         })
     );
 

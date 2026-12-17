@@ -1,6 +1,6 @@
 //! NumPy 2.5.5 reference values for the tile dialect.
 
-use rastermath::{PointwiseProgram, RowScratch};
+use rastermath::{PlaneSize, PointwiseProgram, Program, RowScratch};
 
 fn check(got: f64, want: f64, expr: &str, a: f32, b: f32) {
     assert!(
@@ -21,7 +21,9 @@ fn check_tiles(expr: &str, cases: &[[f32; 3]]) {
     prog.eval_row(&[a, b], &mut RowScratch::new(), &mut row);
     prog.eval_slices(&[&a, &b], &mut RowScratch::new(), &mut slices)
         .unwrap();
-    prog.eval_plane(&[&a, &b], N, 1, &mut plane).unwrap();
+    Program::from(prog.clone())
+        .eval_plane(&[&a, &b], PlaneSize::new(N, 1), &mut plane)
+        .unwrap();
     for i in 0..N {
         let [x, y, want] = cases[i % cases.len()];
         for got in [prog.eval(&[x, y]), row[i], slices[i], plane[i]] {
@@ -51,7 +53,7 @@ fn floor_division_near_zero() {
     );
 
     let tile = PointwiseProgram::compile("b1 // b2").unwrap();
-    let numexpr = rastermath::NumexprProgram::parse("b1 // b2", 2).unwrap();
+    let numexpr = rastermath::NumexprProgram::compile("b1 // b2", 2).unwrap();
     for (bands, want) in [
         ([-f64::MIN_POSITIVE, 2.], -1.),
         ([-f64::from_bits(1), 2.], -1.),
@@ -158,9 +160,13 @@ fn floor_div_is_distinct_from_floor_of_division() {
     assert_eq!(prog.check_gpu(), Err(GpuUnsupported::Op(Op::FloorDiv)));
     assert!(PointwiseProgram::from_ops(vec![Op::PushConst(1.), Op::FloorDiv], vec![]).is_err());
     let mut out = [0.; 65];
-    prog.eval_plane(&[&[1.; 65]], 65, 1, &mut out).unwrap();
+    Program::from(prog)
+        .eval_plane(&[&[1.; 65]], PlaneSize::new(65, 1), &mut out)
+        .unwrap();
     assert_eq!(out, [9.; 65]);
     let rounded = PointwiseProgram::compile("floor(b1 / 0.1)").unwrap();
-    rounded.eval_plane(&[&[1.; 65]], 65, 1, &mut out).unwrap();
+    Program::from(rounded)
+        .eval_plane(&[&[1.; 65]], PlaneSize::new(65, 1), &mut out)
+        .unwrap();
     assert_eq!(out, [10.; 65]);
 }

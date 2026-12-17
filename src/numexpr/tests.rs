@@ -6,7 +6,7 @@ fn run(
     expr: &str,
     values: &[Option<f64>],
 ) -> Result<(Vec<Option<f64>>, Vec<String>), CompileError> {
-    let program = NumexprProgram::parse(expr, values.len())?;
+    let program = NumexprProgram::compile(expr, values.len())?;
     let bands: Vec<f64> = values.iter().map(|v| v.unwrap_or(f64::NAN)).collect();
     let out = program
         .outputs()
@@ -17,7 +17,7 @@ fn run(
 }
 
 fn parse(expr: &str, bands: usize) -> NumexprProgram {
-    NumexprProgram::parse(expr, bands).unwrap()
+    NumexprProgram::compile(expr, bands).unwrap()
 }
 
 #[test]
@@ -170,12 +170,16 @@ fn numexpr_beyond_arithmetic() {
     // Negative / fractional shift count produces NaN -> 0.0 via nan_to_num when all bands are present.
     assert_eq!(one("b1<<(-1)"), 0.0);
     assert_eq!(one("b1<<1.5"), 0.0);
-    assert!(NumexprProgram::parse("b1<<2", 2).unwrap().kind() == Kind::Whole);
+    assert!(NumexprProgram::compile("b1<<2", 2).unwrap().kind() == Kind::Whole);
     assert_eq!(
-        NumexprProgram::parse("(b1>0)<<1", 2).unwrap().kind(),
+        NumexprProgram::compile("(b1>0)<<1", 2).unwrap().kind(),
         Kind::Whole
     );
-    assert!(!NumexprProgram::parse("b1<<2", 2).unwrap().arithmetic_only());
+    assert!(
+        !NumexprProgram::compile("b1<<2", 2)
+            .unwrap()
+            .arithmetic_only()
+    );
     // Functional bitwise aliases, bit(x, k), and in(x, v1..v16) QA helpers.
     let qa = [Some(21824.0), Some(21832.0), Some(9.0)];
     let one_qa = |e: &str| run(e, &qa).unwrap().0[0];
@@ -196,19 +200,21 @@ fn numexpr_beyond_arithmetic() {
         Some(0.0)
     );
     assert_eq!(
-        NumexprProgram::parse("bit(b1, 3)", 2).unwrap().kind(),
+        NumexprProgram::compile("bit(b1, 3)", 2).unwrap().kind(),
         Kind::Bool
     );
     assert_eq!(
-        NumexprProgram::parse("in(b1, 3, 8, 9)", 2).unwrap().kind(),
+        NumexprProgram::compile("in(b1, 3, 8, 9)", 2)
+            .unwrap()
+            .kind(),
         Kind::Bool
     );
     assert_eq!(
-        NumexprProgram::parse("bitand(b1, 24)", 2).unwrap().kind(),
+        NumexprProgram::compile("bitand(b1, 24)", 2).unwrap().kind(),
         Kind::Whole
     );
     assert_eq!(
-        NumexprProgram::parse("bitnot(b1)", 2).unwrap().kind(),
+        NumexprProgram::compile("bitnot(b1)", 2).unwrap().kind(),
         Kind::Whole
     );
     // A band with no value is no value through all of it.
@@ -220,7 +226,7 @@ fn numexpr_beyond_arithmetic() {
     );
     // Who reads what: plain arithmetic, or more.
     assert!(
-        NumexprProgram::parse("(b2-b1)/(b2+b1)*sqrt(b1)", 2)
+        NumexprProgram::compile("(b2-b1)/(b2+b1)*sqrt(b1)", 2)
             .unwrap()
             .arithmetic_only()
     );
@@ -234,7 +240,7 @@ fn numexpr_beyond_arithmetic() {
         "minimum(b1,b2)",
     ] {
         assert!(
-            !NumexprProgram::parse(e, 2).unwrap().arithmetic_only(),
+            !NumexprProgram::compile(e, 2).unwrap().arithmetic_only(),
             "{e}"
         );
     }
@@ -314,7 +320,7 @@ fn empty_bands_and_bad_input() {
         [Some(0.0), Some(f64::MAX), None]
     );
     // Absent band in a shorter slice behaves identically to NaN in unselected vs selected branch.
-    let prog = NumexprProgram::parse("where(b1>0, 1/0, b2)", 2).unwrap();
+    let prog = NumexprProgram::compile("where(b1>0, 1/0, b2)", 2).unwrap();
     assert_eq!(prog.output(0).unwrap().eval(&[1.0]), f64::MAX);
     assert!(prog.output(0).unwrap().eval(&[0.0]).is_nan());
     let err = run("nir-red", &[Some(1.0)]).unwrap_err();
@@ -421,7 +427,7 @@ fn logical_not_over_predicates_and_boolean_where() {
         "~where(b1>0,isfinite(b1),isnan(b2))",
     ] {
         assert_eq!(
-            NumexprProgram::parse(e, 2).unwrap().kind(),
+            NumexprProgram::compile(e, 2).unwrap().kind(),
             Kind::Bool,
             "{e}"
         );
@@ -450,7 +456,7 @@ fn case_insensitive_functions_preserve_sources() {
         [Some(1.0), Some(1.0)]
     );
     assert_eq!(
-        NumexprProgram::parse("~ISNAN(B1)", 2).unwrap().kind(),
+        NumexprProgram::compile("~ISNAN(B1)", 2).unwrap().kind(),
         Kind::Bool
     );
 
@@ -470,7 +476,7 @@ fn case_insensitive_functions_preserve_sources() {
 
 #[test]
 fn indexing_and_batch_eval_helpers() {
-    let prog = NumexprProgram::parse("b1 + b2; b1 * b2; b1 > b2", 2).unwrap();
+    let prog = NumexprProgram::compile("b1 + b2; b1 * b2; b1 > b2", 2).unwrap();
     assert_eq!(prog.len(), 3);
     assert!(!prog.is_empty());
     assert_eq!(prog.output(0).unwrap().source(), "b1 + b2");
@@ -486,7 +492,7 @@ fn indexing_and_batch_eval_helpers() {
 
 #[test]
 fn chained_64bit_shifts_and_bitwise_intermediates_preserve_bits_above_2_53() {
-    let eval1 = |expr: &str, b1: f64| NumexprProgram::parse(expr, 1).unwrap().eval_all(&[b1])[0];
+    let eval1 = |expr: &str, b1: f64| NumexprProgram::compile(expr, 1).unwrap().eval_all(&[b1])[0];
     // Regression cases from #36.
     assert_eq!(eval1("(b1 << 54) >> 54", 1.0), 1.0);
     assert_eq!(eval1("(b1 << 63) >> 63", 1.0), -1.0);
@@ -501,10 +507,10 @@ fn chained_64bit_shifts_and_bitwise_intermediates_preserve_bits_above_2_53() {
     assert_eq!(eval1("bit((b1 << 54) | 8, 2)", 1.0), 0.0);
     assert_eq!(eval1("where(b1 > 0, b1 << 54, 0) >> 54", 1.0), 1.0);
     // Missing/NaN bands still propagate as NaN (not 0.0), and unselected where branches do not.
-    let prog_nodata = NumexprProgram::parse("(b1 << 54) >> b2", 2).unwrap();
+    let prog_nodata = NumexprProgram::compile("(b1 << 54) >> b2", 2).unwrap();
     assert!(prog_nodata.eval_all(&[f64::NAN, 54.0])[0].is_nan());
     assert!(prog_nodata.eval_all(&[1.0, f64::NAN])[0].is_nan());
-    let prog_where = NumexprProgram::parse("where(b1 > 0, b1 << 54, b2) >> 54", 2).unwrap();
+    let prog_where = NumexprProgram::compile("where(b1 > 0, b1 << 54, b2) >> 54", 2).unwrap();
     assert_eq!(prog_where.eval_all(&[1.0, f64::NAN]), vec![1.0]);
 }
 

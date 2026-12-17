@@ -13,6 +13,7 @@
 //! table can refuse a newer program instead of misreading it. CPU-only ops (`FloorDiv`, `IsFinite`,
 //! `IsNan`, `IsInf`, `Median`, `Std`, `Var`, `LoadStage`) have no wire opcode.
 
+pub use crate::vm::{Arithmetic, Backend, OpBudget, Precision};
 use std::fmt;
 use std::num::NonZeroU8;
 

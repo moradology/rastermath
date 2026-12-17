@@ -91,7 +91,7 @@ fn numexpr_oracle_fixture_matches() {
         let nodata = it.next().unwrap() == "nodata";
         let bands: Vec<f64> = bands.split(',').map(f).collect();
         if cache.as_ref().is_none_or(|c| c.0 != expr || c.1 != n) {
-            cache = Some((expr, n, NumexprProgram::parse(expr, n).unwrap()));
+            cache = Some((expr, n, NumexprProgram::compile(expr, n).unwrap()));
         }
         let prog = &cache.as_ref().unwrap().2;
         let got = prog.outputs().next().unwrap().eval(&bands);
@@ -178,7 +178,7 @@ fn where_unselected_branch_nodata_oracle() {
     ];
 
     for &(expr, n_bands, rows) in cases {
-        let prog = NumexprProgram::parse(expr, n_bands).unwrap();
+        let prog = NumexprProgram::compile(expr, n_bands).unwrap();
         let out = prog.outputs().next().unwrap();
         for &[b1, b2, want] in rows {
             let got = out.eval(&[b1, b2]);
@@ -203,12 +203,12 @@ fn integer_and_float_floor_division() {
     // its dtype independently of the bands in the condition.
     for (numerator, want) in [("7", 3.), ("-7", -4.), ("1099511627776", 549755813888.)] {
         let expr = format!("where(b1>0,{numerator},0) // where(b2>0,2,0)");
-        let prog = NumexprProgram::parse(&expr, 2).unwrap();
+        let prog = NumexprProgram::compile(&expr, 2).unwrap();
         assert_eq!(prog.eval_all(&[1., -1.]), [0.]);
         assert_eq!(prog.eval_all(&[1., 1.]), [want]);
         assert!(prog.eval_all(&[f64::NAN, -1.])[0].is_nan());
     }
-    let p = NumexprProgram::parse(
+    let p = NumexprProgram::compile(
         "where(b1>0,7.,0)//where(b2>0,2,0); b1//b2; (b1+1)//0; -7//(b2+0.); \
          (where(b1>0,7,0)//0)+1; (where(b1>0,7,0)%0)+1",
         2,
@@ -224,12 +224,12 @@ fn integer_and_float_floor_division() {
 fn point_math_promotion_and_extremes() {
     use rastermath::numexpr::Kind::{Double, Whole};
     let p =
-        NumexprProgram::parse("sign(b1);sign(b1*1.);trunc(b1);log2(b1);hypot(b1,b2)", 2).unwrap();
+        NumexprProgram::compile("sign(b1);sign(b1*1.);trunc(b1);log2(b1);hypot(b1,b2)", 2).unwrap();
     assert_eq!(
         p.outputs().map(|o| o.kind()).collect::<Vec<_>>(),
         [Whole, Double, Double, Double, Double]
     );
-    let kinds = NumexprProgram::parse("sign(b1>0);trunc(3);trunc(where(b1>0,3,4))", 1).unwrap();
+    let kinds = NumexprProgram::compile("sign(b1>0);trunc(3);trunc(where(b1>0,3,4))", 1).unwrap();
     assert_eq!(
         kinds.outputs().map(|o| o.kind()).collect::<Vec<_>>(),
         [Double, Whole, Double]
@@ -256,7 +256,7 @@ fn point_math_promotion_and_extremes() {
             "hypot({x:e},{y:e}): {got:e} != {want:e}"
         );
     }
-    let p = NumexprProgram::parse(
+    let p = NumexprProgram::compile(
         "isnan(sign(sqrt(b1))); isinf(hypot(b1,b2)); isinf(log2(b2))",
         2,
     )
@@ -280,7 +280,7 @@ fn constant_shifts_fold_before_float_band_arithmetic() {
         ("((1 << 62) | 1) & 1", 1.),
     ] {
         assert_eq!(
-            NumexprProgram::parse(expr, 1).unwrap().eval_all(&[0.]),
+            NumexprProgram::compile(expr, 1).unwrap().eval_all(&[0.]),
             [want],
             "{expr}"
         );

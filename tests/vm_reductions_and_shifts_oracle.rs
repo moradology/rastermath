@@ -16,7 +16,7 @@
 //! cargo test --test vm_reductions_and_shifts_oracle
 //! ```
 
-use rastermath::PointwiseProgram;
+use rastermath::{PlaneSize, PointwiseProgram, Program};
 
 const SEED: u64 = 2026_1213_0012;
 
@@ -109,13 +109,17 @@ fn var_and_std_single_and_multi_arg_match_ieee_and_numpy() {
     let mut row_std1 = vec![0.0f32; row_in.len()];
     let mut row_var2 = vec![0.0f32; row_in.len()];
     let mut row_std2 = vec![0.0f32; row_in.len()];
-    var1.eval_plane(&[&row_in], row_in.len(), 1, &mut row_var1)
+    Program::from(var1.clone())
+        .eval_plane(&[&row_in], PlaneSize::new(row_in.len(), 1), &mut row_var1)
         .unwrap();
-    std1.eval_plane(&[&row_in], row_in.len(), 1, &mut row_std1)
+    Program::from(std1.clone())
+        .eval_plane(&[&row_in], PlaneSize::new(row_in.len(), 1), &mut row_std1)
         .unwrap();
-    var2.eval_plane(&[&row_in], row_in.len(), 1, &mut row_var2)
+    Program::from(var2.clone())
+        .eval_plane(&[&row_in], PlaneSize::new(row_in.len(), 1), &mut row_var2)
         .unwrap();
-    std2.eval_plane(&[&row_in], row_in.len(), 1, &mut row_std2)
+    Program::from(std2.clone())
+        .eval_plane(&[&row_in], PlaneSize::new(row_in.len(), 1), &mut row_std2)
         .unwrap();
 
     for (i, &x) in inputs.iter().enumerate() {
@@ -246,11 +250,19 @@ fn shr_and_shl_match_trunc_toward_zero_across_shift_boundaries() {
     }
     let mut row_out_op = vec![0.0f32; row_a.len()];
     let mut row_out_fn = vec![0.0f32; row_a.len()];
-    shr_op
-        .eval_plane(&[&row_a, &row_b], row_a.len(), 1, &mut row_out_op)
+    Program::from(shr_op.clone())
+        .eval_plane(
+            &[&row_a, &row_b],
+            PlaneSize::new(row_a.len(), 1),
+            &mut row_out_op,
+        )
         .unwrap();
-    shr_fn
-        .eval_plane(&[&row_a, &row_b], row_a.len(), 1, &mut row_out_fn)
+    Program::from(shr_fn)
+        .eval_plane(
+            &[&row_a, &row_b],
+            PlaneSize::new(row_a.len(), 1),
+            &mut row_out_fn,
+        )
         .unwrap();
 
     for (idx, (&a, &b)) in row_a.iter().zip(&row_b).enumerate() {
@@ -319,7 +331,7 @@ fn shr_and_shl_match_trunc_toward_zero_across_shift_boundaries() {
 /// must not truncate intermediates > 2^53 to `0.0`.
 #[test]
 fn numexpr_chained_64bit_shift_preserves_bits_above_2_53_36() {
-    let prog = rastermath::numexpr::NumexprProgram::parse("(b1 << 54) >> 54", 1).unwrap();
+    let prog = rastermath::numexpr::NumexprProgram::compile("(b1 << 54) >> 54", 1).unwrap();
     let got = prog.eval_all(&[1.0_f64]);
     assert_eq!(
         got,

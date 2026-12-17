@@ -294,7 +294,7 @@ impl fmt::Display for BufferRole {
 pub enum EvalError {
     /// The number of band planes differs from the program's band count.
     BandCount {
-        /// The program's band count (or highest 1-based band number required).
+        /// Exact number of slots in the program’s `bands()`, even for sparse bands.
         expected: usize,
         /// The number of planes supplied.
         got: usize,
@@ -308,17 +308,16 @@ pub enum EvalError {
         /// Halo required on every side.
         halo: usize,
     },
-    /// An input or output buffer is shorter than its dimensions require.
+    /// An input or output buffer has the wrong length for its dimensions.
     BufferLen {
-        /// Which buffer was too short.
+        /// Which buffer failed validation.
         role: BufferRole,
         /// Samples required.
         needed: usize,
         /// Samples supplied.
         got: usize,
     },
-    /// A band the program reads got no plane from the resolver given to
-    /// [`Program::eval_plane_from`](crate::Program::eval_plane_from).
+    /// A numbered lookup or resolver could not supply this referenced band.
     MissingBand(Band),
     /// A dimension product overflows `usize`.
     DimensionOverflow,
