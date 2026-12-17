@@ -6,10 +6,78 @@ fn check_compiled_bounds(ops: &[Op], bands: usize, expected_peak: u8) {
         panic!("valid program rejected");
     };
     assert!(peak == expected_peak);
+    check_plan(ops, bands, 0, peak);
+}
+
+fn check_plan(ops: &[Op], bands: usize, stages: usize, peak: u8) {
+    let check_plane = |plane| match plane {
+        Plane::Band(b) => assert!(usize::from(b) < bands),
+        Plane::Stage(s) => assert!(usize::from(s) < stages),
+    };
     let plan = Plan::compile(ops);
     assert!((1..=usize::from(peak)).contains(&plan.depth));
     for step in &plan.steps {
-        assert!(usize::from(step.dst) < plan.depth);
+        let dst = usize::from(step.dst);
+        assert!(dst < plan.depth);
+        match step.instruction {
+            Instruction::Load(Source::Input(p)) => check_plane(p),
+            Instruction::Load(Source::Literal(_)) | Instruction::IntegerPower(_) => {}
+            Instruction::Load(_) => panic!("unresolved source"),
+            Instruction::Map(map) => {
+                for p in map.planes {
+                    check_plane(p);
+                }
+            }
+            Instruction::Apply(op) => {
+                let (reads, _) = op_stack_effect(op);
+                assert!(reads > 0 && dst + reads <= plan.depth);
+            }
+        }
+    }
+}
+
+// Two bands and one stage. Slots 0..4 include valid and invalid indices for both.
+fn symbolic_op() -> Op {
+    let slot = kani::any::<u8>() & 3;
+    match kani::any::<u8>() & 3 {
+        0 => Op::LoadBand(slot),
+        1 => Op::LoadStage(slot),
+        2 => Op::Neg,
+        _ => Op::Add,
+    }
+}
+
+// For three ops from this alphabet, the only complete expressions are a twice-negated
+// input (peak 1) and the sum of two inputs (peak 2). Check rejection as well.
+#[kani::proof]
+#[kani::unwind(4)] // Three validate_ops iterations and the exit test.
+fn kani_validated_stack() {
+    let ops = [symbolic_op(), symbolic_op(), symbolic_op()];
+    let input = |op| matches!(op, Op::LoadBand(0..=1) | Op::LoadStage(0));
+    let expected = match ops {
+        [a, Op::Neg, Op::Neg] if input(a) => Some(1),
+        [a, b, Op::Add] if input(a) && input(b) => Some(2),
+        _ => None,
+    };
+    assert!(validate_ops(&ops, 2, 1).ok() == expected);
+}
+
+// Compile the two accepted shapes separately from validation so that stack
+// indices and the number of emitted steps are concrete for each call.
+#[kani::proof]
+#[kani::unwind(8)] // At most three steps and four planes per Map.
+fn kani_validated_plan() {
+    use Op::*;
+    let a = LoadBand(u8::from(kani::any::<bool>()));
+    let b = LoadBand(u8::from(kani::any::<bool>()));
+    let stage = LoadStage(0);
+    match kani::any::<u8>() & 7 {
+        0 => check_plan(&[a, Neg, Neg], 2, 1, 1),
+        1 => check_plan(&[stage, Neg, Neg], 2, 1, 1),
+        2 => check_plan(&[a, b, Add], 2, 1, 2),
+        3 => check_plan(&[a, stage, Add], 2, 1, 2),
+        4 => check_plan(&[stage, b, Add], 2, 1, 2),
+        _ => check_plan(&[stage, stage, Add], 2, 1, 2),
     }
 }
 

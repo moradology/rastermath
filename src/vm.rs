@@ -304,6 +304,19 @@ use scalar32::{
 )))]
 use scalar32::{eval_ln_scalar as eval_ln_f32, eval_log10_scalar as eval_log10_f32};
 
+#[cfg(any(
+    kani,
+    all(
+        target_arch = "wasm32",
+        target_feature = "simd128",
+        not(feature = "force-scalar")
+    )
+))]
+#[inline(always)]
+fn has_f32x4(i: usize, len: usize) -> bool {
+    i + 4 <= len
+}
+
 /// 4-wide `wasm32` `simd128` vectorization of [`fast_db_from_power`] (bit-identical to scalar).
 #[cfg(all(
     target_arch = "wasm32",
@@ -333,7 +346,7 @@ fn eval_db_row_wasm(s: &mut [f32]) {
     let len = s.len();
     let ptr = s.as_mut_ptr();
     let mut i = 0usize;
-    while i + 4 <= len {
+    while has_f32x4(i, len) {
         // SAFETY: `len == s.len()` and `i + 4 <= len`, so the 16-byte load and store at
         // `ptr.add(i)` stay within `s`. `v128_load` / `v128_store` are unaligned, `s` is
         // uniquely borrowed (`&mut`), and `simd128` is enabled at compile time by the
@@ -434,7 +447,7 @@ fn eval_log_row_wasm(s: &mut [f32], scale: f64) {
     let len = s.len();
     let ptr = s.as_mut_ptr();
     let mut i = 0usize;
-    while i + 4 <= len {
+    while has_f32x4(i, len) {
         // SAFETY: `len == s.len()` and `i + 4 <= len`, so the 16-byte load and store at
         // `ptr.add(i)` stay within `s`. `v128_load` / `v128_store` are unaligned, `s` is
         // uniquely borrowed (`&mut`), and `simd128` is enabled at compile time by the
@@ -861,6 +874,12 @@ fn eval_pow_row_wasm(lhs: &mut [f32], rhs: &[f32]) {
     }
 }
 
+/// Exact 2^k for normal f32 exponents (-126 through 127).
+#[inline(always)]
+fn normal_pow2(k: i32) -> f32 {
+    f32::from_bits(((k + 127) as u32) << 23)
+}
+
 /// Fast scalar `exp(x)` for `f32` via Cody-Waite `ln(2)` range reduction and degree-6 Taylor
 /// polynomial (`<= 2 ULP` across normal outputs; exact `0.0` / `+inf` / `NaN` handling).
 #[inline(always)]
@@ -882,19 +901,20 @@ fn fast_exp_f32(x: f32) -> f32 {
         * r
         + 1.0;
     let p = p * r + 1.0;
-    let ki = kf as i32;
+    scale_exp_f32(p, kf as i32)
+}
+
+// Keep both factors normal when 2^ki itself is outside the normal range.
+#[inline(always)]
+fn scale_exp_f32(p: f32, ki: i32) -> f32 {
     if ki > 127 {
-        // ki == 128 (x in [88.376, 88.723]): split 2^128 = 2^127 * 2.0.
-        let pow2_127 = f32::from_bits(254u32 << 23);
-        (p * pow2_127) * 2.0
+        // ki == 128: split 2^128 = 2^127 * 2.
+        (p * normal_pow2(127)) * 2.0
     } else if ki < -126 {
-        // Subnormal result: split 2^ki = 2^(ki + 64) * 2^-64.
-        let pow2_hi = f32::from_bits(((ki + 191) as u32) << 23);
-        let pow2_lo = f32::from_bits(63u32 << 23);
-        (p * pow2_hi) * pow2_lo
+        // Split 2^ki = 2^(ki + 64) * 2^-64, rounding only at the final multiply.
+        (p * normal_pow2(ki + 64)) * normal_pow2(-64)
     } else {
-        let pow2k = f32::from_bits(((ki + 127) as u32) << 23);
-        p * pow2k
+        p * normal_pow2(ki)
     }
 }
 
@@ -1224,7 +1244,7 @@ fn eval_asin_row_wasm(s: &mut [f32]) {
     let len = s.len();
     let ptr = s.as_mut_ptr();
     let mut i = 0usize;
-    while i + 4 <= len {
+    while has_f32x4(i, len) {
         // SAFETY: `len == s.len()` and `i + 4 <= len`, so the 16-byte load and store at
         // `ptr.add(i)` stay within `s`. `v128_load` / `v128_store` are unaligned, `s` is
         // uniquely borrowed (`&mut`), and `simd128` is enabled at compile time by the
@@ -1283,7 +1303,7 @@ fn eval_acos_row_wasm(s: &mut [f32]) {
     let len = s.len();
     let ptr = s.as_mut_ptr();
     let mut i = 0usize;
-    while i + 4 <= len {
+    while has_f32x4(i, len) {
         // SAFETY: `len == s.len()` and `i + 4 <= len`, so the 16-byte load and store at
         // `ptr.add(i)` stay within `s`. `v128_load` / `v128_store` are unaligned, `s` is
         // uniquely borrowed (`&mut`), and `simd128` is enabled at compile time by the
@@ -1347,7 +1367,7 @@ fn eval_atan_row_wasm(s: &mut [f32]) {
     let len = s.len();
     let ptr = s.as_mut_ptr();
     let mut i = 0usize;
-    while i + 4 <= len {
+    while has_f32x4(i, len) {
         // SAFETY: `len == s.len()` and `i + 4 <= len`, so the 16-byte load and store at
         // `ptr.add(i)` stay within `s`. `v128_load` / `v128_store` are unaligned, `s` is
         // uniquely borrowed (`&mut`), and `simd128` is enabled at compile time by the
@@ -1497,7 +1517,7 @@ fn eval_tanh_row_wasm(s: &mut [f32]) {
     let len = s.len();
     let ptr = s.as_mut_ptr();
     let mut i = 0usize;
-    while i + 4 <= len {
+    while has_f32x4(i, len) {
         // SAFETY: `len == s.len()` and `i + 4 <= len`, so the 16-byte load and store at
         // `ptr.add(i)` stay within `s`. `v128_load` / `v128_store` are unaligned, `s` is
         // uniquely borrowed (`&mut`), and `simd128` is enabled at compile time by the
@@ -1690,6 +1710,8 @@ gpu_wire_ops! {
 use scalar32::eval_arctan2_scalar as eval_arctan2_row_scalar_f32;
 
 mod fused;
+#[cfg(kani)]
+mod kani_proofs;
 
 macro_rules! define_pilot_vm_lowering {
     (
