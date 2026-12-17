@@ -764,10 +764,18 @@ impl Lowerer<'_> {
                     return Ok((Node::Call(f64::sqrt, Box::new(l)), Dtype::Double));
                 }
                 let jk = lk.max(rk);
+                // Python evaluates constant bool sums and products as integers.
+                let add_mul_kind = || {
+                    if jk == Dtype::Bool && constant::is_python_constant(expr) {
+                        Dtype::Whole
+                    } else {
+                        jk
+                    }
+                };
                 let plain = match op {
-                    BinaryOp::Add => Some((ArithOp::Add, jk)),
+                    BinaryOp::Add => Some((ArithOp::Add, add_mul_kind())),
                     BinaryOp::Sub => Some((ArithOp::Sub, jk.max(Dtype::Whole))),
-                    BinaryOp::Mul => Some((ArithOp::Mul, jk)),
+                    BinaryOp::Mul => Some((ArithOp::Mul, add_mul_kind())),
                     BinaryOp::Div => Some((ArithOp::Div, Dtype::Double)),
                     BinaryOp::Mod | BinaryOp::FloorDiv => {
                         let arith = if *op == BinaryOp::FloorDiv {

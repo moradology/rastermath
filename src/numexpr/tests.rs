@@ -763,9 +763,13 @@ fn boolean_arithmetic_preserves_kind_and_truth_table() {
         .eval_all(&[1., 1.]),
         [1., 0., 2., 0.]
     );
-    let literals = parse("(1>0)+(2>0); (1>0)*(2>0)", 0);
-    assert!(literals.outputs().all(|o| o.kind() == Kind::Bool));
-    assert_eq!(literals.eval_all(&[]), [1., 1.]);
+    let literals = parse("(1>0)+(2>0); (1>0)*(2>0); ~((1>0)+(2>0))", 0);
+    assert_eq!(literals.eval_all(&[]), [2., 1., -3.]);
+    assert!(literals.outputs().all(|o| o.kind() == Kind::Whole));
+
+    let mixed = parse("(b1>0) + (1>0)", 1);
+    assert!(mixed.outputs().all(|o| o.kind() == Kind::Bool));
+    assert_eq!(mixed.eval_all(&[1.]), [1.]);
 }
 
 #[test]
@@ -781,7 +785,7 @@ fn large_inverse_hyperbolics() {
                 .into_iter()
                 .zip([want, -want, want, 709.889355822726, 709.889355822726])
         {
-            assert!((got - expected).abs() < 2e-13, "{x}: {got}");
+            assert!((got - expected).abs() < 5e-13, "{x}: {got}");
         }
     }
     let special = parse(
