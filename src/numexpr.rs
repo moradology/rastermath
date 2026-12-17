@@ -77,8 +77,8 @@ enum ArithOp {
     Sub,
     Mul,
     Div,
-    Mod { integer: bool },
-    FloorDiv { integer: bool },
+    Mod,
+    FloorDiv,
     Pow,
 }
 
@@ -94,8 +94,8 @@ enum Node {
     /// Keep folded shifts exact when another bitwise operation consumes them.
     Int(i64),
     Band(usize),
-    Neg(Box<Node>),
-    Arith(ArithOp, Box<Node>, Box<Node>),
+    Neg(Dtype, Box<Node>),
+    Arith(ArithOp, Dtype, Box<Node>, Box<Node>),
     Call(fn(f64) -> f64, Box<Node>),
     /// Anything beyond arithmetic, boxed so that a node stays as small as plain band math,
     /// whose loop over a plane's pixels walks these trees, needs it.
@@ -229,6 +229,24 @@ fn cmp_eval_vals(op: CmpOp, a: EvalVal, b: EvalVal) -> bool {
     }
 }
 
+// At this scale the correction to ln(2x) is below f64 precision.
+// Split the logarithm to avoid overflowing either x*x or 2*x.
+fn arcsinh(x: f64) -> f64 {
+    if x.abs() > 1e150 {
+        (x.abs().ln() + std::f64::consts::LN_2).copysign(x)
+    } else {
+        x.asinh()
+    }
+}
+
+fn arccosh(x: f64) -> f64 {
+    if x > 1e150 {
+        x.ln() + std::f64::consts::LN_2
+    } else {
+        x.acosh()
+    }
+}
+
 impl Node {
     fn eval(&self, bands: &[f64]) -> Option<f64> {
         Some(match self {
@@ -236,18 +254,20 @@ impl Node {
             Node::Int(v) => *v as f64,
             // A pixel with fewer bands than the expression was parsed for has no value there.
             Node::Band(i) => return bands.get(*i).copied().filter(|v| !v.is_nan()),
-            Node::Neg(a) => -a.eval(bands)?,
-            Node::Arith(op, a, b) => {
+            Node::Neg(kind, a) => kind.normalize(-a.eval(bands)?),
+            Node::Arith(op, kind, a, b) => {
                 let (a, b) = (a.eval(bands)?, b.eval(bands)?);
-                match op {
+                let integer = *kind <= Dtype::Whole;
+                let result = match op {
+                    // On boolean 0/1 values, max is OR and multiplication is AND.
+                    ArithOp::Add if *kind == Dtype::Bool => crate::vm::maximum(a, b),
                     ArithOp::Add => a + b,
                     ArithOp::Sub => a - b,
                     ArithOp::Mul => a * b,
                     ArithOp::Div => a / b,
                     // Integer zero division is zero even inside larger expressions.
-                    ArithOp::FloorDiv { integer: true } if a == 0.0 || b == 0.0 => 0.0,
-                    ArithOp::Mod { integer: true } if b == 0.0 => 0.0,
-                    ArithOp::FloorDiv { .. } => {
+                    ArithOp::FloorDiv | ArithOp::Mod if integer && b == 0.0 => 0.0,
+                    ArithOp::FloorDiv => {
                         let q = a / b;
                         // Floor the rounded quotient as in numexpr, except when a
                         // strictly negative quotient underflows to signed zero.
@@ -258,10 +278,10 @@ impl Node {
                         }
                     }
                     // numexpr's modulo takes the sign of the divisor: (-2) % 3 is 1.
-                    ArithOp::Mod { integer } => {
+                    ArithOp::Mod => {
                         let r = a % b;
                         if r == 0.0 {
-                            if *integer { 0.0 } else { 0.0_f64.copysign(b) }
+                            0.0_f64.copysign(b)
                         } else if r.is_sign_negative() != b.is_sign_negative() {
                             r + b
                         } else {
@@ -269,7 +289,8 @@ impl Node {
                         }
                     }
                     ArithOp::Pow => a.powf(b),
-                }
+                };
+                kind.normalize(result)
             }
             Node::Call(f, a) => f(a.eval(bands)?),
             Node::More(more) => return more.eval(bands),
@@ -280,7 +301,7 @@ impl Node {
         match self {
             Node::Int(v) => EvalInt::Int(*v),
             Node::More(more) => more.eval_int(bands),
-            Node::Neg(a) => match a.eval_int(bands) {
+            Node::Neg(_, a) => match a.eval_int(bands) {
                 EvalInt::Missing => EvalInt::Missing,
                 EvalInt::Invalid => EvalInt::Invalid,
                 EvalInt::Int(v) => v.checked_neg().map_or(EvalInt::Invalid, EvalInt::Int),
@@ -295,11 +316,11 @@ impl Node {
     fn eval_val(&self, bands: &[f64]) -> Option<EvalVal> {
         match self {
             Node::Int(v) => Some(EvalVal::Int(*v)),
-            Node::Neg(a) => Some(match a.eval_val(bands)? {
+            Node::Neg(kind, a) => Some(match a.eval_val(bands)? {
                 EvalVal::Int(v) => v
                     .checked_neg()
                     .map_or_else(|| EvalVal::Float(-(v as f64)), EvalVal::Int),
-                EvalVal::Float(v) => EvalVal::Float(-v),
+                EvalVal::Float(v) => EvalVal::Float(kind.normalize(-v)),
             }),
             Node::More(more) => match more.as_ref() {
                 More::Bits(..) | More::Shift(..) | More::BitNotInt(..) => {
@@ -655,6 +676,15 @@ enum Dtype {
 }
 
 impl Dtype {
+    // Integer operations run in f64, but integer zero has no sign.
+    fn normalize(self, value: f64) -> f64 {
+        if self <= Self::Whole && value == 0.0 {
+            0.0
+        } else {
+            value
+        }
+    }
+
     // Bitwise operations require whole operands even for f64 band reads.
     fn bitwise(self) -> Self {
         if self == Self::Band {
@@ -707,7 +737,7 @@ impl Lowerer<'_> {
             Expr::Unary { op, expr } => {
                 let (inner, k) = self.lower(expr)?;
                 match op {
-                    UnaryOp::Neg => Ok((Node::Neg(Box::new(inner)), k.max(Dtype::Whole))),
+                    UnaryOp::Neg => Ok((Node::Neg(k, Box::new(inner)), k.max(Dtype::Whole))),
                     UnaryOp::Not => {
                         self.extended = true;
                         // Python inverts a scalar bool as an integer (~True == -2).
@@ -734,18 +764,33 @@ impl Lowerer<'_> {
                     return Ok((Node::Call(f64::sqrt, Box::new(l)), Dtype::Double));
                 }
                 let jk = lk.max(rk);
+                // Python evaluates constant bool sums and products as integers.
+                let add_mul_kind = || {
+                    if jk == Dtype::Bool && constant::is_python_constant(expr) {
+                        Dtype::Whole
+                    } else {
+                        jk
+                    }
+                };
                 let plain = match op {
-                    BinaryOp::Add => Some((ArithOp::Add, jk.max(Dtype::Whole))),
+                    BinaryOp::Add => Some((ArithOp::Add, add_mul_kind())),
                     BinaryOp::Sub => Some((ArithOp::Sub, jk.max(Dtype::Whole))),
-                    BinaryOp::Mul => Some((ArithOp::Mul, jk.max(Dtype::Whole))),
+                    BinaryOp::Mul => Some((ArithOp::Mul, add_mul_kind())),
                     BinaryOp::Div => Some((ArithOp::Div, Dtype::Double)),
                     BinaryOp::Mod | BinaryOp::FloorDiv => {
-                        let integer = jk <= Dtype::Whole;
                         let arith = if *op == BinaryOp::FloorDiv {
                             self.extended = true;
-                            ArithOp::FloorDiv { integer }
+                            // Python folds literals before numexpr runs. Band expressions
+                            // instead floor the rounded quotient in Node::eval.
+                            if jk == Dtype::Double
+                                && constant::is_python_constant(expr)
+                                && let (Some(a), Some(b)) = (l.eval(&[]), r.eval(&[]))
+                            {
+                                return Ok((Node::Num(crate::vm::floor_div(a, b)), jk));
+                            }
+                            ArithOp::FloorDiv
                         } else {
-                            ArithOp::Mod { integer }
+                            ArithOp::Mod
                         };
                         Some((arith, jk.max(Dtype::Whole)))
                     }
@@ -765,7 +810,7 @@ impl Lowerer<'_> {
                     _ => None,
                 };
                 if let Some((arith, kind)) = plain {
-                    return Ok((Node::Arith(arith, Box::new(l), Box::new(r)), kind));
+                    return Ok((Node::Arith(arith, kind, Box::new(l), Box::new(r)), kind));
                 }
                 let resolved = match op {
                     BinaryOp::BitAnd => ResolvedCall::BitAnd,
@@ -833,8 +878,8 @@ impl Lowerer<'_> {
         type UnaryFn = fn(f64) -> f64;
         let unary: Option<(UnaryFn, bool)> = match resolved {
             // PointF64-only extended unary math functions.
-            ResolvedCall::Arcsinh => Some((f64::asinh, true)),
-            ResolvedCall::Arccosh => Some((f64::acosh, true)),
+            ResolvedCall::Arcsinh => Some((arcsinh, true)),
+            ResolvedCall::Arccosh => Some((arccosh, true)),
             ResolvedCall::Arctanh => Some((f64::atanh, true)),
             ResolvedCall::Real => Some((|x| x, true)),
             // One where the argument has a value; nowhere, as everything, where it has none.

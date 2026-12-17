@@ -289,7 +289,7 @@ mod scalar64 {
     include!("vm/scalar.rs");
 }
 
-pub(crate) use scalar64::{eval_sign, maximum, minimum};
+pub(crate) use scalar64::{eval_sign, floor_div, maximum, minimum};
 
 use scalar32::{
     eval_bit, eval_bit_not_int, eval_bitand_scalar as eval_bitand_f32,

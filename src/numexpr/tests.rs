@@ -739,3 +739,120 @@ fn invalid_or_unrepresentable_shift_constants_decline_folding() {
         assert_eq!(parse(expr, 1).eval_all(&[0.]), [1.]);
     }
 }
+
+#[test]
+fn boolean_arithmetic_preserves_kind_and_truth_table() {
+    let p = parse(
+        "(b1>0)+(b2>0); (b1>0)*(b2>0); ~((b1>0)+(b2>0)); ~((b1>0)*(b2>0))",
+        2,
+    );
+    assert!(p.outputs().all(|o| o.kind() == Kind::Bool));
+    for (x, y, sum, product) in [
+        (0., 0., 0., 0.),
+        (0., 1., 1., 0.),
+        (1., 0., 1., 0.),
+        (1., 1., 1., 1.),
+    ] {
+        assert_eq!(p.eval_all(&[x, y]), [sum, product, 1. - sum, 1. - product]);
+    }
+    assert_eq!(
+        parse(
+            "((b1>0)+(b2>0))/1; ((b1>0)+(b2>0))>1; (b1>0)+1; (b1>0)-(b2>0)",
+            2
+        )
+        .eval_all(&[1., 1.]),
+        [1., 0., 2., 0.]
+    );
+    let literals = parse("(1>0)+(2>0); (1>0)*(2>0); ~((1>0)+(2>0))", 0);
+    assert_eq!(literals.eval_all(&[]), [2., 1., -3.]);
+    assert!(literals.outputs().all(|o| o.kind() == Kind::Whole));
+
+    let mixed = parse("(b1>0) + (1>0)", 1);
+    assert!(mixed.outputs().all(|o| o.kind() == Kind::Bool));
+    assert_eq!(mixed.eval_all(&[1.]), [1.]);
+}
+
+#[test]
+fn large_inverse_hyperbolics() {
+    let p = parse(
+        "arcsinh(b1); arcsinh(-b1); arccosh(b1); arcsinh(1e308); arccosh(1e308)",
+        1,
+    );
+    for (x, want) in [(1e308, 709.889355822726), (f64::MAX, 710.475860073944)] {
+        let values = p.eval_all(&[x]);
+        for (got, expected) in
+            values
+                .into_iter()
+                .zip([want, -want, want, 709.889355822726, 709.889355822726])
+        {
+            assert!((got - expected).abs() < 5e-13, "{x}: {got}");
+        }
+    }
+    let special = parse(
+        "isinf(arcsinh(b1)); arcsinh(-b1); isinf(arccosh(b1));
+         isnan(arccosh(-b1)); isnan(arccosh(0)); isnan(arcsinh(0/0));
+         isnan(arccosh(0/0)); arccosh(1)",
+        1,
+    );
+    assert_eq!(
+        special.eval_all(&[f64::INFINITY]),
+        [1., f64::MIN, 1., 1., 1., 1., 1., 0.]
+    );
+}
+
+#[test]
+fn integer_zero_is_positive_before_float_consumers() {
+    let p = parse("arctan2(-where(b1>0,0,1),-1); 1 / -where(b1>0,0,1)", 1);
+    assert_eq!(p.eval_all(&[1.]), [std::f64::consts::PI, f64::MAX]);
+    for expr in [
+        "-0",
+        "0 * -1",
+        "-where(b1>0,0,1)",
+        "where(b1>0,0,1)*-2",
+        "-0 - 0",
+        "0 // -1",
+        "0 % -2",
+        "abs(-0)",
+        "(-0)**3",
+        "-(b1<0)",
+    ] {
+        assert_eq!(parse(expr, 1).eval_all(&[1.])[0].to_bits(), 0, "{expr}");
+    }
+    for expr in ["-0.0", "0.0 * -1", "-b1", "-where(b1==0,0.0,1)"] {
+        assert_eq!(
+            parse(expr, 1).eval_all(&[0.])[0].to_bits(),
+            (-0.0f64).to_bits(),
+            "{expr}"
+        );
+    }
+}
+
+#[test]
+fn literal_floor_division_uses_python_divmod() {
+    for (expr, want) in [
+        ("1.0 // 0.1", 9.),
+        ("3 // 0.1", 29.),
+        ("(-1.0 // -0.1)+1", 10.),
+        ("1.0 // -0.1", -10.),
+        ("-1.0 // 0.1", -10.),
+        ("6.0 // -2", -3.),
+        ("0.0 // -2", -0.),
+        ("1.0 // 0", f64::MAX),
+        ("1.0 // -0.0", f64::MIN),
+        ("1.0 // 1e-320", f64::MAX),
+        ("-1e-320 // 1e308", -1.),
+        ("isnan((0/0) // 2)", 1.),
+        ("isnan((1/0) // 2)", 1.),
+        ("-1.0 // (1/0)", -1.),
+    ] {
+        assert_eq!(
+            parse(expr, 0).eval_all(&[])[0].to_bits(),
+            want.to_bits(),
+            "{expr}"
+        );
+    }
+    assert_eq!(
+        parse("b1 // 0.1; b1 + (1.0 // 0.1)", 1).eval_all(&[1.]),
+        [10., 10.]
+    );
+}

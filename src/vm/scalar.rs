@@ -78,7 +78,7 @@ fn divmod(a: Scalar, b: Scalar) -> (Scalar, Scalar) {
 }
 
 #[inline]
-pub(super) fn floor_div(a: Scalar, b: Scalar) -> Scalar {
+pub(crate) fn floor_div(a: Scalar, b: Scalar) -> Scalar {
     divmod(a, b).0
 }
 
