@@ -32,3 +32,10 @@ path = "fuzz_targets/row_parity.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "spatial_diff"
+path = "fuzz_targets/spatial_diff.rs"
+test = false
+doc = false
+bench = false
