@@ -167,3 +167,6 @@ jobs:
         run: |
           mkdir -p corpus/row_parity
           cargo fuzz run row_parity corpus/row_parity seeds/row_parity -- -max_total_time=60
+      - name: spatial_diff (60s)
+        working-directory: fuzz
+        run: cargo fuzz run spatial_diff -- -max_total_time=60 -rss_limit_mb=4096
