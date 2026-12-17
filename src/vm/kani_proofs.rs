@@ -1,18 +1,33 @@
 use super::*;
 
+// Check scaling at exact binary inputs for each reduced exponent. This does
+// not verify range reduction, polynomial accuracy or arbitrary significands.
 #[kani::proof]
 fn kani_exp_normal_pow2() {
     let k: i32 = kani::any();
-    kani::assume((-126..=127).contains(&k));
-    let bits = normal_pow2(k).to_bits();
-    assert!(bits == ((k + 127) as u32) << 23);
-    assert!(bits >> 31 == 0);
-    let exponent = (bits >> 23) & 0xff;
-    assert!((1..=254).contains(&exponent));
-    assert!(exponent as i32 - 127 == k);
-    assert!(bits & 0x007f_ffff == 0);
+    kani::assume((-150..=128).contains(&k));
+    if k == 128 {
+        // 2^128 would overflow. A half-scale input must still give exactly 2^127.
+        assert!(scale_exp_f32(0.5, k).to_bits() == 0x7f00_0000);
+        return;
+    }
+    let bits = scale_exp_f32(1.0, k).to_bits();
+    if k == -150 {
+        // Halfway to the smallest subnormal rounds to positive zero (ties to even).
+        assert!(bits == 0);
+    } else if k < -126 {
+        // A positive subnormal is an integer multiple of 2^-149.
+        assert!(bits == 1u32 << (k + 149));
+    } else {
+        let exponent = (bits >> 23) & 0xff;
+        assert!(bits >> 31 == 0);
+        assert!((1..=254).contains(&exponent));
+        assert!(exponent as i32 - 127 == k);
+        assert!(bits & 0x007f_ffff == 0);
+    }
 }
 
+// Compare checked area with the full product of two pointer-sized dimensions.
 #[kani::proof]
 fn kani_plane_area() {
     let size = PlaneSize::new(kani::any(), kani::any());
@@ -20,12 +35,20 @@ fn kani_plane_area() {
     assert!(size.len() == usize::try_from(area).ok());
 }
 
+// One pointwise input, arbitrary dimensions and buffer lengths 0..=8.
+// Construct the identity directly to keep from_ops validation and literal
+// collection out of the buffer-length proof.
 #[kani::proof]
-#[kani::unwind(5)]
+#[kani::unwind(8)] // One op, one emitted step and one band.
 fn kani_check_plane() {
-    let program = Program::Pointwise(
-        PointwiseProgram::from_ops(vec![Op::LoadBand(0)], vec![Band::new(1).unwrap()]).unwrap(),
-    );
+    let ops = vec![Op::LoadBand(0)];
+    let program = Program::Pointwise(PointwiseProgram {
+        plan: fused::Plan::compile(&ops),
+        ops,
+        literals: Box::default(),
+        bands: vec![Band::new(1).unwrap()],
+        depth: 1,
+    });
     let size = PlaneSize::new(kani::any(), kani::any());
     let input: usize = kani::any();
     let output: usize = kani::any();
@@ -38,8 +61,8 @@ fn kani_check_plane() {
     }
 }
 
-// One arbitrary loop iteration, including the exit test. A Rust slice spans
-// at most isize::MAX bytes, so even the final failed guard cannot wrap.
+// Check the four-lane guard at any reachable index, including the scalar
+// tail. This covers index and byte bounds, not SIMD loads or stores.
 #[kani::proof]
 fn kani_f32x4_bounds() {
     let len: usize = kani::any();

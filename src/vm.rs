@@ -901,16 +901,18 @@ fn fast_exp_f32(x: f32) -> f32 {
         * r
         + 1.0;
     let p = p * r + 1.0;
-    let ki = kf as i32;
+    scale_exp_f32(p, kf as i32)
+}
+
+// Keep both factors normal when 2^ki itself is outside the normal range.
+#[inline(always)]
+fn scale_exp_f32(p: f32, ki: i32) -> f32 {
     if ki > 127 {
-        // ki == 128 (x in [88.376, 88.723]): split 2^128 = 2^127 * 2.0.
-        let pow2_127 = f32::from_bits(254u32 << 23);
-        (p * pow2_127) * 2.0
+        // ki == 128: split 2^128 = 2^127 * 2.
+        (p * normal_pow2(127)) * 2.0
     } else if ki < -126 {
-        // Subnormal result: split 2^ki = 2^(ki + 64) * 2^-64.
-        let pow2_hi = f32::from_bits(((ki + 191) as u32) << 23);
-        let pow2_lo = f32::from_bits(63u32 << 23);
-        (p * pow2_hi) * pow2_lo
+        // Split 2^ki = 2^(ki + 64) * 2^-64, rounding only at the final multiply.
+        (p * normal_pow2(ki + 64)) * normal_pow2(-64)
     } else {
         p * normal_pow2(ki)
     }
