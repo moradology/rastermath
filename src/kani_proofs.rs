@@ -40,3 +40,14 @@ fn kani_band_view_u16_slice() {
         assert_eq!(Band::new(view[i]), Some(bands[i]));
     }
 }
+
+// The wire IR exposes a dense opcode table, not a serialized byte parser.
+#[kani::proof]
+fn kani_wire_opcode_lookup() {
+    use crate::wire::OPCODES;
+    let code: u32 = kani::any();
+    match OPCODES.get(code as usize) {
+        Some((_, id)) => assert!(*id == code),
+        None => assert!(code as usize >= OPCODES.len()),
+    }
+}

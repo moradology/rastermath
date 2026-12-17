@@ -6,11 +6,77 @@ fn check_compiled_bounds(ops: &[Op], bands: usize, expected_peak: u8) {
         panic!("valid program rejected");
     };
     assert!(peak == expected_peak);
+    check_plan(ops, bands, 0, peak);
+}
+
+fn check_plan(ops: &[Op], bands: usize, stages: usize, peak: u8) {
+    let check_plane = |plane| match plane {
+        Plane::Band(b) => assert!(usize::from(b) < bands),
+        Plane::Stage(s) => assert!(usize::from(s) < stages),
+    };
     let plan = Plan::compile(ops);
     assert!((1..=usize::from(peak)).contains(&plan.depth));
     for step in &plan.steps {
-        assert!(usize::from(step.dst) < plan.depth);
+        let dst = usize::from(step.dst);
+        assert!(dst < plan.depth);
+        match step.instruction {
+            Instruction::Load(Source::Input(p)) => check_plane(p),
+            Instruction::Load(Source::Literal(_)) | Instruction::IntegerPower(_) => {}
+            Instruction::Load(_) => panic!("unresolved source"),
+            Instruction::Map(map) => {
+                for p in map.planes {
+                    check_plane(p);
+                }
+            }
+            Instruction::Apply(op) => {
+                let (reads, _) = op_stack_effect(op);
+                assert!(reads > 0 && dst + reads <= plan.depth);
+            }
+        }
     }
+}
+
+// Include malformed streams and out-of-range slots. Replay accepted programs
+// independently of op_stack_effect, using one representative per stack effect.
+fn symbolic_op() -> Op {
+    match kani::any::<u8>() & 3 {
+        0 => Op::LoadBand(kani::any()),
+        1 => Op::LoadStage(kani::any()),
+        2 => Op::Neg,
+        _ => Op::Add,
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(6)]
+fn kani_validated_stack() {
+    let ops = [symbolic_op(), symbolic_op(), symbolic_op()];
+    let Ok(peak) = validate_ops(&ops, 2, 1) else {
+        return;
+    };
+    let mut depth = 0usize;
+    let mut high = 0;
+    for op in ops {
+        let pops = match op {
+            Op::LoadBand(b) => {
+                assert!(b < 2);
+                0
+            }
+            Op::LoadStage(s) => {
+                assert!(s == 0);
+                0
+            }
+            Op::Neg => 1,
+            Op::Add => 2,
+            _ => unreachable!(),
+        };
+        assert!(depth >= pops);
+        depth = depth - pops + 1;
+        assert!(depth <= usize::from(peak));
+        high = high.max(depth);
+    }
+    assert!(depth == 1 && high == usize::from(peak) && high <= MAX_VM_STACK);
+    check_plan(&ops, 2, 1, peak);
 }
 
 #[kani::proof]
