@@ -1,9 +1,22 @@
-//! Fast scalar `f32` math kernels used by the tile VM.
+//! Fast scalar `f32` approximations used by the tile VM.
+//!
+//! `f32` evaluation of a [`Program`](crate::Program) computes `db`, `arctan` and `arctan2` with
+//! these functions, so a caller that applies them outside an expression gets the same numbers as
+//! the VM from the same `rastermath` release.
+//! [`PointwiseProgram::eval_f64`](crate::PointwiseProgram::eval_f64) and
+//! [`NumexprProgram`](crate::NumexprProgram) use the standard library instead.
 //!
 //! Each function guarantees exact IEEE-754 handling of `NaN`, `±inf`, and signed zeros along
 //! with its documented maximum error bound (`< 0.01 dB` for [`fast_db_from_power`],
 //! `< 5e-7 rad` for [`fast_atan_f32`] and [`fast_atan2_f32`]). Exact bit patterns within those
 //! error bounds are not part of the semver contract and may improve across releases.
+//!
+//! ```
+//! use rastermath::{PointwiseProgram, math::fast_db_from_power};
+//!
+//! let db = PointwiseProgram::compile("db(b1)").unwrap();
+//! assert_eq!(db.eval(&[10.0]).to_bits(), fast_db_from_power(10.0).to_bits());
+//! ```
 
 /// Near-zero denominator guard shared by the tile VM and GPU WGSL backends.
 /// Tile rendering maps `|denom| < DIV_EPSILON` to `NaN` (transparent/nodata pixel).
@@ -13,8 +26,9 @@ pub(crate) const DIV_EPSILON: f32 = 1e-12;
 ///
 /// Accurate to `< 0.01 dB` across the entire positive `f32` range (including subnormals),
 /// returning `NaN` for `power <= 0.0` or `NaN` and `+inf` for `+inf`.
+/// This is the approximation the VM uses for `db(x)`.
 #[inline(always)]
-pub(crate) fn fast_db_from_power(power: f32) -> f32 {
+pub fn fast_db_from_power(power: f32) -> f32 {
     if power <= 0.0 || power.is_nan() {
         return f32::NAN;
     }
@@ -58,8 +72,9 @@ fn fast_atan_unit_f32(z: f32) -> f32 {
 
 /// Fast, branchless `atan(x)` accurate to `< 5e-7` rad across all finite `f32`, with exact
 /// IEEE-754 handling of `NaN`, `±inf`, and `±0.0`.
+/// This is the approximation the VM uses for `arctan(x)`.
 #[inline(always)]
-pub(crate) fn fast_atan_f32(x: f32) -> f32 {
+pub fn fast_atan_f32(x: f32) -> f32 {
     if !x.is_finite() {
         return x.atan();
     }
@@ -74,8 +89,9 @@ pub(crate) fn fast_atan_f32(x: f32) -> f32 {
 
 /// Fast, branchless `atan2(y, x)` accurate to `< 5e-7` rad across all finite `(y, x)`, with exact
 /// IEEE-754 handling of `NaN`, `±inf`, and `(±0, ±0)`.
+/// This is the approximation the VM uses for `arctan2(y, x)`.
 #[inline(always)]
-pub(crate) fn fast_atan2_f32(y: f32, x: f32) -> f32 {
+pub fn fast_atan2_f32(y: f32, x: f32) -> f32 {
     if !x.is_finite() || !y.is_finite() {
         return y.atan2(x);
     }

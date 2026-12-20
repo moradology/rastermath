@@ -11,6 +11,7 @@
 //!   [`Gradient`].
 //! - [`NumexprProgram`] (in [`numexpr`]) is a strict numexpr-style `f64` evaluator.
 //! - [`wire`] holds the GPU opcode contract.
+//! - [`math`] exposes the fast `f32` approximations the VM uses for `db`, `arctan` and `arctan2`.
 //!
 //! ```
 //! use rastermath::{PlaneSize, Program, PointwiseProgram};
@@ -77,7 +78,7 @@ mod error;
 mod focal;
 #[cfg(kani)]
 mod kani_proofs;
-mod math_fast;
+pub mod math;
 pub mod numexpr;
 mod ops;
 mod vm;

@@ -168,8 +168,8 @@ pub(crate) const fn gpu_supports_call(call: ResolvedCall) -> bool {
     }
 }
 
-use crate::math_fast::{DIV_EPSILON, fast_db_from_power};
-use crate::math_fast::{fast_atan_f32, fast_atan2_f32};
+use crate::math::{DIV_EPSILON, fast_db_from_power};
+use crate::math::{fast_atan_f32, fast_atan2_f32};
 
 macro_rules! pilot_scalar_arm_body {
     (Unary, $vm_scalar:path, $stack:ident, $sp:ident) => {{
