@@ -24,7 +24,7 @@
 
 use crate::ast::{BinaryOp, CmpOp, Expr, ExprDialect, ResolvedCall, UnaryOp, parse_expr, subspan};
 use crate::error::{CompileError, CompileErrorKind, Limit};
-use crate::math_fast::nan_to_num_f64;
+use crate::math::nan_to_num_f64;
 use crate::vm::{eval_sign, maximum, minimum};
 
 /// The longest expression taken, in bytes.
